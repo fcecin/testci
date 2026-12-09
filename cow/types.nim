@@ -29,6 +29,7 @@ type
     ## All blocks referenced by `SnapId` remain pinned and immutable until
     ## `releaseSnapshot(snap)` is called.
     volId*: uint32
+    pad: uint32
     snap*: uint64
 
   EntryMeta* = object

@@ -15,6 +15,8 @@
 import std/[atomics, locks, os, sets, tables, typetraits]
 when defined(posix):
   import std/posix
+elif defined(windows):
+  import std/widestrs
 import ./[arena, crc32, types, wal]
 
 export types, crc32
@@ -160,11 +162,25 @@ proc snapTmpPath(dir: string): string {.inline.} =
 proc walPath(dir: string): string {.inline.} =
   dir / "wal.cow"
 
+when defined(windows):
+  proc cCommit(fd: cint): cint {.importc: "_commit", header: "<io.h>".}
+  proc winMoveFileExW(
+      lpExistingFileName, lpNewFileName: WideCString, dwFlags: uint32
+  ): int32 {.importc: "MoveFileExW", stdcall, dynlib: "kernel32".}
+
+  const
+    MoveFileReplaceExisting = 0x1'u32
+    MoveFileWriteThrough = 0x8'u32
+else:
+  proc cRename(oldname, newname: cstring): cint {.importc: "rename", header: "<stdio.h>".}
+
 proc syncFileHandle(f: File) =
   try:
     f.flushFile()
     when defined(posix):
       discard posix.fsync(f.getFileHandle())
+    elif defined(windows):
+      discard cCommit(cint(f.getFileHandle()))
   except IOError:
     discard
 
@@ -215,17 +231,22 @@ proc appendBytes(path: string, data: openArray[byte], sync: bool): Result[void, 
   except CatchableError as e:
     err("cannot append to `" & path & "`: " & e.msg)
 
-proc cRename(oldname, newname: cstring): cint {.importc: "rename", header: "<stdio.h>".}
-
 proc atomicWriteFile(
     tmpPath, finalPath: string, data: openArray[byte], sync: bool
 ): Result[void, string] =
   let w = writeAllBytes(tmpPath, data, sync = sync)
   if w.isErr:
     return w
-  if cRename(tmpPath.cstring, finalPath.cstring) != 0:
-    return err("cannot atomically rename `" & tmpPath & "` to `" & finalPath & "`")
-  ok()
+  when defined(windows):
+    let wTmp = newWideCString(tmpPath)
+    let wDst = newWideCString(finalPath)
+    if winMoveFileExW(wTmp, wDst, MoveFileReplaceExisting or MoveFileWriteThrough) == 0:
+      return err("cannot atomically replace `" & finalPath & "` from `" & tmpPath & "`")
+    ok()
+  else:
+    if cRename(tmpPath.cstring, finalPath.cstring) != 0:
+      return err("cannot atomically rename `" & tmpPath & "` to `" & finalPath & "`")
+    ok()
 
 # --- Internal locked operations (caller holds `st.lock`) ---------------------
 

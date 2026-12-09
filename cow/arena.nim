@@ -89,8 +89,9 @@ proc allocBlock*(
     arena: var BlockArena, data: openArray[byte]
 ): Result[BlockRef, string] =
   ## Allocates a new immutable shared-heap block with `logicalRefs = 1`.
-  if data.len > int(high(uint32)):
-    return err("block exceeds maximum 4GB size")
+  when sizeof(int) > 4:
+    if data.len > int(high(uint32)):
+      return err("block exceeds maximum 4GB size")
   let need = uint64(data.len)
   if arena.maxBytes > 0'u64 and arena.liveBytes + need > arena.maxBytes:
     return err("volume full (ENOSPC)")
@@ -196,8 +197,9 @@ proc patchBlock*(
   let oldLen = int(oldHdr.len)
   let endPos = offset + delta.len
   let newLen = max(oldLen, endPos)
-  if newLen > int(high(uint32)):
-    return err("patched block exceeds maximum 4GB size")
+  when sizeof(int) > 4:
+    if newLen > int(high(uint32)):
+      return err("patched block exceeds maximum 4GB size")
 
   # Fast path: sole unshared owner with sufficient capacity -> mutate in place!
   if oldHdr.logicalRefs == 1 and oldHdr.readerRefs == 0 and newLen <= int(oldHdr.cap):
