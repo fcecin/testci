@@ -1,0 +1,21 @@
+# Package
+version       = "0.1.0"
+author        = "Fabiana Cecin"
+description   = "Single-level Copy-on-Write persistent shared memory for Nim: generational binary handles, MVCC snapshots, CRC32 WAL, zero-copy cross-thread sharing, and deterministic crash/fault simulation."
+license       = "Unlicense"
+skipDirs      = @["tests", "examples", "local"]
+
+# Dependencies
+requires "nim >= 2.2.4"
+requires "results >= 0.5.1"
+
+const tests = [
+  "test_cow_core",
+  "test_cow_persistence",
+  "test_cow_faults",
+  "test_cow_mt",
+]
+
+task test, "Run all cow test suites":
+  for t in tests:
+    exec "nim c -r --outdir:build --hints:off tests/" & t & ".nim"
