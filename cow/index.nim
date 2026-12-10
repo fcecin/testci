@@ -17,7 +17,7 @@
 
 import std/[locks, sets]
 import results
-import ./[btree, keyenc, types, volume]
+import ./[btree, codec, keyenc, types, volume]
 
 export results
 
@@ -110,6 +110,15 @@ proc openCollection*[T](
   )
   initLock(col.writeLock)
   ok(col)
+
+proc openCollection*[T](
+    vol: Volume,
+    namespace: string,
+    indexes: openArray[IndexDef[T]] = [],
+): Result[Collection[T], string] =
+  ## Opens a typed secondary-indexed collection using `cow/codec`'s automatic
+  ## portable binary serializer (`cowEncode[T]` / `cowDecode[T]`).
+  openCollection[T](vol, namespace, cowEncode[T], cowDecode[T], indexes)
 
 func primaryKey[T](col: Collection[T], pk: string): string {.inline.} =
   col.dataPrefix & pk

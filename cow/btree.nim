@@ -471,6 +471,23 @@ proc scanRange*[K, V](
   else:
     walkForward(t.root, hasStart, startKey, hasStop, stopKey, limit, result)
 
+proc scanBetween*[K, V](
+    t: BTree[K, V],
+    startKey, stopKey: K,
+    reverse = false,
+    limit = 0,
+): seq[(K, V)] =
+  ## Returns entries in bounded half-open range `[startKey, stopKey)` with both
+  ## bounds active (convenience wrapper over `scanRange`).
+  t.scanRange(
+    hasStart = true,
+    startKey = startKey,
+    hasStop = true,
+    stopKey = stopKey,
+    reverse = reverse,
+    limit = limit,
+  )
+
 proc countForward[K, V](
     node: BTreeNode[K, V],
     hasStart: bool,

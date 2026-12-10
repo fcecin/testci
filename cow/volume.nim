@@ -901,6 +901,8 @@ proc scanRange*(
 ): Result[seq[tuple[key: string, handle: BlockRef]], string] =
   ## Returns `(key, BlockRef)` pairs in half-open byte range `[startKey, stopKey)`
   ## in ascending (`reverse = false`) or descending (`reverse = true`) order.
+  ## Set `hasStart = true` / `hasStop = true` to enable bounds, or use
+  ## `scanBetween(startKey, stopKey)` / `scanPrefix(prefix)` for bounded ranges.
   if v.raw.isNil:
     return err("volume is nil")
   withLock v.raw.lock:
@@ -918,6 +920,22 @@ proc scanRange*(
     for item in rawItems:
       outItems.add((item[0], makeHandle(v.raw, item[1].slot)))
     return ok(outItems)
+
+proc scanBetween*(
+    v: Volume,
+    startKey, stopKey: string,
+    reverse = false,
+    limit = 0,
+): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+  ## Returns `(key, BlockRef)` pairs in bounded half-open byte range `[startKey, stopKey)`.
+  v.scanRange(
+    startKey = startKey,
+    stopKey = stopKey,
+    hasStart = true,
+    hasStop = true,
+    reverse = reverse,
+    limit = limit,
+  )
 
 proc scanPrefix*(
     v: Volume, prefix: string, reverse = false, limit = 0
@@ -955,6 +973,10 @@ proc countRange*(
         stopKey = stopKey,
       )
     )
+
+proc countBetween*(v: Volume, startKey, stopKey: string): Result[int, string] =
+  ## Counts live keys in bounded half-open byte range `[startKey, stopKey)`.
+  v.countRange(startKey = startKey, stopKey = stopKey, hasStart = true, hasStop = true)
 
 proc countPrefix*(v: Volume, prefix: string): Result[int, string] =
   let (hasStop, stopKey) = prefixStop(prefix)
@@ -1133,6 +1155,24 @@ proc scanRangeAt*(
       outItems.add((item[0], item[1].handle))
     return ok(outItems)
 
+proc scanBetweenAt*(
+    v: Volume,
+    snap: SnapId,
+    startKey, stopKey: string,
+    reverse = false,
+    limit = 0,
+): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+  ## Returns `(key, BlockRef)` pairs in bounded `[startKey, stopKey)` inside `snap`.
+  v.scanRangeAt(
+    snap,
+    startKey = startKey,
+    stopKey = stopKey,
+    hasStart = true,
+    hasStop = true,
+    reverse = reverse,
+    limit = limit,
+  )
+
 proc scanPrefixAt*(
     v: Volume, snap: SnapId, prefix: string, reverse = false, limit = 0
 ): Result[seq[tuple[key: string, handle: BlockRef]], string] =
@@ -1309,6 +1349,22 @@ proc openCursorAt*(
     retainSnapMem(sd)
   ok(initVolumeCursor(v, snap.snap, sd, startKey, stopKey, hasStart, hasStop, reverse))
 
+proc openBetweenCursorAt*(
+    v: Volume,
+    snap: SnapId,
+    startKey, stopKey: string,
+    reverse = false,
+): Result[VolumeCursor, string] =
+  ## Opens a lazy cursor bounded to `[startKey, stopKey)` inside `snap`.
+  v.openCursorAt(
+    snap,
+    startKey = startKey,
+    stopKey = stopKey,
+    hasStart = true,
+    hasStop = true,
+    reverse = reverse,
+  )
+
 proc openPrefixCursorAt*(
     v: Volume, snap: SnapId, prefix: string, reverse = false
 ): Result[VolumeCursor, string] =
@@ -1344,6 +1400,20 @@ proc openCursor*(
     sd.activeCursors = 1
     retainSnapMem(sd)
   ok(initVolumeCursor(v, sid, sd, startKey, stopKey, hasStart, hasStop, reverse))
+
+proc openBetweenCursor*(
+    v: Volume,
+    startKey, stopKey: string,
+    reverse = false,
+): Result[VolumeCursor, string] =
+  ## Opens a lazy snapshot cursor bounded to `[startKey, stopKey)`.
+  v.openCursor(
+    startKey = startKey,
+    stopKey = stopKey,
+    hasStart = true,
+    hasStop = true,
+    reverse = reverse,
+  )
 
 proc openPrefixCursor*(
     v: Volume, prefix: string, reverse = false

@@ -603,3 +603,80 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     var badEncoded = encodeZoneMaps(loaded)
     badEncoded.setLen(badEncoded.len - 5)
     check decodeZoneMaps(badEncoded).isErr
+
+  test "6) cow/codec default binary serializer (nested structs/enums/seqs/arrays) & Volume.scanBetween":
+    type
+      Role {.pure.} = enum
+        Edge
+        Relay
+        Store
+
+      NestedMeta = object
+        role: Role
+        roles: set[Role]
+        flags: set[char]
+        hash: array[4, byte]
+        weight: float64
+        blob: seq[byte]
+
+      RichRec = object
+        id: int
+        active: bool
+        name: string
+        tags: seq[string]
+        meta: NestedMeta
+
+    let sample = RichRec(
+      id: -42,
+      active: true,
+      name: "node\x00alpha",
+      tags: @["eu", "quic"],
+      meta: NestedMeta(
+        role: Role.Store,
+        roles: {Role.Edge, Role.Store},
+        flags: {'a', 'z'},
+        hash: [0xDE'u8, 0xAD'u8, 0xBE'u8, 0xEF'u8],
+        weight: -12.75,
+        blob: @[1'u8, 2'u8, 3'u8],
+      ),
+    )
+    let enc = cowEncode(sample)
+    check cowDecode[RichRec](enc).get() == sample
+
+    # Corrupt/truncated/trailing-garbage rejection
+    check cowDecode[RichRec](enc[0 .. ^2]).isErr
+    var trailing = enc
+    trailing.add(0xFF'u8)
+    check cowDecode[RichRec](trailing).isErr
+
+    # Zero-boilerplate Collection using default cow/codec + bounded scanBetween!
+    let vol = openVolume(dir = "").get()
+    defer: vol.close()
+    let col = openCollection[RichRec](
+      vol,
+      "rich",
+      indexes = @[
+        indexDef[RichRec](
+          "by_role",
+          proc(r: RichRec): seq[string] {.gcsafe, raises: [].} =
+            @[encodeU8(uint8(ord(r.meta.role)))],
+        )
+      ],
+    ).get()
+    col.put("r1", sample).get()
+    check col.get("r1").get() == sample
+    check col.queryExact("by_role", encodeU8(uint8(ord(Role.Store)))).get().len == 1
+
+    # Bounded scanBetween / countBetween / openBetweenCursor
+    for k in ["a", "b", "c", "d", "e"]:
+      discard vol.put("rng/" & k, toBytes(k)).get()
+    let between = vol.scanBetween("rng/b", "rng/e").get()
+    check between.mapIt(it.key) == @["rng/b", "rng/c", "rng/d"]
+    check vol.countBetween("rng/b", "rng/e").get() == 3
+    let bc = vol.openBetweenCursor("rng/b", "rng/d").get()
+    var bKeys: seq[string]
+    while bc.valid():
+      bKeys.add(bc.key())
+      discard bc.next()
+    bc.close()
+    check bKeys == @["rng/b", "rng/c"]

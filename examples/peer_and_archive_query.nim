@@ -22,28 +22,6 @@ type PeerInfo = object
   online: bool
   protocols: seq[string]
 
-proc encodePeer(p: PeerInfo): seq[byte] {.gcsafe, raises: [].} =
-  var e = newKeyEncoder(48)
-  e.addString(p.region)
-  e.addI64(p.latencyMs)
-  e.addBool(p.online)
-  e.addU32(uint32(p.protocols.len))
-  for pr in p.protocols:
-    e.addString(pr)
-  toBytes(e.toKey())
-
-proc decodePeer(data: openArray[byte]): Result[PeerInfo, string] {.gcsafe, raises: [].} =
-  var d = newKeyDecoder(fromBytes(data))
-  let region = d.readString().valueOr: return err(error)
-  let latencyMs = d.readI64().valueOr: return err(error)
-  let online = d.readBool().valueOr: return err(error)
-  let n = d.readU32().valueOr: return err(error)
-  var protos = newSeqOfCap[string](int(n))
-  for _ in 0'u32 ..< n:
-    let pr = d.readString().valueOr: return err(error)
-    protos.add(pr)
-  ok(PeerInfo(region: region, latencyMs: latencyMs, online: online, protocols: protos))
-
 proc main() =
   let baseDir = getTempDir() / ("cow_example_" & $getCurrentProcessId())
   if dirExists(baseDir): removeDir(baseDir)
@@ -54,11 +32,10 @@ proc main() =
   let vol = openVolume(dir = baseDir / "peers", createDir = true).get()
   defer: vol.close()
 
+  # Zero manual encode/decode procs: openCollection uses cow/codec automatically!
   let peers = openCollection[PeerInfo](
     vol,
     namespace = "peers",
-    encode = encodePeer,
-    decode = decodePeer,
     indexes = @[
       indexDef[PeerInfo](
         "by_region_latency",
