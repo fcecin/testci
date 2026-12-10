@@ -13,11 +13,7 @@
 {.push raises: [].}
 
 import std/[atomics, locks, os, sets, tables, typetraits]
-when defined(posix):
-  import std/posix
-elif defined(windows):
-  import std/widestrs
-import ./[arena, btree, crc32, types, wal]
+import ./[arena, btree, crc32, fsops, types, wal]
 
 export types, btree, crc32
 
@@ -33,11 +29,16 @@ type
   VolumeState = object
     id: uint32
     dir: string
+    dirLock: DirLock
     lock: Lock
     handleRefs: Atomic[int]
     closed: bool
     verifyOnRead: bool
     autoCompactWalBytes: int
+    autoCompactWalRatio: int
+    allowTruncateCorruptMidWal: bool
+    hasWalFile: bool
+    walFile: File
     arena: BlockArena
     entries: BTree[string, LiveEntry]
     snapshots: Table[uint64, OrderedTable[string, SnapEntryRef]]
@@ -101,12 +102,23 @@ proc unregisterVolume(id: uint32) {.gcsafe.} =
         dec gVolLen
         return
 
+proc closeWalHandleLocked(st: ptr VolumeState) =
+  if st.hasWalFile:
+    try:
+      st.walFile.flushFile()
+      st.walFile.close()
+    except CatchableError:
+      discard
+    st.hasWalFile = false
+
 proc destroyState(raw: ptr VolumeState) {.gcsafe.} =
   if raw.isNil:
     return
   unregisterVolume(raw.id)
   withLock raw.lock:
     raw.closed = true
+    closeWalHandleLocked(raw)
+    releaseDirLock(raw.dirLock)
     raw.entries.clear()
     raw.snapshots.clear()
     raw.scratchSlots.clear()
@@ -144,14 +156,19 @@ func id*(v: Volume): uint32 {.inline.} =
 
 proc volumeById*(volId: uint32): Result[Volume, string] {.gcsafe.} =
   ## Looks up an open `Volume` by its numeric `volId` (thread-safe & gcsafe).
+  ## Uses a CAS loop on `handleRefs > 0` so a volume whose last reference just
+  ## dropped to 0 can never be resurrected into a use-after-free.
   if volId == 0'u32:
     return err("invalid volume id 0")
   withLock gRegLock:
     for i in 0 ..< gVolLen:
       if gVolData[i].id == volId:
         let r = gVolData[i].raw
-        discard r.handleRefs.fetchAdd(1, moRelaxed)
-        return ok(Volume(raw: r))
+        var cur = r.handleRefs.load(moAcquire)
+        while cur > 0:
+          if r.handleRefs.compareExchange(cur, cur + 1, moAcquireRelease, moAcquire):
+            return ok(Volume(raw: r))
+        return err("volume #" & $volId & " is closing")
   err("volume #" & $volId & " is not open")
 
 # --- Disk I/O helpers (isolated, `{.raises: [].}`) ---------------------------
@@ -165,91 +182,39 @@ proc snapTmpPath(dir: string): string {.inline.} =
 proc walPath(dir: string): string {.inline.} =
   dir / "wal.cow"
 
-when defined(windows):
-  proc cCommit(fd: cint): cint {.importc: "_commit", header: "<io.h>".}
-  proc winMoveFileExW(
-      lpExistingFileName, lpNewFileName: WideCString, dwFlags: uint32
-  ): int32 {.importc: "MoveFileExW", stdcall, dynlib: "kernel32".}
-
-  const
-    MoveFileReplaceExisting = 0x1'u32
-    MoveFileWriteThrough = 0x8'u32
-else:
-  proc cRename(oldname, newname: cstring): cint {.importc: "rename", header: "<stdio.h>".}
-
-proc syncFileHandle(f: File) =
+proc appendWalFrameDiskLocked(
+    st: ptr VolumeState, frame: openArray[byte], sync: bool
+): Result[void, string] =
+  let path = walPath(st.dir)
+  var createdNew = false
+  if not st.hasWalFile:
+    createdNew = not fileExists(path)
+    try:
+      st.walFile = open(path, fmAppend)
+      st.hasWalFile = true
+    except CatchableError as e:
+      return err("cannot open WAL `" & path & "` for append: " & e.msg)
   try:
-    f.flushFile()
-    when defined(posix):
-      discard posix.fsync(f.getFileHandle())
-    elif defined(windows):
-      discard cCommit(cint(f.getFileHandle()))
-  except IOError:
-    discard
-
-proc readAllBytes(path: string): Result[seq[byte], string] =
-  try:
-    if not fileExists(path):
-      return ok(newSeq[byte]())
-    let f = open(path, fmRead)
-    defer: f.close()
-    let sz = int(f.getFileSize())
-    var buf = newSeq[byte](sz)
-    if sz > 0:
-      let got = f.readBuffer(addr buf[0], sz)
-      buf.setLen(got)
-    ok(buf)
-  except CatchableError as e:
-    err("cannot read `" & path & "`: " & e.msg)
-
-proc writeAllBytes(path: string, data: openArray[byte], sync: bool): Result[void, string] =
-  try:
-    let f = open(path, fmWrite)
-    defer: f.close()
-    if data.len > 0:
-      let written = f.writeBuffer(unsafeAddr data[0], data.len)
-      if written != data.len:
-        return err("short write to `" & path & "`")
-    if sync:
-      syncFileHandle(f)
-    else:
-      f.flushFile()
-    ok()
-  except CatchableError as e:
-    err("cannot write `" & path & "`: " & e.msg)
-
-proc appendBytes(path: string, data: openArray[byte], sync: bool): Result[void, string] =
-  try:
-    let f = open(path, fmAppend)
-    defer: f.close()
-    if data.len > 0:
-      let written = f.writeBuffer(unsafeAddr data[0], data.len)
-      if written != data.len:
+    if frame.len > 0:
+      let written = st.walFile.writeBuffer(unsafeAddr frame[0], frame.len)
+      if written != frame.len:
+        closeWalHandleLocked(st)
         return err("short append to `" & path & "`")
     if sync:
-      syncFileHandle(f)
+      let sr = syncFileHandle(st.walFile)
+      if sr.isErr:
+        closeWalHandleLocked(st)
+        return err("WAL sync failed: " & sr.error)
+      if createdNew:
+        let dr = fsyncDir(st.dir)
+        if dr.isErr:
+          return err("WAL dir fsync failed: " & dr.error)
     else:
-      f.flushFile()
+      st.walFile.flushFile()
     ok()
   except CatchableError as e:
+    closeWalHandleLocked(st)
     err("cannot append to `" & path & "`: " & e.msg)
-
-proc atomicWriteFile(
-    tmpPath, finalPath: string, data: openArray[byte], sync: bool
-): Result[void, string] =
-  let w = writeAllBytes(tmpPath, data, sync = sync)
-  if w.isErr:
-    return w
-  when defined(windows):
-    let wTmp = newWideCString(tmpPath)
-    let wDst = newWideCString(finalPath)
-    if winMoveFileExW(wTmp, wDst, MoveFileReplaceExisting or MoveFileWriteThrough) == 0:
-      return err("cannot atomically replace `" & finalPath & "` from `" & tmpPath & "`")
-    ok()
-  else:
-    if cRename(tmpPath.cstring, finalPath.cstring) != 0:
-      return err("cannot atomically rename `" & tmpPath & "` to `" & finalPath & "`")
-    ok()
 
 # --- Internal locked operations (caller holds `st.lock`) ---------------------
 
@@ -346,6 +311,11 @@ proc recoverFromBuffersLocked(
   var truncated = false
   if walBuf.len > 0:
     let decoded = decodeWalFrames(walBuf, sinceSeq = st.durableFrameSeq)
+    if decoded.corruptMiddle and not st.allowTruncateCorruptMidWal:
+      return err(
+        "corrupted WAL frame detected in middle of WAL at byte " &
+        $decoded.validBytes & " (refusing to silently discard later frames)"
+      )
     truncated = decoded.truncatedTail
     if truncated:
       walBuf.setLen(decoded.validBytes)
@@ -359,8 +329,9 @@ proc recoverFromBuffersLocked(
 
   st.walSize = walBuf.len
   if truncated and st.dir.len > 0:
-    # Truncate corrupted trailing WAL bytes on disk cleanly.
-    let w = writeAllBytes(walPath(st.dir), walBuf, sync = true)
+    # Shrink torn trailing bytes in place via ftruncate (never O_TRUNC valid prefix!).
+    closeWalHandleLocked(st)
+    let w = truncateFileInPlace(walPath(st.dir), int64(walBuf.len), sync = true)
     if w.isErr:
       return err(w.error)
 
@@ -379,15 +350,18 @@ proc saveLocked(st: ptr VolumeState): Result[uint64, string] =
     snapEntries.add(SnapEntry(key: k, version: ent.version, data: data))
   let encoded = encodeSnapshot(st.durableFrameSeq, snapEntries)
   if st.dir.len > 0:
+    # 1. Atomically write snapshot.cow.tmp -> fsync -> rename -> fsync(dirfd)
     let w = atomicWriteFile(
       snapTmpPath(st.dir), snapPath(st.dir), encoded, sync = true
     )
     if w.isErr:
       return err(w.error)
-    var emptyWal: array[0, byte]
-    let tw = writeAllBytes(walPath(st.dir), emptyWal, sync = true)
-    if tw.isErr:
-      return err(tw.error)
+    # 2. Only AFTER snapshot rename is durable in the directory, truncate wal.cow!
+    closeWalHandleLocked(st)
+    if fileExists(walPath(st.dir)):
+      let tw = truncateFileInPlace(walPath(st.dir), 0'i64, sync = true)
+      if tw.isErr:
+        return err(tw.error)
     st.snapBytes.setLen(0)
     st.walBytes.setLen(0)
   else:
@@ -397,13 +371,24 @@ proc saveLocked(st: ptr VolumeState): Result[uint64, string] =
   st.walSize = 0
   ok(st.durableFrameSeq)
 
+proc shouldAutoCompactLocked(st: ptr VolumeState): bool {.inline.} =
+  if st.autoCompactWalBytes <= 0:
+    return false
+  let ratioFloor =
+    if st.autoCompactWalRatio > 0:
+      int(min(st.arena.liveBytes * uint64(st.autoCompactWalRatio), uint64(high(int))))
+    else:
+      0
+  let threshold = max(st.autoCompactWalBytes, ratioFloor)
+  st.walSize >= threshold
+
 proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, string] =
   if st.pendingOps.len == 0:
     return ok(st.durableFrameSeq)
   let nextSeq = st.durableFrameSeq + 1'u64
   let frame = encodeWalFrame(nextSeq, st.pendingOps)
   if st.dir.len > 0:
-    let a = appendBytes(walPath(st.dir), frame, sync = sync)
+    let a = appendWalFrameDiskLocked(st, frame, sync = sync)
     if a.isErr:
       return err(a.error)
   else:
@@ -413,7 +398,7 @@ proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, string] =
   st.walSize += frame.len
   st.durableFrameSeq = nextSeq
   st.pendingOps.setLen(0)
-  if st.autoCompactWalBytes > 0 and st.walSize >= st.autoCompactWalBytes:
+  if shouldAutoCompactLocked(st):
     let sRes = saveLocked(st)
     if sRes.isErr:
       return err(sRes.error)
@@ -428,16 +413,21 @@ proc openVolume*(
     createDir = true,
     deleteData = false,
     autoCompactWalBytes = 0,
+    autoCompactWalRatio = 2,
+    allowTruncateCorruptMidWal = false,
 ): Result[Volume, string] =
   ## Opens a persistent Copy-on-Write shared memory volume.
   ## * `dir = ""`: RAM-backed persistent volume (uses identical CRC32 WAL &
   ##   snapshot framing in memory — ideal for zero-copy IPC, cross-thread
   ##   sharing, replication, and deterministic simulation testing).
   ## * `dir = "/path/to/dir"`: directory-backed `logkv`-style durable volume
-  ##   persisting `snapshot.cow` + `wal.cow` with automatic garbage-tail recovery
-  ##   (does NOT mirror snapshot/WAL files in RAM).
+  ##   protected by an exclusive OS directory lock (`<dir>/.lock`), persisting
+  ##   `snapshot.cow` + `wal.cow` with `fsync(dirfd)` and in-place `ftruncate`
+  ##   torn-tail recovery (does NOT mirror snapshot/WAL files in RAM).
   ## * `autoCompactWalBytes > 0`: automatically runs `save()` after `flush()`
-  ##   whenever `walBytes >= autoCompactWalBytes` so WAL stays strictly bounded.
+  ##   whenever `walBytes >= max(autoCompactWalBytes, liveBytes * autoCompactWalRatio)`
+  ##   so both WAL size and snapshot write amplification stay bounded.
+  var dirLock: DirLock
   if dir.len > 0:
     try:
       if deleteData and dirExists(dir):
@@ -449,13 +439,20 @@ proc openVolume*(
           return err("volume directory does not exist: `" & dir & "`")
     except Exception as e:
       return err("cannot prepare volume directory `" & dir & "`: " & e.msg)
+    let lkRes = acquireDirLock(dir)
+    if lkRes.isErr:
+      return err(lkRes.error)
+    dirLock = lkRes.value
 
   let volId = allocVolId()
   let raw = createShared(VolumeState)
   raw.id = volId
   raw.dir = dir
+  raw.dirLock = dirLock
   raw.verifyOnRead = verifyOnRead
   raw.autoCompactWalBytes = max(0, autoCompactWalBytes)
+  raw.autoCompactWalRatio = max(0, autoCompactWalRatio)
+  raw.allowTruncateCorruptMidWal = allowTruncateCorruptMidWal
   raw.arena = initArena(volId, maxBytes = maxBytes)
   raw.entries = initBTree[string, LiveEntry]()
   raw.handleRefs.store(1, moRelaxed)
@@ -490,8 +487,9 @@ proc openVolume*(
   ok(Volume(raw: raw))
 
 proc close*(v: Volume, flushFirst = false) =
-  ## Closes `v`, optionally flushing buffered writes first, unregisters `v.id`,
-  ## and releases all arena blocks and snapshots. Safe to call more than once.
+  ## Closes `v`, optionally flushing buffered writes first, releases the
+  ## directory lock and WAL handle, unregisters `v.id`, and releases all arena
+  ## blocks and snapshots. Safe to call more than once.
   if v.raw.isNil:
     return
   unregisterVolume(v.raw.id)
@@ -501,6 +499,8 @@ proc close*(v: Volume, flushFirst = false) =
     if flushFirst:
       discard flushLocked(v.raw, sync = true)
     v.raw.closed = true
+    closeWalHandleLocked(v.raw)
+    releaseDirLock(v.raw.dirLock)
     v.raw.entries.clear()
     v.raw.snapshots.clear()
     v.raw.scratchSlots.clear()
@@ -738,15 +738,41 @@ proc commit*(
           addBytes += max(baseLen, uint64(op.offset) + uint64(op.data.len))
       if v.raw.arena.liveBytes + addBytes > v.raw.arena.maxBytes:
         return err("volume full (ENOSPC)")
+    if flushNow:
+      # Write-before-apply: persist the WAL frame BEFORE mutating live RAM so
+      # a disk ENOSPC/EIO error leaves RAM and disk 100% consistent!
+      let nextSeq = v.raw.durableFrameSeq + 1'u64
+      var combinedOps = newSeqOfCap[WalOp](v.raw.pendingOps.len + batch.ops.len)
+      for op in v.raw.pendingOps:
+        combinedOps.add(op)
+      for op in batch.ops:
+        combinedOps.add(op)
+      let frame = encodeWalFrame(nextSeq, combinedOps)
+      if v.raw.dir.len > 0:
+        let a = appendWalFrameDiskLocked(v.raw, frame, sync = sync)
+        if a.isErr:
+          return err(a.error)
+      else:
+        let oldLen = v.raw.walBytes.len
+        v.raw.walBytes.setLen(oldLen + frame.len)
+        copyMem(addr v.raw.walBytes[oldLen], unsafeAddr frame[0], frame.len)
+      v.raw.walSize += frame.len
+      v.raw.durableFrameSeq = nextSeq
+      v.raw.pendingOps.setLen(0)
+      for op in batch.ops:
+        let r = applyOpLocked(v.raw, op)
+        if r.isErr:
+          return err(r.error)
+      if shouldAutoCompactLocked(v.raw):
+        let sRes = saveLocked(v.raw)
+        if sRes.isErr:
+          return err(sRes.error)
+      return ok()
     for op in batch.ops:
       let r = applyOpLocked(v.raw, op)
       if r.isErr:
         return err(r.error)
       v.raw.pendingOps.add(op)
-    if flushNow:
-      let f = flushLocked(v.raw, sync = sync)
-      if f.isErr:
-        return err(f.error)
     return ok()
 
 # --- Volatile-to-Durable Promotion (zero-copy ingress -> storage) ------------
@@ -947,7 +973,8 @@ proc open*(v: Volume, key: uint64): Result[BlockRef, string] =
   v.open(cowKey(key))
 
 proc snapshot*(v: Volume): Result[SnapId, string] =
-  ## Takes an O(1) Copy-on-Write MVCC snapshot of the entire live volume.
+  ## Takes a Copy-on-Write MVCC snapshot of the entire live volume (zero-copy
+  ## O(1) block sharing; clones the key index in O(K)).
   if v.raw.isNil:
     return err("volume is nil")
   withLock v.raw.lock:
@@ -1210,7 +1237,7 @@ proc applyFrames*(
       let enc = encodeWalFrame(frame.seqNo, frame.ops)
       if v.raw.dir.len > 0:
         if persist:
-          let a = appendBytes(walPath(v.raw.dir), enc, sync = true)
+          let a = appendWalFrameDiskLocked(v.raw, enc, sync = true)
           if a.isErr:
             return err(a.error)
           v.raw.walSize += enc.len
@@ -1269,9 +1296,10 @@ proc crash*(
       tornBytes = torn
     if v.raw.dir.len > 0:
       if tornBytes.len > 0:
-        discard appendBytes(walPath(v.raw.dir), tornBytes, sync = false)
+        discard appendWalFrameDiskLocked(v.raw, tornBytes, sync = false)
       if extraGarbage.len > 0:
-        discard appendBytes(walPath(v.raw.dir), extraGarbage, sync = false)
+        discard appendWalFrameDiskLocked(v.raw, extraGarbage, sync = false)
+      closeWalHandleLocked(v.raw)
       let sRes = readAllBytes(snapPath(v.raw.dir))
       if sRes.isErr:
         return err(sRes.error)

@@ -203,14 +203,14 @@ proc patchBlock*(
 
   # Fast path: sole unshared owner with sufficient capacity -> mutate in place!
   if oldHdr.logicalRefs == 1 and oldHdr.readerRefs == 0 and newLen <= int(oldHdr.cap):
+    let growth = uint64(newLen - oldLen)
+    if growth > 0'u64 and arena.maxBytes > 0'u64 and arena.liveBytes + growth > arena.maxBytes:
+      return err("volume full (ENOSPC)")
     let dp = dataPtr(oldHdr)
     if offset > oldLen:
       zeroMem(addr dp[oldLen], offset - oldLen)
     if delta.len > 0:
       copyMem(addr dp[offset], unsafeAddr delta[0], delta.len)
-    let growth = uint64(newLen - oldLen)
-    if growth > 0'u64 and arena.maxBytes > 0'u64 and arena.liveBytes + growth > arena.maxBytes:
-      return err("volume full (ENOSPC)")
     oldHdr.len = uint32(newLen)
     arena.liveBytes += growth
     oldHdr.crc = crc32(dp, newLen)

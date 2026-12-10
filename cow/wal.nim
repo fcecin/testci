@@ -8,10 +8,11 @@
 ##   [payloadLen bytes]:
 ##     [4B opCount]
 ##     repeat opCount:
-##       [1B opKind: 1=Put, 2=Del, 3=Patch]
+##       [1B opKind: 1=Put, 2=Del, 3=Patch, 4=DelRange]
 ##       [4B keyLen] [keyLen bytes]
-##       if Put:   [4B dataLen] [dataLen bytes]
-##       if Patch: [4B offset]  [4B dataLen] [dataLen bytes]
+##       if Put:      [4B dataLen] [dataLen bytes]
+##       if Patch:    [4B offset]  [4B dataLen] [dataLen bytes]
+##       if DelRange: [4B hasStop] [4B stopLen] [stopLen bytes]
 ##
 ## Snapshot wire layout (little-endian):
 ##   [4B magic "CSNP"] [4B version=1] [8B lastFrameSeq] [4B entryCount]
@@ -38,6 +39,7 @@ type
     frames*: seq[WalFrame]
     validBytes*: int
     truncatedTail*: bool
+    corruptMiddle*: bool ## True if a valid intact frame exists AFTER the corrupted frame.
 
   SnapEntry* = object
     key*: string
@@ -143,14 +145,40 @@ proc encodeWalFrame*(seqNo: uint64, ops: openArray[WalOp]): seq[byte] =
   result.putU32(not crc)
   result.putRaw(payload)
 
+proc hasValidFrameAfter(raw: openArray[byte], startPos: int): bool =
+  ## Scans `raw[startPos ..< raw.len]` for any subsequent intact CRC32-verified
+  ## WAL frame. Used to distinguish mid-WAL bit-rot from a genuine torn tail.
+  var i = startPos
+  while i + WalHeaderSize <= raw.len:
+    if raw[i] == WalMagic[0] and raw[i + 1] == WalMagic[1] and
+        raw[i + 2] == WalMagic[2] and raw[i + 3] == WalMagic[3]:
+      var p = i + 4
+      var ver, payLen, storedCrc: uint32
+      var seqNo: uint64
+      if getU32(raw, p, ver) and ver == FormatVersion and
+          getU64(raw, p, seqNo) and
+          getU32(raw, p, payLen) and
+          getU32(raw, p, storedCrc):
+        let payloadStart = p
+        let frameEnd = payloadStart + int(payLen)
+        if frameEnd >= payloadStart and frameEnd <= raw.len:
+          var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(i, i + 19))
+          if payLen > 0'u32:
+            c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
+          if (not c) == storedCrc:
+            return true
+    inc i
+  false
+
 proc decodeWalFrames*(
     raw: openArray[byte],
     sinceSeq: uint64 = 0'u64,
     stopAtSeq: uint64 = high(uint64),
 ): WalDecodeResult =
   ## Sequentially decodes WAL frames from `raw`. Stops cleanly on EOF or on any
-  ## truncated/corrupted trailing frame (setting `truncatedTail = true` and
-  ## `validBytes` to the exact end of the last intact frame).
+  ## truncated/corrupted frame, distinguishing a torn tail (`truncatedTail = true`,
+  ## `corruptMiddle = false`) from corruption followed by later valid frames
+  ## (`corruptMiddle = true`).
   var pos = 0
   while pos < raw.len:
     let frameStart = pos
@@ -160,6 +188,7 @@ proc decodeWalFrames*(
     if raw[pos] != WalMagic[0] or raw[pos + 1] != WalMagic[1] or
         raw[pos + 2] != WalMagic[2] or raw[pos + 3] != WalMagic[3]:
       result.truncatedTail = true
+      result.corruptMiddle = hasValidFrameAfter(raw, frameStart + 1)
       break
     pos += 4
     var ver, payLen, storedCrc: uint32
@@ -169,11 +198,13 @@ proc decodeWalFrames*(
         not getU32(raw, pos, payLen) or
         not getU32(raw, pos, storedCrc):
       result.truncatedTail = true
+      result.corruptMiddle = hasValidFrameAfter(raw, frameStart + 4)
       break
     let payloadStart = pos
     let frameEnd = payloadStart + int(payLen)
     if frameEnd < payloadStart or frameEnd > raw.len:
       result.truncatedTail = true
+      result.corruptMiddle = hasValidFrameAfter(raw, frameStart + 4)
       break
     # Verify IEEE CRC32 over header[0..19] + payload.
     var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(frameStart, frameStart + 19))
@@ -181,6 +212,7 @@ proc decodeWalFrames*(
       c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
     if (not c) != storedCrc:
       result.truncatedTail = true
+      result.corruptMiddle = hasValidFrameAfter(raw, frameEnd)
       break
 
     # Decode ops inside the verified payload.

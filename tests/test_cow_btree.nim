@@ -133,7 +133,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
       if dirExists(dir):
         removeDir(dir)
 
-    let v = openVolume(dir = dir, autoCompactWalBytes = 256).get()
+    let v = openVolume(dir = dir, autoCompactWalBytes = 256, autoCompactWalRatio = 0).get()
     defer:
       v.close()
 
