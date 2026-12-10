@@ -1,0 +1,485 @@
+## Per-segment Zone Maps & Bloom Filters (`cow/zonemap.nim`).
+##
+## Lightweight Parquet/ClickHouse-style segment pruning for immutable cold
+## segments in `cow/segments`:
+## * Tracks per-segment `recordCount`, integer min/max range (e.g. timestamps
+##   or block heights), lexicographic min/max key range, and named per-field
+##   Bloom filters (`topic`, `sender`, `hash`, etc.).
+## * Evaluates `ZoneQuery` predicates (range overlap + multi-field `AND` / `IN`
+##   Bloom probes) in O(1) RAM per segment to skip 95–99%+ of cold segments
+##   before touching disk.
+## * Serializes compactly and persists atomically via `SegmentStore.writeMeta` /
+##   `readMeta` (CRC32-framed, crash-atomic rename + `fsyncDir`).
+
+{.push raises: [].}
+
+import std/math
+import results
+import ./[segments, types]
+
+export results
+
+const
+  ZoneMapMagic = [byte('C'), byte('Z'), byte('M'), byte('1')]
+  ZoneMapVersion = 1'u32
+
+type
+  BloomFilter* = object
+    numBits*: uint32
+    hashCount*: uint8
+    bits*: seq[byte]
+
+  FieldBloom* = object
+    field*: string
+    filter*: BloomFilter
+
+  SegmentZoneMap* = object
+    segId*: uint64
+    recordCount*: uint32
+    hasIntRange*: bool
+    minInt*: int64
+    maxInt*: int64
+    hasKeyRange*: bool
+    minKey*: string
+    maxKey*: string
+    blooms*: seq[FieldBloom]
+
+  ZoneFieldClause* = object
+    field*: string
+    values*: seq[string] ## Matches if ANY value in `values` might exist in `field`.
+
+  ZoneQuery* = object
+    hasMinInt*: bool
+    minInt*: int64
+    hasMaxInt*: bool
+    maxInt*: int64
+    maxIntExclusive*: bool
+    hasMinKey*: bool
+    minKey*: string
+    hasMaxKey*: bool
+    maxKey*: string
+    maxKeyExclusive*: bool
+    clauses*: seq[ZoneFieldClause] ## All clauses are ANDed together.
+
+# --- Deterministic double-hashing Bloom Filter -------------------------------
+
+func mix64(x: uint64): uint64 {.inline.} =
+  var z = x + 0x9E3779B97F4A7C15'u64
+  z = (z xor (z shr 30)) * 0xBF58476D1CE4E5B9'u64
+  z = (z xor (z shr 27)) * 0x94D049BB133111EB'u64
+  z xor (z shr 31)
+
+func hashPair(data: openArray[byte]): tuple[h1, h2: uint64] {.inline.} =
+  var a = 0xCBF29CE484222325'u64
+  var b = 0x84222325CBF29CE4'u64
+  for x in data:
+    a = (a xor uint64(x)) * 0x100000001B3'u64
+    b = (b xor (uint64(x) + 0x9E'u64)) * 0x00000100000001B3'u64
+  let h1 = mix64(a xor uint64(data.len))
+  let h2 = mix64(b xor (a shr 17)) or 1'u64
+  (h1, h2)
+
+func initBloom*(numBits = 1024, hashCount = 4): BloomFilter =
+  ## Initializes an empty Bloom filter with `numBits` bits (rounded up to a
+  ## multiple of 8, min 64) and `hashCount` probes (clamped to `1..16`).
+  let clampedBits = max(64, numBits)
+  let byteLen = (clampedBits + 7) div 8
+  let k = uint8(max(1, min(16, hashCount)))
+  BloomFilter(
+    numBits: uint32(byteLen * 8),
+    hashCount: k,
+    bits: newSeq[byte](byteLen),
+  )
+
+func initBloomFor*(expectedItems: int, fpRate = 0.01): BloomFilter =
+  ## Sizes a Bloom filter automatically for `expectedItems` at target false-positive
+  ## probability `fpRate` (default 1%).
+  let n = float64(max(1, expectedItems))
+  let p = max(1e-6, min(0.5, fpRate))
+  let ln2 = ln(2.0)
+  let rawBits = ceil(-n * ln(p) / (ln2 * ln2))
+  let clampedBits = int(max(64.0, min(float64(1 shl 24), rawBits)))
+  let k = int(round((float64(clampedBits) / n) * ln2))
+  initBloom(numBits = clampedBits, hashCount = k)
+
+proc add*(bf: var BloomFilter, data: openArray[byte]) =
+  if bf.numBits == 0'u32 or bf.bits.len == 0:
+    return
+  let (h1, h2) = hashPair(data)
+  let m = uint64(bf.numBits)
+  for i in 0'u8 ..< bf.hashCount:
+    let bitIdx = (h1 + uint64(i) * h2) mod m
+    let byteIdx = int(bitIdx shr 3)
+    let mask = byte(1'u8 shl (bitIdx and 7'u64))
+    bf.bits[byteIdx] = bf.bits[byteIdx] or mask
+
+proc add*(bf: var BloomFilter, s: string) {.inline.} =
+  if s.len == 0:
+    var empty: array[0, byte]
+    bf.add(empty)
+  else:
+    bf.add(s.toOpenArrayByte(0, s.len - 1))
+
+func mightContain*(bf: BloomFilter, data: openArray[byte]): bool =
+  ## Returns `false` if `data` is guaranteed absent, or `true` if it may be present.
+  if bf.numBits == 0'u32 or bf.bits.len == 0:
+    return true
+  let (h1, h2) = hashPair(data)
+  let m = uint64(bf.numBits)
+  for i in 0'u8 ..< bf.hashCount:
+    let bitIdx = (h1 + uint64(i) * h2) mod m
+    let byteIdx = int(bitIdx shr 3)
+    let mask = byte(1'u8 shl (bitIdx and 7'u64))
+    if (bf.bits[byteIdx] and mask) == 0'u8:
+      return false
+  true
+
+func mightContain*(bf: BloomFilter, s: string): bool {.inline.} =
+  if s.len == 0:
+    var empty: array[0, byte]
+    return bf.mightContain(empty)
+  bf.mightContain(s.toOpenArrayByte(0, s.len - 1))
+
+proc merge*(dst: var BloomFilter, other: BloomFilter): Result[void, string] =
+  ## Bitwise-OR merges `other` into `dst` (both filters must share dimensions).
+  if dst.numBits != other.numBits or dst.hashCount != other.hashCount or
+      dst.bits.len != other.bits.len:
+    return err("cannot merge Bloom filters with different dimensions")
+  for i in 0 ..< dst.bits.len:
+    dst.bits[i] = dst.bits[i] or other.bits[i]
+  ok()
+
+func setBits*(bf: BloomFilter): int =
+  ## Counts populated bits in `bf`.
+  for b in bf.bits:
+    var v = b
+    while v != 0'u8:
+      v = v and (v - 1'u8)
+      inc result
+
+# --- SegmentZoneMap construction & pruning -----------------------------------
+
+proc initZoneMap*(
+    segId: uint64,
+    bloomSpecs: openArray[tuple[field: string, expectedItems: int, fpRate: float64]] = [],
+): SegmentZoneMap =
+  result = SegmentZoneMap(segId: segId)
+  for spec in bloomSpecs:
+    result.blooms.add(
+      FieldBloom(
+        field: spec.field,
+        filter: initBloomFor(spec.expectedItems, spec.fpRate),
+      )
+    )
+
+proc addBloomField*(zm: var SegmentZoneMap, field: string, filter: BloomFilter) =
+  for i in 0 ..< zm.blooms.len:
+    if zm.blooms[i].field == field:
+      zm.blooms[i].filter = filter
+      return
+  zm.blooms.add(FieldBloom(field: field, filter: filter))
+
+proc observeRecord*(zm: var SegmentZoneMap) {.inline.} =
+  inc zm.recordCount
+
+proc observeInt*(zm: var SegmentZoneMap, v: int64) {.inline.} =
+  if not zm.hasIntRange:
+    zm.hasIntRange = true
+    zm.minInt = v
+    zm.maxInt = v
+  else:
+    if v < zm.minInt: zm.minInt = v
+    if v > zm.maxInt: zm.maxInt = v
+
+proc observeKey*(zm: var SegmentZoneMap, k: string) =
+  if not zm.hasKeyRange:
+    zm.hasKeyRange = true
+    zm.minKey = k
+    zm.maxKey = k
+  else:
+    if k < zm.minKey: zm.minKey = k
+    if k > zm.maxKey: zm.maxKey = k
+
+proc observeField*(zm: var SegmentZoneMap, field: string, value: string) =
+  for i in 0 ..< zm.blooms.len:
+    if zm.blooms[i].field == field:
+      zm.blooms[i].filter.add(value)
+      return
+
+proc observeField*(zm: var SegmentZoneMap, field: string, value: openArray[byte]) =
+  for i in 0 ..< zm.blooms.len:
+    if zm.blooms[i].field == field:
+      zm.blooms[i].filter.add(value)
+      return
+
+func addFieldEq*(q: var ZoneQuery, field, value: string) =
+  ## Adds an `AND field == value` Bloom probe to `q`.
+  q.clauses.add(ZoneFieldClause(field: field, values: @[value]))
+
+func addFieldIn*(q: var ZoneQuery, field: string, values: openArray[string]) =
+  ## Adds an `AND field IN values` Bloom probe to `q`.
+  q.clauses.add(ZoneFieldClause(field: field, values: @values))
+
+func overlapsIntRange*(
+    zm: SegmentZoneMap,
+    minInt: int64,
+    maxInt: int64,
+    hasMin = true,
+    hasMax = true,
+    maxExclusive = false,
+): bool =
+  if not zm.hasIntRange:
+    return true
+  if hasMin and zm.maxInt < minInt:
+    return false
+  if hasMax:
+    if maxExclusive:
+      if zm.minInt >= maxInt:
+        return false
+    else:
+      if zm.minInt > maxInt:
+        return false
+  true
+
+func overlapsKeyRange*(
+    zm: SegmentZoneMap,
+    minKey: string,
+    maxKey: string,
+    hasMin = true,
+    hasMax = true,
+    maxExclusive = false,
+): bool =
+  if not zm.hasKeyRange:
+    return true
+  if hasMin and zm.maxKey < minKey:
+    return false
+  if hasMax:
+    if maxExclusive:
+      if not (zm.minKey < maxKey):
+        return false
+    else:
+      if zm.minKey > maxKey:
+        return false
+  true
+
+func mightHaveField*(zm: SegmentZoneMap, field, value: string): bool =
+  for fb in zm.blooms:
+    if fb.field == field:
+      return fb.filter.mightContain(value)
+  true # Conservative when field has no bloom registered.
+
+func matches*(zm: SegmentZoneMap, q: ZoneQuery): bool =
+  ## Returns `false` if segment `zm` is guaranteed to contain zero matching
+  ## records (safe to skip without reading disk), or `true` if it must be scanned.
+  if q.hasMinInt or q.hasMaxInt:
+    if not zm.overlapsIntRange(
+      q.minInt, q.maxInt, q.hasMinInt, q.hasMaxInt, q.maxIntExclusive
+    ):
+      return false
+  if q.hasMinKey or q.hasMaxKey:
+    if not zm.overlapsKeyRange(
+      q.minKey, q.maxKey, q.hasMinKey, q.hasMaxKey, q.maxKeyExclusive
+    ):
+      return false
+  for clause in q.clauses:
+    if clause.values.len == 0:
+      return false
+    var foundField = false
+    var anyMatch = false
+    for fb in zm.blooms:
+      if fb.field == clause.field:
+        foundField = true
+        for v in clause.values:
+          if fb.filter.mightContain(v):
+            anyMatch = true
+            break
+        break
+    if foundField and not anyMatch:
+      return false
+  true
+
+func pruneSegments*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[uint64] =
+  ## Returns the `segId`s of segments that cannot be ruled out by `q`.
+  for zm in maps:
+    if zm.matches(q):
+      result.add(zm.segId)
+
+func pruneZoneMaps*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[SegmentZoneMap] =
+  for zm in maps:
+    if zm.matches(q):
+      result.add(zm)
+
+# --- Compact Binary Codec & SegmentStore Persistence -------------------------
+
+proc appendU32LE(dst: var seq[byte], v: uint32) {.inline.} =
+  dst.add(byte(v and 0xFF'u32))
+  dst.add(byte((v shr 8) and 0xFF'u32))
+  dst.add(byte((v shr 16) and 0xFF'u32))
+  dst.add(byte((v shr 24) and 0xFF'u32))
+
+proc appendU64LE(dst: var seq[byte], v: uint64) {.inline.} =
+  for shift in [0, 8, 16, 24, 32, 40, 48, 56]:
+    dst.add(byte((v shr shift) and 0xFF'u64))
+
+proc appendStr(dst: var seq[byte], s: string) =
+  dst.appendU32LE(uint32(s.len))
+  for ch in s:
+    dst.add(byte(ch))
+
+proc readU8(src: openArray[byte], pos: var int): Result[uint8, string] =
+  if pos + 1 > src.len:
+    return err("truncated zone map u8")
+  result = ok(src[pos])
+  inc pos
+
+proc readU32LE(src: openArray[byte], pos: var int): Result[uint32, string] =
+  if pos + 4 > src.len:
+    return err("truncated zone map u32")
+  let v =
+    uint32(src[pos]) or
+    (uint32(src[pos + 1]) shl 8) or
+    (uint32(src[pos + 2]) shl 16) or
+    (uint32(src[pos + 3]) shl 24)
+  pos += 4
+  ok(v)
+
+proc readU64LE(src: openArray[byte], pos: var int): Result[uint64, string] =
+  if pos + 8 > src.len:
+    return err("truncated zone map u64")
+  var v = 0'u64
+  for i in 0 ..< 8:
+    v = v or (uint64(src[pos + i]) shl (i * 8))
+  pos += 8
+  ok(v)
+
+proc readStr(src: openArray[byte], pos: var int): Result[string, string] =
+  let nRes = readU32LE(src, pos)
+  if nRes.isErr:
+    return err(nRes.error)
+  let n = int(nRes.value)
+  if n < 0 or pos + n > src.len:
+    return err("truncated zone map string")
+  var s = newString(n)
+  if n > 0:
+    copyMem(addr s[0], unsafeAddr src[pos], n)
+  pos += n
+  ok(s)
+
+proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
+  for b in ZoneMapMagic:
+    result.add(b)
+  result.appendU32LE(ZoneMapVersion)
+  result.appendU32LE(uint32(maps.len))
+  for zm in maps:
+    result.appendU64LE(zm.segId)
+    result.appendU32LE(zm.recordCount)
+    var flags = 0'u8
+    if zm.hasIntRange: flags = flags or 1'u8
+    if zm.hasKeyRange: flags = flags or 2'u8
+    result.add(flags)
+    if zm.hasIntRange:
+      result.appendU64LE(cast[uint64](zm.minInt))
+      result.appendU64LE(cast[uint64](zm.maxInt))
+    if zm.hasKeyRange:
+      result.appendStr(zm.minKey)
+      result.appendStr(zm.maxKey)
+    result.appendU32LE(uint32(zm.blooms.len))
+    for fb in zm.blooms:
+      result.appendStr(fb.field)
+      result.appendU32LE(fb.filter.numBits)
+      result.add(fb.filter.hashCount)
+      result.appendU32LE(uint32(fb.filter.bits.len))
+      for b in fb.filter.bits:
+        result.add(b)
+
+proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], string] =
+  if data.len < 12:
+    return err("zone map payload too short")
+  for i in 0 ..< 4:
+    if data[i] != ZoneMapMagic[i]:
+      return err("invalid zone map magic")
+  var pos = 4
+  let verRes = readU32LE(data, pos)
+  if verRes.isErr:
+    return err(verRes.error)
+  if verRes.value != ZoneMapVersion:
+    return err("unsupported zone map version: " & $verRes.value)
+  let countRes = readU32LE(data, pos)
+  if countRes.isErr:
+    return err(countRes.error)
+  var outMaps = newSeqOfCap[SegmentZoneMap](int(countRes.value))
+  for _ in 0'u32 ..< countRes.value:
+    let segIdRes = readU64LE(data, pos)
+    if segIdRes.isErr: return err(segIdRes.error)
+    let recCountRes = readU32LE(data, pos)
+    if recCountRes.isErr: return err(recCountRes.error)
+    let flagsRes = readU8(data, pos)
+    if flagsRes.isErr: return err(flagsRes.error)
+    var zm = SegmentZoneMap(
+      segId: segIdRes.value,
+      recordCount: recCountRes.value,
+      hasIntRange: (flagsRes.value and 1'u8) != 0'u8,
+      hasKeyRange: (flagsRes.value and 2'u8) != 0'u8,
+    )
+    if zm.hasIntRange:
+      let lo = readU64LE(data, pos)
+      if lo.isErr: return err(lo.error)
+      let hi = readU64LE(data, pos)
+      if hi.isErr: return err(hi.error)
+      zm.minInt = cast[int64](lo.value)
+      zm.maxInt = cast[int64](hi.value)
+    if zm.hasKeyRange:
+      let lo = readStr(data, pos)
+      if lo.isErr: return err(lo.error)
+      let hi = readStr(data, pos)
+      if hi.isErr: return err(hi.error)
+      zm.minKey = lo.value
+      zm.maxKey = hi.value
+    let bCountRes = readU32LE(data, pos)
+    if bCountRes.isErr: return err(bCountRes.error)
+    for _ in 0'u32 ..< bCountRes.value:
+      let fname = readStr(data, pos)
+      if fname.isErr: return err(fname.error)
+      let nBits = readU32LE(data, pos)
+      if nBits.isErr: return err(nBits.error)
+      let k = readU8(data, pos)
+      if k.isErr: return err(k.error)
+      let bLenRes = readU32LE(data, pos)
+      if bLenRes.isErr: return err(bLenRes.error)
+      let bLen = int(bLenRes.value)
+      if bLen < 0 or pos + bLen > data.len:
+        return err("truncated bloom filter bytes in zone map")
+      if uint64(bLen) * 8'u64 < uint64(nBits.value):
+        return err("bloom filter bit length mismatch")
+      var bits = newSeq[byte](bLen)
+      if bLen > 0:
+        copyMem(addr bits[0], unsafeAddr data[pos], bLen)
+      pos += bLen
+      zm.blooms.add(
+        FieldBloom(
+          field: fname.value,
+          filter: BloomFilter(numBits: nBits.value, hashCount: k.value, bits: bits),
+        )
+      )
+    outMaps.add(zm)
+  if pos != data.len:
+    return err("trailing garbage bytes in zone map payload")
+  ok(outMaps)
+
+proc saveZoneMaps*(
+    s: SegmentStore,
+    maps: openArray[SegmentZoneMap],
+    name = "zonemaps",
+    sync = true,
+): Result[void, string] =
+  ## Atomically persists segment zone maps into `<name>.meta` on `s`.
+  s.writeMeta(name, encodeZoneMaps(maps), sync = sync)
+
+proc loadZoneMaps*(
+    s: SegmentStore, name = "zonemaps"
+): Result[seq[SegmentZoneMap], string] =
+  ## Loads and CRC32-verifies segment zone maps from `<name>.meta` on `s`.
+  let raw = s.readMeta(name)
+  if raw.isErr:
+    return err(raw.error)
+  decodeZoneMaps(raw.value)

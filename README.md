@@ -20,6 +20,11 @@ Instead of fighting move semantics or sharing raw mutable `ref` pointers across 
   - `snapshot()` freezes the entire key-value tree in O(1).
 - **Zero-copy volatile → durable promotion:** `alloc(bytes)` creates a volatile CoW block (never touches the WAL), pass its 20-byte `BlockRef` across tasks/threads, then `link(h, key)` + `flush()` promotes the *exact same* physical block into durable storage.
 - **`logkv`-style durability, replication & time-travel:** atomic IEEE CRC32-framed WAL (`flush`), atomic compacted snapshots (`save`), clean garbage-tail recovery on disk (`dir = "data"`) or RAM (`dir = ""`), plus `exportFrames` / `applyFrames(stopAtSeq)`.
+- **Zero-SQL querying, indexing & cold segment pruning:**
+  - `cow/keyenc`: order-preserving binary tuple encoding (`int64`, `uint64`, `float64`, ascending/descending escaped byte strings) so composite keys sort natively in `BTree` / `Volume`.
+  - `VolumeCursor` & `BTreeCursor`: O(log N) seekable, bidirectional, lock-free-during-iteration MVCC snapshot cursors (`openCursor`, `openPrefixCursor`, `eachRange`, `scanRangeAt`).
+  - `cow/index`: atomic secondary-index `Collection[T]` (single, sparse, composite, and multi-value/tag indexes updated in one crash-safe `WriteBatch`, online `rebuildIndex`, and O(min * log max) ZigZag / leapfrog multi-index `intersect`).
+  - `cow/segments` + `cow/zonemap`: append-only cold blob segments with O(1) drop, bounded FDs, per-segment min/max zone maps + Bloom filters (`saveZoneMaps`, `loadZoneMaps`, `pruneSegments`).
 - **Built-in deterministic fault injection:** `crash(corruptTail = true)`, `injectBitRot(h)` caught by per-block CRC32, `maxBytes` (`ENOSPC`) quotas, and exact `CowStats` leak accounting.
 
 ## Quickstart

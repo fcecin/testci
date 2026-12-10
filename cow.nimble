@@ -17,8 +17,11 @@ const tests = [
   "test_cow_btree",
   "test_cow_segments",
   "test_cow_hardening",
+  "test_cow_query",
+  "test_cow_query_mt",
 ]
 
-task test, "Run all cow test suites":
+task test, "Run all cow test suites and runnable examples":
   for t in tests:
     exec "nim c -r --outdir:build --hints:off tests/" & t & ".nim"
+  exec "nim c -r --path:. --outdir:build --hints:off examples/peer_and_archive_query.nim"

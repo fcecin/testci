@@ -13,6 +13,6 @@
 ## WAL + directory persistence, replication streaming, cross-thread unlocked
 ## reads, and deterministic crash/bit-rot/ENOSPC simulation.
 
-import ./cow/[crc32, types, btree, wal, volume, segments]
+import ./cow/[crc32, types, btree, keyenc, wal, volume, index, segments, zonemap]
 
-export crc32, types, btree, wal, volume, segments
+export crc32, types, btree, keyenc, wal, volume, index, segments, zonemap

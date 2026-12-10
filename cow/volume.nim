@@ -23,8 +23,16 @@ type
     version: uint64
 
   SnapEntryRef = object
-    slot: uint32
+    handle: BlockRef
     version: uint64
+
+  SnapDataObj = object
+    tree: BTree[string, SnapEntryRef]
+    releasedByUser: bool
+    activeCursors: int
+    memRefs: Atomic[int]
+
+  SnapData = ptr SnapDataObj
 
   VolumeState = object
     id: uint32
@@ -41,7 +49,7 @@ type
     walFile: File
     arena: BlockArena
     entries: BTree[string, LiveEntry]
-    snapshots: Table[uint64, OrderedTable[string, SnapEntryRef]]
+    snapshots: Table[uint64, SnapData]
     nextSnapId: uint64
     scratchSlots: HashSet[uint32]
     pendingOps: seq[WalOp]
@@ -111,6 +119,22 @@ proc closeWalHandleLocked(st: ptr VolumeState) =
       discard
     st.hasWalFile = false
 
+proc retainSnapMem(sd: SnapData) {.inline.} =
+  if not sd.isNil:
+    discard sd.memRefs.fetchAdd(1, moRelaxed)
+
+proc releaseSnapMem(sd: SnapData) {.gcsafe.} =
+  if not sd.isNil:
+    if sd.memRefs.fetchSub(1, moAcquireRelease) == 1:
+      {.cast(gcsafe).}:
+        `=destroy`(sd[])
+      deallocShared(sd)
+
+proc clearSnapshotsLocked(st: ptr VolumeState) =
+  for sd in st.snapshots.values:
+    releaseSnapMem(sd)
+  st.snapshots.clear()
+
 proc destroyState(raw: ptr VolumeState) {.gcsafe.} =
   if raw.isNil:
     return
@@ -120,7 +144,7 @@ proc destroyState(raw: ptr VolumeState) {.gcsafe.} =
     closeWalHandleLocked(raw)
     releaseDirLock(raw.dirLock)
     raw.entries.clear()
-    raw.snapshots.clear()
+    clearSnapshotsLocked(raw)
     raw.scratchSlots.clear()
     raw.pendingOps.setLen(0)
     raw.arena.resetAll()
@@ -289,7 +313,7 @@ proc recoverFromBuffersLocked(
 ): Result[tuple[recoveredSeq: uint64, truncatedTail: bool], string] =
   ## Rebuilds `st.entries` + `st.arena` cleanly from `snapBuf` + `walBuf`.
   st.entries.clear()
-  st.snapshots.clear()
+  clearSnapshotsLocked(st)
   st.scratchSlots.clear()
   st.pendingOps.setLen(0)
   st.arena.resetAll()
@@ -502,7 +526,7 @@ proc close*(v: Volume, flushFirst = false) =
     closeWalHandleLocked(v.raw)
     releaseDirLock(v.raw.dirLock)
     v.raw.entries.clear()
-    v.raw.snapshots.clear()
+    clearSnapshotsLocked(v.raw)
     v.raw.scratchSlots.clear()
     v.raw.pendingOps.setLen(0)
     v.raw.arena.resetAll()
@@ -972,25 +996,50 @@ proc open*(v: Volume, key: string): Result[BlockRef, string] =
 proc open*(v: Volume, key: uint64): Result[BlockRef, string] =
   v.open(cowKey(key))
 
+proc takeSnapshotLocked(st: ptr VolumeState): tuple[id: uint64, data: SnapData] =
+  inc st.nextSnapId
+  let sid = st.nextSnapId
+  let data = createShared(SnapDataObj)
+  data.tree = st.entries.cloneMapped(
+    proc(ent: LiveEntry): SnapEntryRef {.gcsafe, raises: [].} =
+      st.arena.retainSlot(ent.slot)
+      SnapEntryRef(handle: makeHandle(st, ent.slot), version: ent.version)
+  )
+  data.releasedByUser = false
+  data.activeCursors = 0
+  data.memRefs.store(1, moRelaxed)
+  st.snapshots[sid] = data
+  (sid, data)
+
+proc reclaimSnapshotIfUnusedLocked(st: ptr VolumeState, sid: uint64) =
+  if sid notin st.snapshots:
+    return
+  let sd = st.snapshots.getOrDefault(sid)
+  if sd.releasedByUser and sd.activeCursors == 0:
+    st.snapshots.del(sid)
+    sd.tree.forEachRange(
+      proc(_: string, ent: SnapEntryRef): bool {.gcsafe, raises: [].} =
+        st.arena.releaseSlot(ent.handle.slot)
+        true
+    )
+    releaseSnapMem(sd)
+
 proc snapshot*(v: Volume): Result[SnapId, string] =
   ## Takes a Copy-on-Write MVCC snapshot of the entire live volume (zero-copy
-  ## O(1) block sharing; clones the key index in O(K)).
+  ## O(1) block sharing; structural O(K) B-tree clone supporting O(log K)
+  ## point lookups, range scans, and lock-free lazy cursors).
   if v.raw.isNil:
     return err("volume is nil")
   withLock v.raw.lock:
     if v.raw.closed:
       return err("volume is closed")
-    inc v.raw.nextSnapId
-    let sid = v.raw.nextSnapId
-    var snapMap = initOrderedTable[string, SnapEntryRef](v.raw.entries.len)
-    for k, ent in v.raw.entries.pairs:
-      v.raw.arena.retainSlot(ent.slot)
-      snapMap[k] = SnapEntryRef(slot: ent.slot, version: ent.version)
-    v.raw.snapshots[sid] = snapMap
+    let (sid, _) = takeSnapshotLocked(v.raw)
     return ok(SnapId(volId: v.raw.id, snap: sid))
 
 proc releaseSnapshot*(v: Volume, snap: SnapId): Result[void, string] =
   ## Releases `snap` and reclaims any CoW blocks no longer referenced elsewhere.
+  ## If cursors opened via `openCursorAt` are still live on `snap`, block
+  ## reclamation is deferred automatically until the last cursor closes.
   if v.raw.isNil:
     return err("volume is nil")
   if snap.isNil or snap.volId != v.raw.id:
@@ -1000,14 +1049,15 @@ proc releaseSnapshot*(v: Volume, snap: SnapId): Result[void, string] =
       return err("volume is closed")
     if snap.snap notin v.raw.snapshots:
       return err("stale snapshot handle")
-    let snapMap = v.raw.snapshots.getOrDefault(snap.snap)
-    v.raw.snapshots.del(snap.snap)
-    for ent in snapMap.values:
-      v.raw.arena.releaseSlot(ent.slot)
+    let sd = v.raw.snapshots.getOrDefault(snap.snap)
+    if sd.releasedByUser:
+      return err("stale snapshot handle")
+    sd.releasedByUser = true
+    reclaimSnapshotIfUnusedLocked(v.raw, snap.snap)
     return ok()
 
 proc openAt*(v: Volume, snap: SnapId, key: string): Result[BlockRef, string] =
-  ## Opens `key` as it existed inside frozen MVCC snapshot `snap`.
+  ## Opens `key` as it existed inside frozen MVCC snapshot `snap` in O(log K).
   if v.raw.isNil:
     return err("volume is nil")
   if snap.isNil or snap.volId != v.raw.id:
@@ -1017,10 +1067,13 @@ proc openAt*(v: Volume, snap: SnapId, key: string): Result[BlockRef, string] =
       return err("volume is closed")
     if snap.snap notin v.raw.snapshots:
       return err("stale snapshot handle")
-    let snapMap = v.raw.snapshots.getOrDefault(snap.snap)
-    if key notin snapMap:
+    let sd = v.raw.snapshots.getOrDefault(snap.snap)
+    if sd.releasedByUser:
+      return err("stale snapshot handle")
+    var ent: SnapEntryRef
+    if not sd.tree.tryGet(key, ent):
       return err("key not found in snapshot")
-    return ok(makeHandle(v.raw, snapMap.getOrDefault(key).slot))
+    return ok(ent.handle)
 
 proc openAt*(v: Volume, snap: SnapId, key: uint64): Result[BlockRef, string] =
   v.openAt(snap, cowKey(key))
@@ -1035,11 +1088,369 @@ proc keysAt*(v: Volume, snap: SnapId): Result[seq[string], string] =
       return err("volume is closed")
     if snap.snap notin v.raw.snapshots:
       return err("stale snapshot handle")
-    var ks: seq[string]
-    let snapMap = v.raw.snapshots.getOrDefault(snap.snap)
-    for k in snapMap.keys:
+    let sd = v.raw.snapshots.getOrDefault(snap.snap)
+    if sd.releasedByUser:
+      return err("stale snapshot handle")
+    var ks = newSeqOfCap[string](sd.tree.len)
+    for k in sd.tree.keys:
       ks.add(k)
     return ok(ks)
+
+proc scanRangeAt*(
+    v: Volume,
+    snap: SnapId,
+    startKey = "",
+    stopKey = "",
+    hasStart = false,
+    hasStop = false,
+    reverse = false,
+    limit = 0,
+): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+  ## Returns `(key, BlockRef)` pairs in half-open byte range `[startKey, stopKey)`
+  ## inside frozen MVCC snapshot `snap`.
+  if v.raw.isNil:
+    return err("volume is nil")
+  if snap.isNil or snap.volId != v.raw.id:
+    return err("invalid snapshot handle")
+  withLock v.raw.lock:
+    if v.raw.closed:
+      return err("volume is closed")
+    if snap.snap notin v.raw.snapshots:
+      return err("stale snapshot handle")
+    let sd = v.raw.snapshots.getOrDefault(snap.snap)
+    if sd.releasedByUser:
+      return err("stale snapshot handle")
+    let rawItems = sd.tree.scanRange(
+      hasStart = hasStart,
+      startKey = startKey,
+      hasStop = hasStop,
+      stopKey = stopKey,
+      reverse = reverse,
+      limit = limit,
+    )
+    var outItems = newSeqOfCap[tuple[key: string, handle: BlockRef]](rawItems.len)
+    for item in rawItems:
+      outItems.add((item[0], item[1].handle))
+    return ok(outItems)
+
+proc scanPrefixAt*(
+    v: Volume, snap: SnapId, prefix: string, reverse = false, limit = 0
+): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+  let (hasStop, stopKey) = prefixStop(prefix)
+  v.scanRangeAt(
+    snap,
+    startKey = prefix,
+    stopKey = stopKey,
+    hasStart = prefix.len > 0,
+    hasStop = hasStop,
+    reverse = reverse,
+    limit = limit,
+  )
+
+proc countRangeAt*(
+    v: Volume,
+    snap: SnapId,
+    startKey = "",
+    stopKey = "",
+    hasStart = false,
+    hasStop = false,
+): Result[int, string] =
+  if v.raw.isNil:
+    return err("volume is nil")
+  if snap.isNil or snap.volId != v.raw.id:
+    return err("invalid snapshot handle")
+  withLock v.raw.lock:
+    if v.raw.closed:
+      return err("volume is closed")
+    if snap.snap notin v.raw.snapshots:
+      return err("stale snapshot handle")
+    let sd = v.raw.snapshots.getOrDefault(snap.snap)
+    if sd.releasedByUser:
+      return err("stale snapshot handle")
+    return ok(
+      sd.tree.countRange(
+        hasStart = hasStart,
+        startKey = startKey,
+        hasStop = hasStop,
+        stopKey = stopKey,
+      )
+    )
+
+proc countPrefixAt*(v: Volume, snap: SnapId, prefix: string): Result[int, string] =
+  let (hasStop, stopKey) = prefixStop(prefix)
+  v.countRangeAt(
+    snap,
+    startKey = prefix,
+    stopKey = stopKey,
+    hasStart = prefix.len > 0,
+    hasStop = hasStop,
+  )
+
+# --- Lazy Seekable Lock-Free Snapshot Cursors --------------------------------
+
+type
+  VolumeCursorObj = object
+    vol: Volume
+    snapId: uint64
+    snapData: SnapData # Keeps frozen BTree alive even if vol closes/crashes mid-cursor
+    hasStart: bool
+    startKey: string
+    hasStop: bool
+    stopKey: string
+    reverse: bool
+    cur: BTreeCursor[string, SnapEntryRef]
+    closed: bool
+
+  VolumeCursor* = ref VolumeCursorObj
+    ## Lazy, O(log N) seekable, lock-free-during-iteration cursor over a
+    ## frozen MVCC snapshot of `Volume`. Call `close()` when done (also
+    ## reclaimed automatically on GC destroy).
+
+proc close*(c: VolumeCursor) =
+  ## Releases the cursor's pin on its snapshot (and reclaims blocks if the
+  ## cursor owned the snapshot or the user already released it).
+  if c.isNil or c.closed:
+    return
+  c.closed = true
+  c.cur.valid = false
+  let sdPtr = c.snapData
+  c.snapData = nil
+  if not c.vol.raw.isNil:
+    withLock c.vol.raw.lock:
+      if not c.vol.raw.closed and c.snapId in c.vol.raw.snapshots:
+        let sd = c.vol.raw.snapshots.getOrDefault(c.snapId)
+        if sd.activeCursors > 0:
+          dec sd.activeCursors
+        reclaimSnapshotIfUnusedLocked(c.vol.raw, c.snapId)
+  releaseSnapMem(sdPtr)
+
+proc `=destroy`(obj: VolumeCursorObj) =
+  if not obj.closed and not obj.vol.raw.isNil:
+    withLock obj.vol.raw.lock:
+      if not obj.vol.raw.closed and obj.snapId in obj.vol.raw.snapshots:
+        let sd = obj.vol.raw.snapshots.getOrDefault(obj.snapId)
+        if sd.activeCursors > 0:
+          dec sd.activeCursors
+        reclaimSnapshotIfUnusedLocked(obj.vol.raw, obj.snapId)
+  releaseSnapMem(obj.snapData)
+
+proc checkBounds(c: VolumeCursor) {.inline.} =
+  if not c.cur.valid:
+    return
+  let k = c.cur.key()
+  if c.hasStart and k < c.startKey:
+    c.cur.valid = false
+  elif c.hasStop and not (k < c.stopKey):
+    c.cur.valid = false
+
+proc initVolumeCursor(
+    v: Volume,
+    snapId: uint64,
+    sd: SnapData,
+    startKey: string,
+    stopKey: string,
+    hasStart: bool,
+    hasStop: bool,
+    reverse: bool,
+): VolumeCursor =
+  let c = VolumeCursor(
+    vol: v,
+    snapId: snapId,
+    snapData: sd,
+    hasStart: hasStart,
+    startKey: startKey,
+    hasStop: hasStop,
+    stopKey: stopKey,
+    reverse: reverse,
+    cur: initCursor(sd.tree),
+    closed: false,
+  )
+  if hasStart and hasStop and not (startKey < stopKey):
+    c.cur.valid = false
+    return c
+  if not reverse:
+    if hasStart:
+      discard c.cur.seek(startKey)
+    else:
+      discard c.cur.seekFirst()
+  else:
+    if hasStop:
+      discard c.cur.seekLt(stopKey)
+    else:
+      discard c.cur.seekLast()
+  c.checkBounds()
+  c
+
+proc openCursorAt*(
+    v: Volume,
+    snap: SnapId,
+    startKey = "",
+    stopKey = "",
+    hasStart = false,
+    hasStop = false,
+    reverse = false,
+): Result[VolumeCursor, string] =
+  ## Opens a lazy seekable cursor over `[startKey, stopKey)` inside existing
+  ## MVCC snapshot `snap`. Holds no volume lock during iteration or seeks.
+  if v.raw.isNil:
+    return err("volume is nil")
+  if snap.isNil or snap.volId != v.raw.id:
+    return err("invalid snapshot handle")
+  var sd: SnapData
+  withLock v.raw.lock:
+    if v.raw.closed:
+      return err("volume is closed")
+    if snap.snap notin v.raw.snapshots:
+      return err("stale snapshot handle")
+    sd = v.raw.snapshots.getOrDefault(snap.snap)
+    if sd.releasedByUser:
+      return err("stale snapshot handle")
+    inc sd.activeCursors
+    retainSnapMem(sd)
+  ok(initVolumeCursor(v, snap.snap, sd, startKey, stopKey, hasStart, hasStop, reverse))
+
+proc openPrefixCursorAt*(
+    v: Volume, snap: SnapId, prefix: string, reverse = false
+): Result[VolumeCursor, string] =
+  let (hasStop, stopKey) = prefixStop(prefix)
+  v.openCursorAt(
+    snap,
+    startKey = prefix,
+    stopKey = stopKey,
+    hasStart = prefix.len > 0,
+    hasStop = hasStop,
+    reverse = reverse,
+  )
+
+proc openCursor*(
+    v: Volume,
+    startKey = "",
+    stopKey = "",
+    hasStart = false,
+    hasStop = false,
+    reverse = false,
+): Result[VolumeCursor, string] =
+  ## Opens a lazy seekable cursor backed by an internal MVCC snapshot that is
+  ## automatically released when `cursor.close()` is called.
+  if v.raw.isNil:
+    return err("volume is nil")
+  var sid: uint64
+  var sd: SnapData
+  withLock v.raw.lock:
+    if v.raw.closed:
+      return err("volume is closed")
+    (sid, sd) = takeSnapshotLocked(v.raw)
+    sd.releasedByUser = true # Auto-reclaim as soon as this cursor closes!
+    sd.activeCursors = 1
+    retainSnapMem(sd)
+  ok(initVolumeCursor(v, sid, sd, startKey, stopKey, hasStart, hasStop, reverse))
+
+proc openPrefixCursor*(
+    v: Volume, prefix: string, reverse = false
+): Result[VolumeCursor, string] =
+  let (hasStop, stopKey) = prefixStop(prefix)
+  v.openCursor(
+    startKey = prefix,
+    stopKey = stopKey,
+    hasStart = prefix.len > 0,
+    hasStop = hasStop,
+    reverse = reverse,
+  )
+
+func valid*(c: VolumeCursor): bool {.inline.} =
+  not c.isNil and not c.closed and c.cur.valid
+
+func key*(c: VolumeCursor): string {.inline.} =
+  ## Current key under `c` (caller checks `c.valid()`). Zero lock overhead.
+  c.cur.key()
+
+func handle*(c: VolumeCursor): BlockRef {.inline.} =
+  ## Current `BlockRef` handle under `c` (caller checks `c.valid()`). Zero lock overhead.
+  c.cur.val().handle
+
+proc next*(c: VolumeCursor): bool =
+  ## Advances `c` one entry in its configured direction (`O(1)` amortized, zero lock).
+  if not c.valid():
+    return false
+  if not c.reverse:
+    discard c.cur.next()
+  else:
+    discard c.cur.prev()
+  c.checkBounds()
+  c.cur.valid
+
+proc seek*(c: VolumeCursor, target: string): bool =
+  ## Seeks `c` in `O(log N)` within its `[startKey, stopKey)` bounds (zero lock).
+  ## * Forward cursor (`reverse = false`): first key `>= max(target, startKey)`.
+  ## * Reverse cursor (`reverse = true`): largest key `<= target` (and `< stopKey`).
+  if c.isNil or c.closed:
+    return false
+  if c.hasStart and c.hasStop and not (c.startKey < c.stopKey):
+    c.cur.valid = false
+    return false
+  if not c.reverse:
+    let eff =
+      if c.hasStart and target < c.startKey: c.startKey
+      else: target
+    discard c.cur.seek(eff)
+  else:
+    if c.hasStop and not (target < c.stopKey):
+      discard c.cur.seekLt(c.stopKey)
+    else:
+      if c.cur.seek(target):
+        if c.cur.key() != target:
+          discard c.cur.prev()
+      else:
+        discard c.cur.seekLast()
+  c.checkBounds()
+  c.cur.valid
+
+proc eachRange*(
+    v: Volume,
+    visitor: proc(key: string, handle: BlockRef): bool {.gcsafe, raises: [].},
+    startKey = "",
+    stopKey = "",
+    hasStart = false,
+    hasStop = false,
+    reverse = false,
+): Result[int, string] =
+  ## Streams `(key, BlockRef)` entries in `[startKey, stopKey)` over an internal
+  ## lock-free MVCC snapshot cursor. Return `false` from `visitor` to stop early.
+  let cRes = v.openCursor(
+    startKey = startKey,
+    stopKey = stopKey,
+    hasStart = hasStart,
+    hasStop = hasStop,
+    reverse = reverse,
+  )
+  if cRes.isErr:
+    return err(cRes.error)
+  let c = cRes.value
+  defer:
+    c.close()
+  var visited = 0
+  while c.valid():
+    inc visited
+    if not visitor(c.key(), c.handle()):
+      break
+    discard c.next()
+  ok(visited)
+
+proc eachPrefix*(
+    v: Volume,
+    prefix: string,
+    visitor: proc(key: string, handle: BlockRef): bool {.gcsafe, raises: [].},
+    reverse = false,
+): Result[int, string] =
+  let (hasStop, stopKey) = prefixStop(prefix)
+  v.eachRange(
+    visitor = visitor,
+    startKey = prefix,
+    stopKey = stopKey,
+    hasStart = prefix.len > 0,
+    hasStop = hasStop,
+    reverse = reverse,
+  )
 
 proc readView*(
     v: Volume,
