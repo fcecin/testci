@@ -17,9 +17,9 @@ when defined(posix):
   import std/posix
 elif defined(windows):
   import std/widestrs
-import ./[arena, crc32, types, wal]
+import ./[arena, btree, crc32, types, wal]
 
-export types, crc32
+export types, btree, crc32
 
 type
   LiveEntry = object
@@ -37,15 +37,18 @@ type
     handleRefs: Atomic[int]
     closed: bool
     verifyOnRead: bool
+    autoCompactWalBytes: int
     arena: BlockArena
-    entries: OrderedTable[string, LiveEntry]
+    entries: BTree[string, LiveEntry]
     snapshots: Table[uint64, OrderedTable[string, SnapEntryRef]]
     nextSnapId: uint64
     scratchSlots: HashSet[uint32]
     pendingOps: seq[WalOp]
     durableFrameSeq: uint64
-    snapBytes: seq[byte]
-    walBytes: seq[byte]
+    snapSize: int
+    walSize: int
+    snapBytes: seq[byte] # Only populated in RAM-only mode (`dir == ""`)
+    walBytes: seq[byte]  # Only populated in RAM-only mode (`dir == ""`)
     bitRotDetected: uint64
     crashesSimulated: uint64
 
@@ -294,25 +297,42 @@ proc applyOpLocked(st: ptr VolumeState, op: WalOp): Result[BlockRef, string] =
     st.entries[op.key] = LiveEntry(slot: newH.slot, version: old.version + 1'u64)
     ok(newH)
   of CowOpKind.Del:
-    if op.key in st.entries:
-      let old = st.entries.getOrDefault(op.key)
-      st.entries.del(op.key)
+    var old: LiveEntry
+    if st.entries.del(op.key, old):
       st.arena.releaseSlot(old.slot)
+    ok(BlockRef())
+  of CowOpKind.DelRange:
+    let hasStop = op.offset != 0'u32
+    let stopKey = if hasStop: fromBytes(op.data) else: ""
+    let victims = st.entries.scanRange(
+      hasStart = true,
+      startKey = op.key,
+      hasStop = hasStop,
+      stopKey = stopKey,
+      reverse = false,
+    )
+    for item in victims:
+      var old: LiveEntry
+      if st.entries.del(item[0], old):
+        st.arena.releaseSlot(old.slot)
     ok(BlockRef())
 
 proc recoverFromBuffersLocked(
-    st: ptr VolumeState
+    st: ptr VolumeState,
+    snapBuf: openArray[byte],
+    walBuf: var seq[byte],
 ): Result[tuple[recoveredSeq: uint64, truncatedTail: bool], string] =
-  ## Rebuilds `st.entries` + `st.arena` cleanly from `st.snapBytes` + `st.walBytes`.
+  ## Rebuilds `st.entries` + `st.arena` cleanly from `snapBuf` + `walBuf`.
   st.entries.clear()
   st.snapshots.clear()
   st.scratchSlots.clear()
   st.pendingOps.setLen(0)
   st.arena.resetAll()
   st.durableFrameSeq = 0'u64
+  st.snapSize = snapBuf.len
 
-  if st.snapBytes.len > 0:
-    let snapRes = decodeSnapshot(st.snapBytes)
+  if snapBuf.len > 0:
+    let snapRes = decodeSnapshot(snapBuf)
     if snapRes.isErr:
       return err("failed to load snapshot: " & snapRes.error)
     let dec = snapRes.value
@@ -324,11 +344,11 @@ proc recoverFromBuffersLocked(
       st.entries[e.key] = LiveEntry(slot: hRes.value.slot, version: e.version)
 
   var truncated = false
-  if st.walBytes.len > 0:
-    let decoded = decodeWalFrames(st.walBytes, sinceSeq = st.durableFrameSeq)
+  if walBuf.len > 0:
+    let decoded = decodeWalFrames(walBuf, sinceSeq = st.durableFrameSeq)
     truncated = decoded.truncatedTail
     if truncated:
-      st.walBytes.setLen(decoded.validBytes)
+      walBuf.setLen(decoded.validBytes)
     for frame in decoded.frames:
       for op in frame.ops:
         let r = applyOpLocked(st, op)
@@ -337,13 +357,45 @@ proc recoverFromBuffersLocked(
       if frame.seqNo > st.durableFrameSeq:
         st.durableFrameSeq = frame.seqNo
 
+  st.walSize = walBuf.len
   if truncated and st.dir.len > 0:
     # Truncate corrupted trailing WAL bytes on disk cleanly.
-    let w = writeAllBytes(walPath(st.dir), st.walBytes, sync = true)
+    let w = writeAllBytes(walPath(st.dir), walBuf, sync = true)
     if w.isErr:
       return err(w.error)
 
   ok((st.durableFrameSeq, truncated))
+
+proc saveLocked(st: ptr VolumeState): Result[uint64, string] =
+  if st.pendingOps.len > 0:
+    inc st.durableFrameSeq
+    st.pendingOps.setLen(0)
+  var snapEntries = newSeqOfCap[SnapEntry](st.entries.len)
+  for k, ent in st.entries.pairs:
+    let hdr = st.arena.slots[int(ent.slot)].hdr
+    var data = newSeq[byte](int(hdr.len))
+    if hdr.len > 0'u32:
+      copyMem(addr data[0], dataPtr(hdr), int(hdr.len))
+    snapEntries.add(SnapEntry(key: k, version: ent.version, data: data))
+  let encoded = encodeSnapshot(st.durableFrameSeq, snapEntries)
+  if st.dir.len > 0:
+    let w = atomicWriteFile(
+      snapTmpPath(st.dir), snapPath(st.dir), encoded, sync = true
+    )
+    if w.isErr:
+      return err(w.error)
+    var emptyWal: array[0, byte]
+    let tw = writeAllBytes(walPath(st.dir), emptyWal, sync = true)
+    if tw.isErr:
+      return err(tw.error)
+    st.snapBytes.setLen(0)
+    st.walBytes.setLen(0)
+  else:
+    st.snapBytes = encoded
+    st.walBytes.setLen(0)
+  st.snapSize = encoded.len
+  st.walSize = 0
+  ok(st.durableFrameSeq)
 
 proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, string] =
   if st.pendingOps.len == 0:
@@ -354,11 +406,17 @@ proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, string] =
     let a = appendBytes(walPath(st.dir), frame, sync = sync)
     if a.isErr:
       return err(a.error)
-  let oldLen = st.walBytes.len
-  st.walBytes.setLen(oldLen + frame.len)
-  copyMem(addr st.walBytes[oldLen], unsafeAddr frame[0], frame.len)
+  else:
+    let oldLen = st.walBytes.len
+    st.walBytes.setLen(oldLen + frame.len)
+    copyMem(addr st.walBytes[oldLen], unsafeAddr frame[0], frame.len)
+  st.walSize += frame.len
   st.durableFrameSeq = nextSeq
   st.pendingOps.setLen(0)
+  if st.autoCompactWalBytes > 0 and st.walSize >= st.autoCompactWalBytes:
+    let sRes = saveLocked(st)
+    if sRes.isErr:
+      return err(sRes.error)
   ok(nextSeq)
 
 # --- Public constructors & lifecycle -----------------------------------------
@@ -369,13 +427,17 @@ proc openVolume*(
     verifyOnRead = true,
     createDir = true,
     deleteData = false,
+    autoCompactWalBytes = 0,
 ): Result[Volume, string] =
   ## Opens a persistent Copy-on-Write shared memory volume.
   ## * `dir = ""`: RAM-backed persistent volume (uses identical CRC32 WAL &
   ##   snapshot framing in memory — ideal for zero-copy IPC, cross-thread
   ##   sharing, replication, and deterministic simulation testing).
   ## * `dir = "/path/to/dir"`: directory-backed `logkv`-style durable volume
-  ##   persisting `snapshot.cow` + `wal.cow` with automatic garbage-tail recovery.
+  ##   persisting `snapshot.cow` + `wal.cow` with automatic garbage-tail recovery
+  ##   (does NOT mirror snapshot/WAL files in RAM).
+  ## * `autoCompactWalBytes > 0`: automatically runs `save()` after `flush()`
+  ##   whenever `walBytes >= autoCompactWalBytes` so WAL stays strictly bounded.
   if dir.len > 0:
     try:
       if deleteData and dirExists(dir):
@@ -393,7 +455,9 @@ proc openVolume*(
   raw.id = volId
   raw.dir = dir
   raw.verifyOnRead = verifyOnRead
+  raw.autoCompactWalBytes = max(0, autoCompactWalBytes)
   raw.arena = initArena(volId, maxBytes = maxBytes)
+  raw.entries = initBTree[string, LiveEntry]()
   raw.handleRefs.store(1, moRelaxed)
   initLock(raw.lock)
 
@@ -408,15 +472,14 @@ proc openVolume*(
     if sRes.isErr:
       destroyState(raw)
       return err(sRes.error)
-    raw.snapBytes = sRes.value
     let wRes = readAllBytes(walPath(dir))
     if wRes.isErr:
       destroyState(raw)
       return err(wRes.error)
-    raw.walBytes = wRes.value
+    var walBuf = wRes.value
     var recErr = ""
     withLock raw.lock:
-      let rec = recoverFromBuffersLocked(raw)
+      let rec = recoverFromBuffersLocked(raw, sRes.value, walBuf)
       if rec.isErr:
         recErr = rec.error
     if recErr.len > 0:
@@ -457,8 +520,8 @@ proc stats*(v: Volume): CowStats =
       pinnedScratch: v.raw.scratchSlots.len,
       pendingOps: v.raw.pendingOps.len,
       durableFrameSeq: v.raw.durableFrameSeq,
-      walBytes: v.raw.walBytes.len,
-      snapshotBytes: v.raw.snapBytes.len,
+      walBytes: v.raw.walSize,
+      snapshotBytes: v.raw.snapSize,
       cowCopies: v.raw.arena.cowCopies,
       inPlacePatches: v.raw.arena.inPlacePatches,
       reclaimedBlocks: v.raw.arena.reclaimedBlocks,
@@ -468,20 +531,31 @@ proc stats*(v: Volume): CowStats =
 
 # --- Core KV / Block Mutations (buffered until `flush()` / `save()`) ---------
 
-proc put*(v: Volume, key: string, data: openArray[byte]): Result[BlockRef, string] =
-  ## Stores `data` under binary `key` (copy-on-write; old snapshots stay frozen)
-  ## and buffers a `Put` op for the next `flush()`.
+proc putEx*(
+    v: Volume, key: string, data: openArray[byte]
+): Result[tuple[handle: BlockRef, replaced: bool], string] =
+  ## Stores `data` under binary `key`, returning both the new `BlockRef` and
+  ## whether an existing key was overwritten (`replaced`).
   if v.raw.isNil:
     return err("volume is nil")
   withLock v.raw.lock:
     if v.raw.closed:
       return err("volume is closed")
+    let existed = key in v.raw.entries
     let op = WalOp(kind: CowOpKind.Put, key: key, data: @data)
     let r = applyOpLocked(v.raw, op)
     if r.isErr:
       return err(r.error)
     v.raw.pendingOps.add(op)
-    return ok(r.value)
+    return ok((r.value, existed))
+
+proc put*(v: Volume, key: string, data: openArray[byte]): Result[BlockRef, string] =
+  ## Stores `data` under binary `key` (copy-on-write; old snapshots stay frozen)
+  ## and buffers a `Put` op for the next `flush()`.
+  let r = v.putEx(key, data)
+  if r.isErr:
+    return err(r.error)
+  ok(r.value.handle)
 
 proc put*(v: Volume, key: uint64, data: openArray[byte]): Result[BlockRef, string] =
   v.put(cowKey(key), data)
@@ -608,7 +682,39 @@ proc del*(v: Volume, key: string): Result[bool, string] =
 proc del*(v: Volume, key: uint64): Result[bool, string] =
   v.del(cowKey(key))
 
-proc commit*(v: Volume, batch: WriteBatch, flushNow = false): Result[void, string] =
+proc delRange*(
+    v: Volume, startKey: string, stopKey = "", hasStop = true
+): Result[int, string] =
+  ## Deletes all keys in half-open byte range `[startKey, stopKey)` (or
+  ## `[startKey, +inf)` when `hasStop == false`), returning the number of keys
+  ## removed, and buffers one atomic `DelRange` WAL op.
+  if v.raw.isNil:
+    return err("volume is nil")
+  withLock v.raw.lock:
+    if v.raw.closed:
+      return err("volume is closed")
+    let count = v.raw.entries.countRange(
+      hasStart = true, startKey = startKey, hasStop = hasStop, stopKey = stopKey
+    )
+    if count > 0:
+      let op = WalOp(
+        kind: CowOpKind.DelRange,
+        key: startKey,
+        offset: if hasStop: 1'u32 else: 0'u32,
+        data: if hasStop: toBytes(stopKey) else: @[],
+      )
+      discard applyOpLocked(v.raw, op)
+      v.raw.pendingOps.add(op)
+    return ok(count)
+
+proc delPrefix*(v: Volume, prefix: string): Result[int, string] =
+  ## Deletes all keys starting with binary `prefix`, returning how many were removed.
+  let (hasStop, stopKey) = prefixStop(prefix)
+  v.delRange(prefix, stopKey, hasStop = hasStop)
+
+proc commit*(
+    v: Volume, batch: WriteBatch, flushNow = false, sync = true
+): Result[void, string] =
   ## Applies every op in `batch` atomically under the volume lock (pre-checking
   ## quota so an `ENOSPC` fails cleanly without partial state mutation).
   if v.raw.isNil:
@@ -638,7 +744,7 @@ proc commit*(v: Volume, batch: WriteBatch, flushNow = false): Result[void, strin
         return err(r.error)
       v.raw.pendingOps.add(op)
     if flushNow:
-      let f = flushLocked(v.raw, sync = true)
+      let f = flushLocked(v.raw, sync = sync)
       if f.isErr:
         return err(f.error)
     return ok()
@@ -725,6 +831,7 @@ proc exists*(v: Volume, key: uint64): bool =
   v.exists(cowKey(key))
 
 proc keys*(v: Volume): seq[string] =
+  ## Returns all live keys in lexicographic binary byte order.
   if v.raw.isNil:
     return
   withLock v.raw.lock:
@@ -732,6 +839,81 @@ proc keys*(v: Volume): seq[string] =
       return
     for k in v.raw.entries.keys:
       result.add(k)
+
+proc scanRange*(
+    v: Volume,
+    startKey = "",
+    stopKey = "",
+    hasStart = false,
+    hasStop = false,
+    reverse = false,
+    limit = 0,
+): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+  ## Returns `(key, BlockRef)` pairs in half-open byte range `[startKey, stopKey)`
+  ## in ascending (`reverse = false`) or descending (`reverse = true`) order.
+  if v.raw.isNil:
+    return err("volume is nil")
+  withLock v.raw.lock:
+    if v.raw.closed:
+      return err("volume is closed")
+    let rawItems = v.raw.entries.scanRange(
+      hasStart = hasStart,
+      startKey = startKey,
+      hasStop = hasStop,
+      stopKey = stopKey,
+      reverse = reverse,
+      limit = limit,
+    )
+    var outItems = newSeqOfCap[tuple[key: string, handle: BlockRef]](rawItems.len)
+    for item in rawItems:
+      outItems.add((item[0], makeHandle(v.raw, item[1].slot)))
+    return ok(outItems)
+
+proc scanPrefix*(
+    v: Volume, prefix: string, reverse = false, limit = 0
+): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+  ## Returns all `(key, BlockRef)` pairs starting with binary `prefix` in
+  ## ascending or descending byte order.
+  let (hasStop, stopKey) = prefixStop(prefix)
+  v.scanRange(
+    startKey = prefix,
+    stopKey = stopKey,
+    hasStart = prefix.len > 0,
+    hasStop = hasStop,
+    reverse = reverse,
+    limit = limit,
+  )
+
+proc countRange*(
+    v: Volume,
+    startKey = "",
+    stopKey = "",
+    hasStart = false,
+    hasStop = false,
+): Result[int, string] =
+  ## Counts live keys in half-open byte range `[startKey, stopKey)`.
+  if v.raw.isNil:
+    return err("volume is nil")
+  withLock v.raw.lock:
+    if v.raw.closed:
+      return err("volume is closed")
+    return ok(
+      v.raw.entries.countRange(
+        hasStart = hasStart,
+        startKey = startKey,
+        hasStop = hasStop,
+        stopKey = stopKey,
+      )
+    )
+
+proc countPrefix*(v: Volume, prefix: string): Result[int, string] =
+  let (hasStop, stopKey) = prefixStop(prefix)
+  v.countRange(
+    startKey = prefix,
+    stopKey = stopKey,
+    hasStart = prefix.len > 0,
+    hasStop = hasStop,
+  )
 
 proc stat*(v: Volume, key: string): Result[EntryMeta, string] =
   if v.raw.isNil:
@@ -969,30 +1151,7 @@ proc save*(v: Volume): Result[uint64, string] =
   withLock v.raw.lock:
     if v.raw.closed:
       return err("volume is closed")
-    if v.raw.pendingOps.len > 0:
-      inc v.raw.durableFrameSeq
-      v.raw.pendingOps.setLen(0)
-    var snapEntries = newSeqOfCap[SnapEntry](v.raw.entries.len)
-    for k, ent in v.raw.entries.pairs:
-      let hdr = v.raw.arena.slots[int(ent.slot)].hdr
-      var data = newSeq[byte](int(hdr.len))
-      if hdr.len > 0'u32:
-        copyMem(addr data[0], dataPtr(hdr), int(hdr.len))
-      snapEntries.add(SnapEntry(key: k, version: ent.version, data: data))
-    let encoded = encodeSnapshot(v.raw.durableFrameSeq, snapEntries)
-    if v.raw.dir.len > 0:
-      let w = atomicWriteFile(
-        snapTmpPath(v.raw.dir), snapPath(v.raw.dir), encoded, sync = true
-      )
-      if w.isErr:
-        return err(w.error)
-      var emptyWal: array[0, byte]
-      let tw = writeAllBytes(walPath(v.raw.dir), emptyWal, sync = true)
-      if tw.isErr:
-        return err(tw.error)
-    v.raw.snapBytes = encoded
-    v.raw.walBytes.setLen(0)
-    return ok(v.raw.durableFrameSeq)
+    return saveLocked(v.raw)
 
 proc exportFrames*(v: Volume, sinceSeq: uint64 = 0'u64): seq[byte] =
   ## Exports raw CRC32-framed WAL bytes for all durable frames after `sinceSeq`
@@ -1002,6 +1161,11 @@ proc exportFrames*(v: Volume, sinceSeq: uint64 = 0'u64): seq[byte] =
   withLock v.raw.lock:
     if v.raw.closed:
       return
+    if v.raw.dir.len > 0:
+      let wRes = readAllBytes(walPath(v.raw.dir))
+      if wRes.isErr:
+        return
+      return sliceWalFramesAfter(wRes.value, sinceSeq)
     return sliceWalFramesAfter(v.raw.walBytes, sinceSeq)
 
 proc exportSnapshot*(v: Volume): seq[byte] =
@@ -1012,6 +1176,11 @@ proc exportSnapshot*(v: Volume): seq[byte] =
   withLock v.raw.lock:
     if v.raw.closed:
       return
+    if v.raw.dir.len > 0:
+      let sRes = readAllBytes(snapPath(v.raw.dir))
+      if sRes.isErr:
+        return
+      return sRes.value
     return v.raw.snapBytes
 
 proc applyFrames*(
@@ -1039,13 +1208,17 @@ proc applyFrames*(
         if r.isErr:
           return err("applyFrames failed at seq #" & $frame.seqNo & ": " & r.error)
       let enc = encodeWalFrame(frame.seqNo, frame.ops)
-      if persist and v.raw.dir.len > 0:
-        let a = appendBytes(walPath(v.raw.dir), enc, sync = true)
-        if a.isErr:
-          return err(a.error)
-      let oldLen = v.raw.walBytes.len
-      v.raw.walBytes.setLen(oldLen + enc.len)
-      copyMem(addr v.raw.walBytes[oldLen], unsafeAddr enc[0], enc.len)
+      if v.raw.dir.len > 0:
+        if persist:
+          let a = appendBytes(walPath(v.raw.dir), enc, sync = true)
+          if a.isErr:
+            return err(a.error)
+          v.raw.walSize += enc.len
+      else:
+        let oldLen = v.raw.walBytes.len
+        v.raw.walBytes.setLen(oldLen + enc.len)
+        copyMem(addr v.raw.walBytes[oldLen], unsafeAddr enc[0], enc.len)
+        v.raw.walSize = v.raw.walBytes.len
       v.raw.durableFrameSeq = frame.seqNo
       inc applied
     return ok(applied)
@@ -1080,6 +1253,7 @@ proc crash*(
     if v.raw.closed:
       return err("volume is closed")
     inc v.raw.crashesSimulated
+    var tornBytes: seq[byte]
     if corruptTail:
       # Simulate a half-written frame torn midway during power loss.
       var torn =
@@ -1092,15 +1266,27 @@ proc crash*(
           )
       let cut = max(5, torn.len div 2)
       torn.setLen(cut)
-      let oldLen = v.raw.walBytes.len
-      v.raw.walBytes.setLen(oldLen + torn.len)
-      copyMem(addr v.raw.walBytes[oldLen], unsafeAddr torn[0], torn.len)
-      if v.raw.dir.len > 0:
-        discard appendBytes(walPath(v.raw.dir), torn, sync = false)
-    if extraGarbage.len > 0:
-      let oldLen = v.raw.walBytes.len
-      v.raw.walBytes.setLen(oldLen + extraGarbage.len)
-      copyMem(addr v.raw.walBytes[oldLen], unsafeAddr extraGarbage[0], extraGarbage.len)
-      if v.raw.dir.len > 0:
+      tornBytes = torn
+    if v.raw.dir.len > 0:
+      if tornBytes.len > 0:
+        discard appendBytes(walPath(v.raw.dir), tornBytes, sync = false)
+      if extraGarbage.len > 0:
         discard appendBytes(walPath(v.raw.dir), extraGarbage, sync = false)
-    return recoverFromBuffersLocked(v.raw)
+      let sRes = readAllBytes(snapPath(v.raw.dir))
+      if sRes.isErr:
+        return err(sRes.error)
+      let wRes = readAllBytes(walPath(v.raw.dir))
+      if wRes.isErr:
+        return err(wRes.error)
+      var walBuf = wRes.value
+      return recoverFromBuffersLocked(v.raw, sRes.value, walBuf)
+    else:
+      if tornBytes.len > 0:
+        let oldLen = v.raw.walBytes.len
+        v.raw.walBytes.setLen(oldLen + tornBytes.len)
+        copyMem(addr v.raw.walBytes[oldLen], unsafeAddr tornBytes[0], tornBytes.len)
+      if extraGarbage.len > 0:
+        let oldLen = v.raw.walBytes.len
+        v.raw.walBytes.setLen(oldLen + extraGarbage.len)
+        copyMem(addr v.raw.walBytes[oldLen], unsafeAddr extraGarbage[0], extraGarbage.len)
+      return recoverFromBuffersLocked(v.raw, v.raw.snapBytes, v.raw.walBytes)

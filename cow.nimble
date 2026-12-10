@@ -14,6 +14,8 @@ const tests = [
   "test_cow_persistence",
   "test_cow_faults",
   "test_cow_mt",
+  "test_cow_btree",
+  "test_cow_segments",
 ]
 
 task test, "Run all cow test suites":

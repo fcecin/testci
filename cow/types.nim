@@ -60,6 +60,7 @@ type
     Put = 1'u8
     Del = 2'u8
     Patch = 3'u8
+    DelRange = 4'u8
 
   WalOp* = object
     kind*: CowOpKind
@@ -176,3 +177,32 @@ proc del*(b: var WriteBatch, key: string) =
 
 proc del*(b: var WriteBatch, key: uint64) =
   b.del(cowKey(key))
+
+proc delRange*(b: var WriteBatch, startKey, stopKey: string, hasStop = true) =
+  ## Atomically deletes all keys in half-open byte range `[startKey, stopKey)`
+  ## (or `[startKey, +inf)` when `hasStop == false`).
+  b.ops.add(
+    WalOp(
+      kind: CowOpKind.DelRange,
+      key: startKey,
+      offset: if hasStop: 1'u32 else: 0'u32,
+      data: if hasStop: toBytes(stopKey) else: @[],
+    )
+  )
+
+proc delPrefix*(b: var WriteBatch, prefix: string) =
+  ## Atomically deletes all keys starting with binary `prefix`.
+  if prefix.len == 0:
+    b.delRange("", "", hasStop = false)
+    return
+  var stop = prefix
+  var i = stop.len - 1
+  while i >= 0:
+    let bv = uint8(stop[i])
+    if bv != 0xFF'u8:
+      stop[i] = char(bv + 1'u8)
+      stop.setLen(i + 1)
+      b.delRange(prefix, stop, hasStop = true)
+      return
+    dec i
+  b.delRange(prefix, "", hasStop = false)

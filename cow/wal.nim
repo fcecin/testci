@@ -127,6 +127,10 @@ proc encodeWalFrame*(seqNo: uint64, ops: openArray[WalOp]): seq[byte] =
       payload.putRaw(op.data)
     of CowOpKind.Del:
       discard
+    of CowOpKind.DelRange:
+      payload.putU32(op.offset)
+      payload.putU32(uint32(op.data.len))
+      payload.putRaw(op.data)
 
   result = newSeqOfCap[byte](WalHeaderSize + payload.len)
   result.putRaw(WalMagic)
@@ -219,6 +223,15 @@ proc decodeWalFrames*(
           bad = true
           break
         ops.add(WalOp(kind: CowOpKind.Patch, key: key, offset: off, data: data))
+      of 4'u8: # DelRange
+        var hasStopFlag, sLen: uint32
+        var stopData: seq[byte]
+        if not getU32(raw, pPos, hasStopFlag) or not getU32(raw, pPos, sLen) or
+            int(sLen) > frameEnd - pPos or
+            not getBytes(raw, pPos, int(sLen), stopData):
+          bad = true
+          break
+        ops.add(WalOp(kind: CowOpKind.DelRange, key: key, offset: hasStopFlag, data: stopData))
       else:
         bad = true
         break
