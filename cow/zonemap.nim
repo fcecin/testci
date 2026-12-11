@@ -22,6 +22,9 @@ export results
 const
   ZoneMapMagic = [byte('C'), byte('Z'), byte('M'), byte('1')]
   ZoneMapVersion = 1'u32
+  MaxBloomBits* = 1 shl 28 ## Upper bound (256 Mbit = 32 MiB) preventing integer wrap/OOM.
+  MinZoneMapRecordBytes = 25
+  MinFieldBloomBytes = 13
 
 type
   BloomFilter* = object
@@ -35,6 +38,7 @@ type
 
   SegmentZoneMap* = object
     segId*: uint64
+    segByteLen*: uint64 ## `.dat` byte size when this zone map was built/saved (0 = untracked).
     recordCount*: uint32
     hasIntRange*: bool
     minInt*: int64
@@ -43,6 +47,7 @@ type
     minKey*: string
     maxKey*: string
     blooms*: seq[FieldBloom]
+    stale*: bool ## Set by `loadZoneMaps` if the segment's `.dat` size diverged; forces scan.
 
   ZoneFieldClause* = object
     field*: string
@@ -80,9 +85,10 @@ func hashPair(data: openArray[byte]): tuple[h1, h2: uint64] {.inline.} =
   (h1, h2)
 
 func initBloom*(numBits = 1024, hashCount = 4): BloomFilter =
-  ## Initializes an empty Bloom filter with `numBits` bits (rounded up to a
-  ## multiple of 8, min 64) and `hashCount` probes (clamped to `1..16`).
-  let clampedBits = max(64, numBits)
+  ## Initializes an empty Bloom filter with `numBits` bits (clamped to
+  ## `64 .. MaxBloomBits`, rounded up to a multiple of 8) and `hashCount`
+  ## probes (clamped to `1..16`).
+  let clampedBits = max(64, min(MaxBloomBits, numBits))
   let byteLen = (clampedBits + 7) div 8
   let k = uint8(max(1, min(16, hashCount)))
   BloomFilter(
@@ -93,7 +99,7 @@ func initBloom*(numBits = 1024, hashCount = 4): BloomFilter =
 
 func initBloomFor*(expectedItems: int, fpRate = 0.01): BloomFilter =
   ## Sizes a Bloom filter automatically for `expectedItems` at target false-positive
-  ## probability `fpRate` (default 1%).
+  ## probability `fpRate` (default 1%; capped at `1 shl 24` bits = 2 MiB).
   let n = float64(max(1, expectedItems))
   let p = max(1e-6, min(0.5, fpRate))
   let ln2 = ln(2.0)
@@ -103,7 +109,8 @@ func initBloomFor*(expectedItems: int, fpRate = 0.01): BloomFilter =
   initBloom(numBits = clampedBits, hashCount = k)
 
 proc add*(bf: var BloomFilter, data: openArray[byte]) =
-  if bf.numBits == 0'u32 or bf.bits.len == 0:
+  if bf.numBits == 0'u32 or bf.bits.len == 0 or
+      uint64(bf.bits.len) * 8'u64 < uint64(bf.numBits):
     return
   let (h1, h2) = hashPair(data)
   let m = uint64(bf.numBits)
@@ -122,7 +129,9 @@ proc add*(bf: var BloomFilter, s: string) {.inline.} =
 
 func mightContain*(bf: BloomFilter, data: openArray[byte]): bool =
   ## Returns `false` if `data` is guaranteed absent, or `true` if it may be present.
-  if bf.numBits == 0'u32 or bf.bits.len == 0:
+  ## Conservatively returns `true` for uninitialized or malformed filters.
+  if bf.numBits == 0'u32 or bf.bits.len == 0 or
+      uint64(bf.bits.len) * 8'u64 < uint64(bf.numBits):
     return true
   let (h1, h2) = hashPair(data)
   let m = uint64(bf.numBits)
@@ -271,6 +280,9 @@ func mightHaveField*(zm: SegmentZoneMap, field, value: string): bool =
 func matches*(zm: SegmentZoneMap, q: ZoneQuery): bool =
   ## Returns `false` if segment `zm` is guaranteed to contain zero matching
   ## records (safe to skip without reading disk), or `true` if it must be scanned.
+  ## Stale zone maps (`zm.stale == true`) always return `true`.
+  if zm.stale:
+    return true
   if q.hasMinInt or q.hasMaxInt:
     if not zm.overlapsIntRange(
       q.minInt, q.maxInt, q.hasMinInt, q.hasMaxInt, q.maxIntExclusive
@@ -302,6 +314,17 @@ func pruneSegments*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[uint64] 
   ## Returns the `segId`s of segments that cannot be ruled out by `q`.
   for zm in maps:
     if zm.matches(q):
+      result.add(zm.segId)
+
+proc pruneSegments*(
+    s: SegmentStore, maps: openArray[SegmentZoneMap], q: ZoneQuery
+): seq[uint64] =
+  ## Store-aware pruning: compares each map's `segByteLen` against the store's
+  ## live `.dat` size so any segment appended to after the map was built is
+  ## conservatively included ("must scan"), guaranteeing zero false negatives.
+  for zm in maps:
+    let liveSize = s.segmentDataBytes(zm.segId)
+    if zm.stale or (zm.segByteLen != 0'u64 and liveSize != zm.segByteLen) or zm.matches(q):
       result.add(zm.segId)
 
 func pruneZoneMaps*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[SegmentZoneMap] =
@@ -356,9 +379,9 @@ proc readStr(src: openArray[byte], pos: var int): Result[string, CowError] =
   let nRes = readU32LE(src, pos)
   if nRes.isErr:
     return err(nRes.error)
-  let n = int(nRes.value)
-  if n < 0 or pos + n > src.len:
+  if uint64(nRes.value) > uint64(src.len - pos):
     return err(cowErr(cowCorrupt, "truncated zone map string"))
+  let n = int(nRes.value)
   var s = newString(n)
   if n > 0:
     copyMem(addr s[0], unsafeAddr src[pos], n)
@@ -372,6 +395,7 @@ proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
   result.appendU32LE(uint32(maps.len))
   for zm in maps:
     result.appendU64LE(zm.segId)
+    result.appendU64LE(zm.segByteLen)
     result.appendU32LE(zm.recordCount)
     var flags = 0'u8
     if zm.hasIntRange: flags = flags or 1'u8
@@ -394,10 +418,10 @@ proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
 
 proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowError] =
   if data.len < 12:
-    return err(cowErr(cowIo, "zone map payload too short"))
+    return err(cowErr(cowCorrupt, "zone map payload too short"))
   for i in 0 ..< 4:
     if data[i] != ZoneMapMagic[i]:
-      return err(cowErr(cowInvalidArg, "invalid zone map magic"))
+      return err(cowErr(cowCorrupt, "invalid zone map magic"))
   var pos = 4
   let verRes = readU32LE(data, pos)
   if verRes.isErr:
@@ -407,16 +431,25 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
   let countRes = readU32LE(data, pos)
   if countRes.isErr:
     return err(countRes.error)
-  var outMaps = newSeqOfCap[SegmentZoneMap](int(countRes.value))
-  for _ in 0'u32 ..< countRes.value:
+  let maxMaps = (data.len - pos) div MinZoneMapRecordBytes
+  if uint64(countRes.value) > uint64(maxMaps):
+    return err(cowErr(cowCorrupt, "zone map count exceeds payload size"))
+  let mapCount = int(countRes.value)
+  var outMaps = newSeqOfCap[SegmentZoneMap](mapCount)
+  for _ in 0 ..< mapCount:
     let segIdRes = readU64LE(data, pos)
     if segIdRes.isErr: return err(segIdRes.error)
+    let segLenRes = readU64LE(data, pos)
+    if segLenRes.isErr: return err(segLenRes.error)
     let recCountRes = readU32LE(data, pos)
     if recCountRes.isErr: return err(recCountRes.error)
     let flagsRes = readU8(data, pos)
     if flagsRes.isErr: return err(flagsRes.error)
+    if (flagsRes.value and (not 3'u8)) != 0'u8:
+      return err(cowErr(cowCorrupt, "unknown flag bits in zone map"))
     var zm = SegmentZoneMap(
       segId: segIdRes.value,
+      segByteLen: segLenRes.value,
       recordCount: recCountRes.value,
       hasIntRange: (flagsRes.value and 1'u8) != 0'u8,
       hasKeyRange: (flagsRes.value and 2'u8) != 0'u8,
@@ -428,6 +461,8 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
       if hi.isErr: return err(hi.error)
       zm.minInt = cast[int64](lo.value)
       zm.maxInt = cast[int64](hi.value)
+      if zm.minInt > zm.maxInt:
+        return err(cowErr(cowCorrupt, "zone map int range has min > max"))
     if zm.hasKeyRange:
       let lo = readStr(data, pos)
       if lo.isErr: return err(lo.error)
@@ -435,9 +470,15 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
       if hi.isErr: return err(hi.error)
       zm.minKey = lo.value
       zm.maxKey = hi.value
+      if zm.minKey > zm.maxKey:
+        return err(cowErr(cowCorrupt, "zone map key range has min > max"))
     let bCountRes = readU32LE(data, pos)
     if bCountRes.isErr: return err(bCountRes.error)
-    for _ in 0'u32 ..< bCountRes.value:
+    let maxBlooms = (data.len - pos) div MinFieldBloomBytes
+    if uint64(bCountRes.value) > uint64(maxBlooms):
+      return err(cowErr(cowCorrupt, "bloom filter count exceeds payload size"))
+    let bloomCount = int(bCountRes.value)
+    for _ in 0 ..< bloomCount:
       let fname = readStr(data, pos)
       if fname.isErr: return err(fname.error)
       let nBits = readU32LE(data, pos)
@@ -446,9 +487,9 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
       if k.isErr: return err(k.error)
       let bLenRes = readU32LE(data, pos)
       if bLenRes.isErr: return err(bLenRes.error)
-      let bLen = int(bLenRes.value)
-      if bLen < 0 or pos + bLen > data.len:
+      if uint64(bLenRes.value) > uint64(data.len - pos):
         return err(cowErr(cowCorrupt, "truncated bloom filter bytes in zone map"))
+      let bLen = int(bLenRes.value)
       if uint64(bLen) * 8'u64 < uint64(nBits.value):
         return err(cowErr(cowCorrupt, "bloom filter bit length mismatch"))
       var bits = newSeq[byte](bLen)
@@ -472,14 +513,29 @@ proc saveZoneMaps*(
     name = "zonemaps",
     sync = true,
 ): Result[void, CowError] =
-  ## Atomically persists segment zone maps into `<name>.meta` on `s`.
-  s.writeMeta(name, encodeZoneMaps(maps), sync = sync)
+  ## Atomically persists segment zone maps into `<name>.meta` on `s`,
+  ## recording each segment's current `.dat` byte length so subsequent appends
+  ## invalidate stale maps automatically on reload.
+  var stamped = newSeqOfCap[SegmentZoneMap](maps.len)
+  for zm in maps:
+    var copyZm = zm
+    if copyZm.segByteLen == 0'u64:
+      copyZm.segByteLen = s.segmentDataBytes(copyZm.segId)
+    stamped.add(copyZm)
+  s.writeMeta(name, encodeZoneMaps(stamped), sync = sync)
 
 proc loadZoneMaps*(
     s: SegmentStore, name = "zonemaps"
 ): Result[seq[SegmentZoneMap], CowError] =
-  ## Loads and CRC32-verifies segment zone maps from `<name>.meta` on `s`.
+  ## Loads and CRC32-verifies segment zone maps from `<name>.meta` on `s`,
+  ## marking any map whose segment `.dat` byte length has changed as `stale = true`
+  ## (forcing `matches` / `pruneSegments` to conservatively scan it).
   let raw = s.readMeta(name)
   if raw.isErr:
     return err(raw.error)
-  decodeZoneMaps(raw.value)
+  var maps = decodeZoneMaps(raw.value).valueOr: return err(error)
+  for i in 0 ..< maps.len:
+    let liveLen = s.segmentDataBytes(maps[i].segId)
+    if maps[i].segByteLen != liveLen:
+      maps[i].stale = true
+  ok(maps)
