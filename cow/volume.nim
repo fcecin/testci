@@ -14,6 +14,7 @@
 
 import std/[atomics, locks, os, sets, tables, typetraits]
 import ./[arena, btree, crc32, fsops, types, wal]
+import ./private/cmem
 
 export types, btree, crc32
 
@@ -268,18 +269,14 @@ proc applyOpLocked(st: ptr VolumeState, op: WalOp): Result[BlockRef, CowError] =
     ok(h)
   of CowOpKind.Patch:
     if op.key notin st.entries:
-      # Patching a missing key allocates a zero-padded block up to offset+len.
-      var buf = newSeq[byte](int(op.offset) + op.data.len)
-      if op.data.len > 0:
-        copyMem(addr buf[int(op.offset)], unsafeAddr op.data[0], op.data.len)
-      let hRes = st.arena.allocBlock(buf)
+      let hRes = st.arena.allocZeroPaddedBlock(op.offset, op.data)
       if hRes.isErr:
         return err(hRes.error)
       let h = hRes.value
       st.entries[op.key] = LiveEntry(slot: h.slot, version: 1'u64)
       return ok(h)
     let old = st.entries.getOrDefault(op.key)
-    let pRes = st.arena.patchBlock(old.slot, int(op.offset), op.data)
+    let pRes = st.arena.patchBlock(old.slot, op.offset, op.data)
     if pRes.isErr:
       return err(pRes.error)
     let newH = pRes.value.handle

@@ -1,22 +1,25 @@
-## Thread-safe shared-heap Copy-on-Write block arena (`cow/arena.nim`).
+## Thread-safe libc-backed Copy-on-Write block arena (`cow/arena.nim`).
 ##
-## Physical block bytes live in `allocShared0` / `deallocShared` memory — never
-## on a thread-local Nim GC heap — so a 20-byte `BlockRef` can be read zero-copy
-## from any OS thread while writers mutate via Copy-on-Write.
+## Physical block bytes and slot tables live directly in libc `calloc`/`realloc`/
+## `free` memory — never on a thread-local Nim GC heap — so a 24-byte `BlockRef`
+## can be allocated, mutated, read zero-copy, and reclaimed across arbitrary
+## ephemeral OS threads even without `-d:useMalloc`.
 ##
-## Each slot carries a monotonic generation counter (`gen`) and separates
+## Each slot carries a monotonic 64-bit generation counter (`gen`) and separates
 ## logical owners (`logicalRefs`: keys, snapshots, scratch pins) from in-flight
 ## zero-copy readers (`readerRefs`):
 ## * As soon as `logicalRefs == 0`, the slot is immediately retired (new reads
-##   fail with `"stale block handle"`).
+##   fail with `cowStaleHandle`).
 ## * Physical memory is freed only when BOTH `logicalRefs == 0` AND
 ##   `readerRefs == 0`, so concurrent unlocked readers never see UAF.
 ## * `patchBlock` mutates in-place when `logicalRefs == 1 and readerRefs == 0`
-##   and capacity suffices; otherwise it performs a Copy-on-Write clone.
+##   and capacity suffices, advancing `gen` so older `BlockRef`s remain strictly
+##   immutable (older handles fail cleanly with `cowStaleHandle`).
 
 {.push raises: [].}
 
 import ./[crc32, types]
+import ./private/cmem
 
 type
   BlockHeader* = object
@@ -34,8 +37,8 @@ type
 
   BlockArena* = object
     volId*: uint32
-    slots*: seq[BlockSlot]
-    freeSlots*: seq[uint32]
+    slots*: CVec[BlockSlot]
+    freeSlots*: CVec[uint32]
     maxBytes*: uint64
     liveBlocks*: int
     liveBytes*: uint64
@@ -46,25 +49,17 @@ type
 template dataPtr*(hdr: ptr BlockHeader): ptr UncheckedArray[byte] =
   cast[ptr UncheckedArray[byte]](cast[uint](hdr) + uint(sizeof(BlockHeader)))
 
-proc nextGen(g: uint64): uint64 {.inline.} =
+func nextGen(g: uint64): uint64 {.inline.} =
   if g == high(uint64) or g == 0'u64:
     1'u64
   else:
     g + 1'u64
 
-proc initArena*(volId: uint32, maxBytes: uint64 = 0'u64): BlockArena =
-  BlockArena(volId: volId, maxBytes: maxBytes)
-
-proc allocHeader(cap: uint32): ptr BlockHeader =
-  let total = sizeof(BlockHeader) + int(cap)
-  result = cast[ptr BlockHeader](allocShared0(total))
-  result.cap = cap
-
-proc freeHeader(hdr: ptr BlockHeader) {.inline.} =
+proc freeHeader(hdr: ptr BlockHeader) {.inline, gcsafe.} =
   if not hdr.isNil:
-    deallocShared(hdr)
+    cFree(hdr)
 
-proc reclaimIfDead(arena: var BlockArena, slotIdx: uint32) =
+proc reclaimIfDead(arena: var BlockArena, slotIdx: uint32) {.gcsafe.} =
   let idx = int(slotIdx)
   if idx < 0 or idx >= arena.slots.len:
     return
@@ -85,17 +80,62 @@ proc reclaimIfDead(arena: var BlockArena, slotIdx: uint32) =
       arena.liveBytes = 0
     inc arena.reclaimedBlocks
 
+proc resetAll*(arena: var BlockArena) {.gcsafe.} =
+  ## Releases every logical owner in `arena` (used on `crash()` and `close()`),
+  ## reclaiming immediately any block with no in-flight readers and advancing
+  ## generations so all pre-reset `BlockRef` handles become stale.
+  for i in 0 ..< arena.slots.len:
+    let hdr = arena.slots[i].hdr
+    if not hdr.isNil:
+      hdr.logicalRefs = 0
+      arena.slots[i].retired = true
+      arena.reclaimIfDead(uint32(i))
+
+proc destroyArena*(arena: var BlockArena) {.gcsafe.} =
+  ## Releases all blocks and frees the libc-allocated slot tables.
+  arena.resetAll()
+  arena.slots.freeVec()
+  arena.freeSlots.freeVec()
+
+proc `=destroy`*(arena: BlockArena) =
+  cast[ptr BlockArena](unsafeAddr arena)[].destroyArena()
+
+proc `=copy`*(dest: var BlockArena, src: BlockArena) {.error.}
+
+proc initArena*(volId: uint32, maxBytes: uint64 = 0'u64): BlockArena =
+  BlockArena(volId: volId, maxBytes: maxBytes)
+
+proc tryAllocHeader(cap: uint32): ptr BlockHeader {.gcsafe.} =
+  let total64 = uint64(sizeof(BlockHeader)) + uint64(cap)
+  if total64 > uint64(high(int)):
+    return nil
+  let p = cTryCalloc(1, int(total64))
+  if p.isNil:
+    return nil
+  result = cast[ptr BlockHeader](p)
+  result.cap = cap
+
+proc assignSlotLocked(arena: var BlockArena, hdr: ptr BlockHeader): uint32 {.inline, gcsafe.} =
+  if arena.freeSlots.len > 0:
+    result = arena.freeSlots.pop()
+    arena.slots[int(result)].hdr = hdr
+    arena.slots[int(result)].retired = false
+  else:
+    result = uint32(arena.slots.len)
+    arena.slots.add(BlockSlot(gen: 1'u64, retired: false, hdr: hdr))
+
 proc allocBlock*(
     arena: var BlockArena, data: openArray[byte]
-): Result[BlockRef, CowError] =
-  ## Allocates a new immutable shared-heap block with `logicalRefs = 1`.
-  when sizeof(int) > 4:
-    if data.len > int(high(uint32)):
-      return err(cowErr(cowFull, "block exceeds maximum 4GB size"))
+): Result[BlockRef, CowError] {.gcsafe.} =
+  ## Allocates a new immutable libc-backed block with `logicalRefs = 1`.
   let need = uint64(data.len)
-  if arena.maxBytes > 0'u64 and arena.liveBytes + need > arena.maxBytes:
+  if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+    return err(cowErr(cowFull, "block exceeds maximum 4GB size"))
+  if arena.maxBytes > 0'u64 and (need > arena.maxBytes or arena.liveBytes > arena.maxBytes - need):
     return err(cowErr(cowFull, "volume full (ENOSPC)"))
-  let hdr = allocHeader(uint32(data.len))
+  let hdr = tryAllocHeader(uint32(data.len))
+  if hdr.isNil:
+    return err(cowErr(cowFull, "cannot allocate block (" & $need & " bytes)"))
   hdr.len = uint32(data.len)
   hdr.logicalRefs = 1
   hdr.readerRefs = 0
@@ -103,14 +143,7 @@ proc allocBlock*(
     copyMem(dataPtr(hdr), unsafeAddr data[0], data.len)
   hdr.crc = crc32(data)
 
-  var slotIdx: uint32
-  if arena.freeSlots.len > 0:
-    slotIdx = arena.freeSlots.pop()
-    arena.slots[int(slotIdx)].hdr = hdr
-    arena.slots[int(slotIdx)].retired = false
-  else:
-    slotIdx = uint32(arena.slots.len)
-    arena.slots.add(BlockSlot(gen: 1'u64, retired: false, hdr: hdr))
+  let slotIdx = arena.assignSlotLocked(hdr)
   inc arena.liveBlocks
   arena.liveBytes += need
   ok(
@@ -123,14 +156,53 @@ proc allocBlock*(
     )
   )
 
-proc retainSlot*(arena: var BlockArena, slotIdx: uint32) {.inline.} =
+proc allocZeroPaddedBlock*(
+    arena: var BlockArena, offset: int64, delta: openArray[byte]
+): Result[BlockRef, CowError] {.gcsafe.} =
+  ## Allocates a zero-padded block of size `offset + delta.len` with `delta`
+  ## copied at `offset`, validating bounds and `maxBytes` BEFORE allocating.
+  if offset < 0'i64:
+    return err(cowErr(cowInvalidArg, "negative patch offset"))
+  if offset > int64(high(uint32)):
+    return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
+  let endPos64 = uint64(offset) + uint64(delta.len)
+  if endPos64 > uint64(high(uint32)) or endPos64 + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+    return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
+  if arena.maxBytes > 0'u64 and (endPos64 > arena.maxBytes or arena.liveBytes > arena.maxBytes - endPos64):
+    return err(cowErr(cowFull, "volume full (ENOSPC)"))
+  let totalLen = uint32(endPos64)
+  let hdr = tryAllocHeader(totalLen)
+  if hdr.isNil:
+    return err(cowErr(cowFull, "cannot allocate patched block (" & $endPos64 & " bytes)"))
+  hdr.len = totalLen
+  hdr.logicalRefs = 1
+  hdr.readerRefs = 0
+  let dp = dataPtr(hdr)
+  if delta.len > 0:
+    copyMem(addr dp[int(offset)], unsafeAddr delta[0], delta.len)
+  hdr.crc = crc32(dp, int(totalLen))
+
+  let slotIdx = arena.assignSlotLocked(hdr)
+  inc arena.liveBlocks
+  arena.liveBytes += endPos64
+  ok(
+    BlockRef(
+      volId: arena.volId,
+      slot: slotIdx,
+      gen: arena.slots[int(slotIdx)].gen,
+      offset: 0'u32,
+      len: totalLen,
+    )
+  )
+
+proc retainSlot*(arena: var BlockArena, slotIdx: uint32) {.inline, gcsafe.} =
   let idx = int(slotIdx)
   if idx >= 0 and idx < arena.slots.len:
     let hdr = arena.slots[idx].hdr
     if not hdr.isNil:
       inc hdr.logicalRefs
 
-proc releaseSlot*(arena: var BlockArena, slotIdx: uint32) =
+proc releaseSlot*(arena: var BlockArena, slotIdx: uint32) {.gcsafe.} =
   let idx = int(slotIdx)
   if idx < 0 or idx >= arena.slots.len:
     return
@@ -142,7 +214,7 @@ proc releaseSlot*(arena: var BlockArena, slotIdx: uint32) =
     arena.slots[idx].retired = true
     arena.reclaimIfDead(slotIdx)
 
-proc resolveSlot*(arena: BlockArena, h: BlockRef): Result[ptr BlockHeader, CowError] =
+proc resolveSlot*(arena: BlockArena, h: BlockRef): Result[ptr BlockHeader, CowError] {.gcsafe.} =
   ## Validates `h` (volume ID, slot bounds, generation, non-retired, slice bounds).
   if h.isNil:
     return err(cowErr(cowInvalidArg, "nil block handle"))
@@ -160,7 +232,7 @@ proc resolveSlot*(arena: BlockArena, h: BlockRef): Result[ptr BlockHeader, CowEr
 
 proc pinReader*(
     arena: var BlockArena, h: BlockRef
-): Result[tuple[hdr: ptr BlockHeader, slot: uint32, expectedCrc: uint32], CowError] =
+): Result[tuple[hdr: ptr BlockHeader, slot: uint32, expectedCrc: uint32], CowError] {.gcsafe.} =
   ## Validates `h` and pins `hdr.readerRefs` so the caller can read payload
   ## bytes zero-copy OUTSIDE the volume lock.
   let hdrRes = arena.resolveSlot(h)
@@ -170,7 +242,7 @@ proc pinReader*(
   inc hdr.readerRefs
   ok((hdr, h.slot, hdr.crc))
 
-proc unpinReader*(arena: var BlockArena, slotIdx: uint32, hdr: ptr BlockHeader) =
+proc unpinReader*(arena: var BlockArena, slotIdx: uint32, hdr: ptr BlockHeader) {.gcsafe.} =
   ## Releases a reader pin acquired by `pinReader` and reclaims if retired.
   if not hdr.isNil:
     dec hdr.readerRefs
@@ -180,40 +252,48 @@ proc unpinReader*(arena: var BlockArena, slotIdx: uint32, hdr: ptr BlockHeader) 
 proc patchBlock*(
     arena: var BlockArena,
     oldSlot: uint32,
-    offset: int,
+    offset: int64,
     delta: openArray[byte],
-): Result[tuple[handle: BlockRef, mutatedInPlace: bool], CowError] =
+): Result[tuple[handle: BlockRef, mutatedInPlace: bool], CowError] {.gcsafe.} =
   ## Copy-on-Write patch of `oldSlot` at `offset` with `delta`:
   ## * If `logicalRefs == 1`, `readerRefs == 0`, and `newLen <= cap`: mutates in
-  ##   place with ZERO allocation.
+  ##   place with ZERO allocation and advances `gen` so older `BlockRef`s stay
+  ##   strictly immutable (`cowStaleHandle`).
   ## * Otherwise: allocates a fresh CoW block, copies unchanged bytes + `delta`,
   ##   releases 1 logical ref on `oldSlot`, and leaves snapshots/readers intact.
-  if offset < 0:
+  if offset < 0'i64:
     return err(cowErr(cowInvalidArg, "negative patch offset"))
+  if offset > int64(high(uint32)):
+    return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
   let idx = int(oldSlot)
   if idx < 0 or idx >= arena.slots.len or arena.slots[idx].hdr.isNil:
-    return err(cowErr(cowIo, "cannot patch missing block"))
+    return err(cowErr(cowNotFound, "cannot patch missing block"))
   let oldHdr = arena.slots[idx].hdr
-  let oldLen = int(oldHdr.len)
-  let endPos = offset + delta.len
-  let newLen = max(oldLen, endPos)
-  when sizeof(int) > 4:
-    if newLen > int(high(uint32)):
-      return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
+  let oldLen64 = uint64(oldHdr.len)
+  let endPos64 = uint64(offset) + uint64(delta.len)
+  let newLen64 = max(oldLen64, endPos64)
+  if newLen64 > uint64(high(uint32)) or newLen64 + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+    return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
+
+  let oldLen = int(oldLen64)
+  let newLen = int(newLen64)
 
   # Fast path: sole unshared owner with sufficient capacity -> mutate in place!
-  if oldHdr.logicalRefs == 1 and oldHdr.readerRefs == 0 and newLen <= int(oldHdr.cap):
-    let growth = uint64(newLen - oldLen)
-    if growth > 0'u64 and arena.maxBytes > 0'u64 and arena.liveBytes + growth > arena.maxBytes:
+  if oldHdr.logicalRefs == 1 and oldHdr.readerRefs == 0 and newLen64 <= uint64(oldHdr.cap):
+    let growth = newLen64 - oldLen64
+    if growth > 0'u64 and arena.maxBytes > 0'u64 and (growth > arena.maxBytes or arena.liveBytes > arena.maxBytes - growth):
       return err(cowErr(cowFull, "volume full (ENOSPC)"))
     let dp = dataPtr(oldHdr)
-    if offset > oldLen:
-      zeroMem(addr dp[oldLen], offset - oldLen)
+    let offInt = int(offset)
+    if offInt > oldLen:
+      zeroMem(addr dp[oldLen], offInt - oldLen)
     if delta.len > 0:
-      copyMem(addr dp[offset], unsafeAddr delta[0], delta.len)
-    oldHdr.len = uint32(newLen)
+      copyMem(addr dp[offInt], unsafeAddr delta[0], delta.len)
+    oldHdr.len = uint32(newLen64)
     arena.liveBytes += growth
     oldHdr.crc = crc32(dp, newLen)
+    # Advance generation so pre-patch BlockRefs fail cleanly with cowStaleHandle!
+    arena.slots[idx].gen = nextGen(arena.slots[idx].gen)
     inc arena.inPlacePatches
     return ok(
       (
@@ -229,11 +309,12 @@ proc patchBlock*(
     )
 
   # Copy-on-Write path: allocate fresh block without touching `oldHdr`.
-  let need = uint64(newLen)
-  if arena.maxBytes > 0'u64 and arena.liveBytes + need > arena.maxBytes:
+  if arena.maxBytes > 0'u64 and (newLen64 > arena.maxBytes or arena.liveBytes > arena.maxBytes - newLen64):
     return err(cowErr(cowFull, "volume full (ENOSPC)"))
-  let newHdr = allocHeader(uint32(newLen))
-  newHdr.len = uint32(newLen)
+  let newHdr = tryAllocHeader(uint32(newLen64))
+  if newHdr.isNil:
+    return err(cowErr(cowFull, "cannot allocate CoW patched block (" & $newLen64 & " bytes)"))
+  newHdr.len = uint32(newLen64)
   newHdr.logicalRefs = 1
   newHdr.readerRefs = 0
   let dst = dataPtr(newHdr)
@@ -241,19 +322,12 @@ proc patchBlock*(
   if oldLen > 0:
     copyMem(dst, src, oldLen)
   if delta.len > 0:
-    copyMem(addr dst[offset], unsafeAddr delta[0], delta.len)
+    copyMem(addr dst[int(offset)], unsafeAddr delta[0], delta.len)
   newHdr.crc = crc32(dst, newLen)
 
-  var slotIdx: uint32
-  if arena.freeSlots.len > 0:
-    slotIdx = arena.freeSlots.pop()
-    arena.slots[int(slotIdx)].hdr = newHdr
-    arena.slots[int(slotIdx)].retired = false
-  else:
-    slotIdx = uint32(arena.slots.len)
-    arena.slots.add(BlockSlot(gen: 1'u64, retired: false, hdr: newHdr))
+  let slotIdx = arena.assignSlotLocked(newHdr)
   inc arena.liveBlocks
-  arena.liveBytes += need
+  arena.liveBytes += newLen64
   inc arena.cowCopies
   let newRef = BlockRef(
     volId: arena.volId,
@@ -266,29 +340,17 @@ proc patchBlock*(
   arena.releaseSlot(oldSlot)
   ok((newRef, false))
 
-proc injectBitRot*(arena: var BlockArena, h: BlockRef): Result[void, CowError] =
-  ## Flips one bit in the stored block's payload without updating its CRC32
-  ## (for testing deterministic bit-rot detection in DST).
+proc injectBitRot*(arena: var BlockArena, h: BlockRef): Result[void, CowError] {.gcsafe.} =
+  ## Test hook: flips 1 bit in the stored block's payload without updating its
+  ## CRC32. Must not be called concurrently with active unlocked readers.
   let hdrRes = arena.resolveSlot(h)
   if hdrRes.isErr:
     return err(hdrRes.error)
   let hdr = hdrRes.value
   if hdr.len == 0'u32:
-    # For an empty block, corrupt the stored CRC directly so read check fails.
     hdr.crc = hdr.crc xor 1'u32
   else:
     let dp = dataPtr(hdr)
     let pos = int(h.offset)
     dp[pos] = dp[pos] xor 0x01'u8
   ok()
-
-proc resetAll*(arena: var BlockArena) =
-  ## Releases every logical owner in `arena` (used on `crash()` and `close()`),
-  ## reclaiming immediately any block with no in-flight readers and bumping
-  ## generations so all pre-reset `BlockRef` handles become stale.
-  for i in 0 ..< arena.slots.len:
-    let hdr = arena.slots[i].hdr
-    if not hdr.isNil:
-      hdr.logicalRefs = 0
-      arena.slots[i].retired = true
-      arena.reclaimIfDead(uint32(i))

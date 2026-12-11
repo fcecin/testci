@@ -60,11 +60,14 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     defer: vol.close()
 
     let h0 = vol.put(1'u64, "aaaaaaaaaa").get()
-    # Unshared -> patch mutates IN PLACE (zero allocation, same slot & gen)!
+    # Unshared -> patch mutates IN PLACE (zero allocation, same slot, bumped gen
+    # so pre-patch handle h0 stays strictly immutable and fails with cowStaleHandle)!
     let h1 = vol.patch(1'u64, 2, cowBytes("BB")).get()
     check:
       h1.slot == h0.slot
-      h1.gen == h0.gen
+      h1.gen == h0.gen + 1'u64
+      vol.readBytes(h0).isErr
+      vol.readBytes(h0).error.kind == cowStaleHandle
       vol.readString(h1).get() == "aaBBaaaaaa"
       vol.stats().inPlacePatches == 1
       vol.stats().cowCopies == 0
