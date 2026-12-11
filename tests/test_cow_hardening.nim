@@ -9,22 +9,23 @@
 import std/[atomics, os, strutils, unittest]
 import ../cow
 
-var gStressStop: Atomic[bool]
-var gStressVolId: Atomic[uint32]
-var gStressHits: Atomic[int]
+when compileOption("threads"):
+  var gStressStop: Atomic[bool]
+  var gStressVolId: Atomic[uint32]
+  var gStressHits: Atomic[int]
 
-proc lookupWorker() {.thread.} =
-  while not gStressStop.load(moAcquire):
-    let id = gStressVolId.load(moAcquire)
-    if id != 0'u32:
-      let r = volumeById(id)
-      if r.isOk:
-        discard r.value.stats()
-        discard gStressHits.fetchAdd(1, moRelaxed)
+  proc lookupWorker() {.thread.} =
+    while not gStressStop.load(moAcquire):
+      let id = gStressVolId.load(moAcquire)
+      if id != 0'u32:
+        let r = volumeById(id)
+        if r.isOk:
+          discard r.value.stats()
+          discard gStressHits.fetchAdd(1, moRelaxed)
 
 suite "nim-cow adversarial systems hardening":
   test "exclusive OS directory lock rejects dual openVolume and releases cleanly on close":
-    let dir = getTempDir() / "nim_cow_test_flock_vol"
+    let dir = getTempDir() / ("nim_cow_test_flock_vol_" & $getCurrentProcessId())
     if dirExists(dir):
       removeDir(dir)
     defer:
@@ -43,7 +44,7 @@ suite "nim-cow adversarial systems hardening":
     v3Res.value.close()
 
   test "exclusive OS directory lock rejects dual openSegmentStore and releases on close":
-    let dir = getTempDir() / "nim_cow_test_flock_seg"
+    let dir = getTempDir() / ("nim_cow_test_flock_seg_" & $getCurrentProcessId())
     if dirExists(dir):
       removeDir(dir)
     defer:
@@ -62,7 +63,7 @@ suite "nim-cow adversarial systems hardening":
     s3Res.value.close()
 
   test "mid-WAL bit-rot is rejected instead of silently truncating later committed frames":
-    let dir = getTempDir() / "nim_cow_test_mid_wal_corrupt"
+    let dir = getTempDir() / ("nim_cow_test_mid_wal_corrupt_" & $getCurrentProcessId())
     if dirExists(dir):
       removeDir(dir)
     defer:
@@ -115,7 +116,7 @@ suite "nim-cow adversarial systems hardening":
     check v.stats().bitRotDetected == 0'u64
 
   test "proportional autoCompactWalRatio prevents snapshot write amplification":
-    let dir = getTempDir() / "nim_cow_test_ratio_compact"
+    let dir = getTempDir() / ("nim_cow_test_ratio_compact_" & $getCurrentProcessId())
     if dirExists(dir):
       removeDir(dir)
     defer:
@@ -143,7 +144,7 @@ suite "nim-cow adversarial systems hardening":
 
   test "SegmentStore atomic writeMeta/readMeta, preadIndexBody, and O(1) totalBytes":
     for mode in ["ram", "disk"]:
-      let dir = if mode == "disk": getTempDir() / "nim_cow_test_seg_hardening" else: ""
+      let dir = if mode == "disk": getTempDir() / ("nim_cow_test_seg_hardening_" & $getCurrentProcessId()) else: ""
       if dir.len > 0 and dirExists(dir):
         removeDir(dir)
       defer:
@@ -193,24 +194,25 @@ suite "nim-cow adversarial systems hardening":
         check s.totalBytes() == 0'u64
         s.close()
 
-  test "multithreaded volumeById vs concurrent Volume destroy never resurrects UAF":
-    gStressStop.store(false, moRelease)
-    gStressVolId.store(0'u32, moRelease)
-    gStressHits.store(0, moRelease)
-
-    var t1, t2: Thread[void]
-    createThread(t1, lookupWorker)
-    createThread(t2, lookupWorker)
-
-    for _ in 0 ..< 500:
-      block life:
-        let v = openVolume().get()
-        gStressVolId.store(v.id, moRelease)
-        discard v.put("x", "y").get()
-        # Deliberately let `=destroy` drop the last handle WITHOUT `close()` first
-        # so the lookup threads race directly with `handleRefs 1 -> 0` + `destroyState`!
+  when compileOption("threads"):
+    test "multithreaded volumeById vs concurrent Volume destroy never resurrects UAF":
+      gStressStop.store(false, moRelease)
       gStressVolId.store(0'u32, moRelease)
+      gStressHits.store(0, moRelease)
 
-    gStressStop.store(true, moRelease)
-    joinThreads(t1, t2)
-    check gStressHits.load(moAcquire) >= 0
+      var t1, t2: Thread[void]
+      createThread(t1, lookupWorker)
+      createThread(t2, lookupWorker)
+
+      for _ in 0 ..< 500:
+        block life:
+          let v = openVolume().get()
+          gStressVolId.store(v.id, moRelease)
+          discard v.put("x", "y").get()
+          # Deliberately let `=destroy` drop the last handle WITHOUT `close()` first
+          # so the lookup threads race directly with `handleRefs 1 -> 0` + `destroyState`!
+        gStressVolId.store(0'u32, moRelease)
+
+      gStressStop.store(true, moRelease)
+      joinThreads(t1, t2)
+      check gStressHits.load(moAcquire) >= 0

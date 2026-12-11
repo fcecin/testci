@@ -65,9 +65,9 @@ proc main() =
     let pk = fmt"peer-{i:04d}"
     let reg = if (i mod 3) == 0: "eu" elif (i mod 3) == 1: "us" else: "ap"
     let online = (i mod 2) == 0
-    var protos = @["/waku/relay/2"]
-    if i mod 5 == 0: protos.add("/waku/store/3")
-    if i mod 15 == 0: protos.add("/waku/filter/2")
+    var protos = @["/mesh/relay/2"]
+    if i mod 5 == 0: protos.add("/mesh/store/3")
+    if i mod 15 == 0: protos.add("/mesh/filter/2")
     peers.put(
       pk,
       PeerInfo(region: reg, latencyMs: int64(15 + (i * 7) mod 250), online: online, protocols: protos),
@@ -83,8 +83,8 @@ proc main() =
   let match = peers.intersect(
     @[
       eqTerm("by_online", "1"),
-      eqTerm("by_protocol", "/waku/store/3"),
-      eqTerm("by_protocol", "/waku/filter/2"),
+      eqTerm("by_protocol", "/mesh/store/3"),
+      eqTerm("by_protocol", "/mesh/filter/2"),
     ],
     filter = proc(_: string, p: PeerInfo): bool {.gcsafe, raises: [].} =
       p.latencyMs < 120,

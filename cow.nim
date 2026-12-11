@@ -8,11 +8,18 @@
 ##            ||     ||
 ## ```
 ##
-## Zero-copy generational binary handles (`BlockRef`, `SnapId`), MVCC snapshots,
-## O(1) `reflink` clones, CoW in-place-or-clone `patch`, `logkv`-style CRC32
-## WAL + directory persistence, replication streaming, cross-thread unlocked
-## reads, and deterministic crash/bit-rot/ENOSPC simulation.
+## Zero-copy 24-byte generational binary handles (`BlockRef`, `SnapId`),
+## true O(1) persistent Copy-on-Write MVCC snapshots, O(1) `reflink` clones,
+## CoW in-place-or-clone `patch`, checked raw-FD CRC32 WAL + deduplicated
+## snapshot persistence, sequence-verified replication, cross-thread unlocked
+## reads backed by libc shared memory (zero thread-local GC heap ownership),
+## zero-SQL secondary-index `Collection` + ZigZag intersection, and cold
+## `SegmentStore` + `ZoneMap` Bloom pruning.
 
-import ./cow/[crc32, types, btree, keyenc, codec, wal, volume, index, segments, zonemap]
+import ./cow/[crc32, types, btree, keyenc, codec, volume, index, segments, zonemap]
 
-export crc32, types, btree, keyenc, codec, wal, volume, index, segments, zonemap
+export crc32, types, keyenc, codec, index, segments, zonemap
+export volume except getOrCreateNsLock
+export btree except BTreeOrder, BTreeNodeObj, BTreeNode, BTreeValHook,
+  retainNode, releaseNode, releaseNodeCow, clearCow, putCow, delCow,
+  ensurePathUniqueCow, initBorrowedCursor

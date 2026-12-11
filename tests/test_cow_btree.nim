@@ -1,5 +1,6 @@
 import std/[algorithm, os, random, tables, unittest]
 import ../cow
+import ../cow/btree
 
 suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
   test "BTree unsigned byte ordering and prefixStop edge cases":

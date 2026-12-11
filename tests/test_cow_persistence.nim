@@ -6,7 +6,7 @@ import ../cow
 
 suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay":
   test "directory persistence survives close/reopen, drops unflushed writes, and compacts on save()":
-    let dir = getTempDir() / "nim_cow_test_persist"
+    let dir = getTempDir() / ("nim_cow_test_persist_" & $getCurrentProcessId())
     defer:
       if dirExists(dir):
         removeDir(dir)
@@ -53,7 +53,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       v.close()
 
   test "corrupted garbage tail on disk is truncated cleanly by CRC32 on reopen":
-    let dir = getTempDir() / "nim_cow_test_garbagetail"
+    let dir = getTempDir() / ("nim_cow_test_garbagetail_" & $getCurrentProcessId())
     defer:
       if dirExists(dir):
         removeDir(dir)

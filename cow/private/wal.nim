@@ -33,7 +33,7 @@
 
 {.push raises: [].}
 
-import ./[crc32, types]
+import ../[crc32, types]
 
 const
   WalMagic* = [byte('C'), byte('W'), byte('A'), byte('L')]

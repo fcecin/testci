@@ -77,7 +77,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
 
   test "real directory mode with reopen and FD LRU":
     proc runDisk() =
-      let dir = getTempDir() / "nim_cow_segments_test"
+      let dir = getTempDir() / ("nim_cow_segments_test_" & $getCurrentProcessId())
       if dirExists(dir):
         removeDir(dir)
       defer:

@@ -3,7 +3,7 @@
 ## on frozen MVCC snapshots (including sharing one `SnapId` across threads!)
 ## while a writer thread continuously mutates and flushes the `Collection`.
 
-import std/[atomics, strutils, unittest]
+import std/[atomics, os, strutils, unittest]
 import ../cow
 
 type Item = object
@@ -29,6 +29,7 @@ type
   SharedArgs = object
     vol: Volume
     sharedSnap: SnapId
+    readyCount: ptr Atomic[int]
     stopFlag: ptr Atomic[bool]
     failures: ptr Atomic[int]
     readsDone: ptr Atomic[int]
@@ -51,10 +52,12 @@ proc readerWorker(args: SharedArgs) {.thread.} =
   )
   if colRes.isErr:
     discard args.failures[].fetchAdd(1, moRelaxed)
+    discard args.readyCount[].fetchAdd(1, moRelease)
     return
   let col = colRes.value
 
-  while not args.stopFlag[].load(moAcquire):
+  var signaled = false
+  while not args.stopFlag[].load(moAcquire) or not signaled:
     # 1) Shared-SnapId concurrent lock-free cursor traversal across threads!
     let cRes = args.vol.openPrefixCursorAt(args.sharedSnap, encodeString("items") & "d\x00")
     if cRes.isErr:
@@ -86,6 +89,9 @@ proc readerWorker(args: SharedArgs) {.thread.} =
         discard args.failures[].fetchAdd(1, moRelaxed)
         return
     discard args.readsDone[].fetchAdd(1, moRelaxed)
+    if not signaled:
+      signaled = true
+      discard args.readyCount[].fetchAdd(1, moRelease)
 
 suite "nim-cow query multi-threaded MVCC cursor & ZigZag concurrency":
   test "4 reader threads share a SnapId cursor + run live ZigZag intersects during concurrent writes":
@@ -108,9 +114,11 @@ suite "nim-cow query multi-threaded MVCC cursor & ZigZag concurrency":
       ).get()
 
     let sharedSnap = vol.snapshot().get()
+    var readyCount: Atomic[int]
     var stopFlag: Atomic[bool]
     var failures: Atomic[int]
     var readsDone: Atomic[int]
+    readyCount.store(0, moRelaxed)
     stopFlag.store(false, moRelaxed)
     failures.store(0, moRelaxed)
     readsDone.store(0, moRelaxed)
@@ -119,12 +127,16 @@ suite "nim-cow query multi-threaded MVCC cursor & ZigZag concurrency":
     let args = SharedArgs(
       vol: vol,
       sharedSnap: sharedSnap,
+      readyCount: addr readyCount,
       stopFlag: addr stopFlag,
       failures: addr failures,
       readsDone: addr readsDone,
     )
     for t in 0 ..< threads.len:
       createThread(threads[t], readerWorker, args)
+
+    while readyCount.load(moAcquire) < threads.len:
+      sleep(1)
 
     # Writer mutates buckets/parities continuously while readers run!
     for round in 0 ..< 120:

@@ -18,8 +18,8 @@
 
 {.push raises: [].}
 
-import ./[crc32, types]
-import ./private/cmem
+import ../[crc32, types]
+import ./cmem
 
 type
   BlockHeader* = object

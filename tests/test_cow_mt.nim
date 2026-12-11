@@ -5,13 +5,14 @@
 ## a writer thread continuously mutates keys via `put`, `patch`, `clone`, `del`,
 ## and `flush` — with zero corruption, zero UAF, and zero leaked blocks.
 
-import std/[atomics, unittest]
+import std/[atomics, os, unittest]
 import ../cow
 
 type
   ReaderArg = object
     volId: uint32
     snap: SnapId
+    readyCount: ptr Atomic[int]
     stopFlag: ptr Atomic[bool]
     readsDone: ptr Atomic[int]
     errors: ptr Atomic[int]
@@ -20,9 +21,11 @@ proc readerWorker(arg: ReaderArg) {.thread.} =
   let volRes = volumeById(arg.volId)
   if volRes.isErr:
     discard arg.errors[].fetchAdd(1, moRelaxed)
+    discard arg.readyCount[].fetchAdd(1, moRelease)
     return
   let vol = volRes.value
-  while not arg.stopFlag[].load(moAcquire):
+  var signaled = false
+  while not arg.stopFlag[].load(moAcquire) or not signaled:
     # 1) Frozen snapshot MUST ALWAYS return exact pre-mutation bytes!
     for k in 0'u64 ..< 8'u64:
       let hRes = vol.openAt(arg.snap, k)
@@ -61,7 +64,12 @@ proc readerWorker(arg: ReaderArg) {.thread.} =
       )
       if lr.isOk and not validLive:
         discard arg.errors[].fetchAdd(1, moRelaxed)
+        if not signaled:
+          discard arg.readyCount[].fetchAdd(1, moRelease)
         return
+    if not signaled:
+      signaled = true
+      discard arg.readyCount[].fetchAdd(1, moRelease)
 
 suite "nim-cow multi-threaded zero-copy concurrency":
   test "4 concurrent OS reader threads + 1 CoW writer thread with zero races or torn reads":
@@ -80,9 +88,11 @@ suite "nim-cow multi-threaded zero-copy concurrency":
 
     let snap = vol.snapshot().get()
 
+    var readyCount: Atomic[int]
     var stopFlag: Atomic[bool]
     var readsDone: Atomic[int]
     var errors: Atomic[int]
+    readyCount.store(0, moRelaxed)
     stopFlag.store(false, moRelaxed)
 
     var threads: array[4, Thread[ReaderArg]]
@@ -93,11 +103,17 @@ suite "nim-cow multi-threaded zero-copy concurrency":
         ReaderArg(
           volId: vol.id,
           snap: snap,
+          readyCount: addr readyCount,
           stopFlag: addr stopFlag,
           readsDone: addr readsDone,
           errors: addr errors,
         ),
       )
+
+    # Wait until all 4 reader threads have completed at least one full pass
+    # before writing, guaranteeing genuine overlap even under CPU load or -d:danger!
+    while readyCount.load(moAcquire) < 4:
+      sleep(1)
 
     # Writer hammers keys 0..7 AND hot key 100 with patches, puts, and deletes!
     for round in 1 .. 400:
@@ -120,7 +136,10 @@ suite "nim-cow multi-threaded zero-copy concurrency":
 
     check:
       errors.load(moAcquire) == 0
-      readsDone.load(moAcquire) > 0
+      readsDone.load(moAcquire) >= 32
       vol.releaseSnapshot(snap).isOk
       vol.stats().bitRotDetected == 0'u64
       vol.stats().cowCopies > 0'u64
+    discard vol.delRange().get()
+    check vol.stats().liveBlocks == 0
+    check vol.stats().liveBytes == 0'u64

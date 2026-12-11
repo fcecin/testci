@@ -18,10 +18,13 @@
 {.push raises: [].}
 
 import std/[atomics, locks, os, tables, typetraits]
-import ./[arena, btree, crc32, fsops, types, wal]
-import ./private/cmem
+import ./[btree, crc32, types]
+import ./private/[arena, cmem, fsops, wal]
 
-export types, btree, crc32
+export types, crc32
+export btree except BTreeOrder, BTreeNodeObj, BTreeNode, BTreeValHook,
+  retainNode, releaseNode, releaseNodeCow, clearCow, putCow, delCow,
+  ensurePathUniqueCow, initBorrowedCursor
 
 type
   LiveEntry = object

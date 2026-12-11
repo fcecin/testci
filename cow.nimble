@@ -3,10 +3,10 @@ version       = "0.1.0"
 author        = "Fabiana Cecin"
 description   = "Single-level Copy-on-Write persistent shared memory for Nim: generational binary handles, MVCC snapshots, CRC32 WAL, zero-copy cross-thread sharing, and deterministic crash/fault simulation."
 license       = "Unlicense"
-skipDirs      = @["tests", "examples", "local"]
+skipDirs      = @["tests", "examples"]
 
 # Dependencies
-requires "nim >= 2.2.4"
+requires "nim >= 2.2.0"
 requires "results >= 0.5.1"
 
 const tests = [
@@ -19,6 +19,7 @@ const tests = [
   "test_cow_hardening",
   "test_cow_query",
   "test_cow_query_mt",
+  "test_cow_regressions",
 ]
 
 task test, "Run all cow test suites and runnable examples":

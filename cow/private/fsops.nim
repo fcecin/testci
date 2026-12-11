@@ -11,7 +11,7 @@
 
 import std/os
 import results
-import ./types
+import ../types
 
 export results
 

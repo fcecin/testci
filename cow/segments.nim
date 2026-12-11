@@ -19,8 +19,8 @@
 
 import std/[algorithm, atomics, locks, os, strutils, tables, typetraits]
 import results
-import ./[crc32, fsops, types]
-import ./private/cmem
+import ./[crc32, types]
+import ./private/[cmem, fsops]
 
 export results
 

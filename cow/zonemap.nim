@@ -191,6 +191,16 @@ proc addBloomField*(zm: var SegmentZoneMap, field: string, filter: BloomFilter) 
 proc observeRecord*(zm: var SegmentZoneMap) {.inline.} =
   inc zm.recordCount
 
+proc observeLoc*(zm: var SegmentZoneMap, loc: SegmentLoc) {.inline.} =
+  ## Records the byte extent of an appended `SegmentLoc` on `zm.segByteLen`.
+  let endByte = uint64(loc.offset) + uint64(SegRecordHeaderSize) + uint64(loc.len)
+  if endByte > zm.segByteLen:
+    zm.segByteLen = endByte
+
+proc stampByteLen*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
+  ## Records the current `.dat` byte size of `zm.segId` from `s`.
+  zm.segByteLen = s.segmentDataBytes(zm.segId)
+
 proc observeInt*(zm: var SegmentZoneMap, v: int64) {.inline.} =
   if not zm.hasIntRange:
     zm.hasIntRange = true
@@ -324,7 +334,7 @@ proc pruneSegments*(
   ## conservatively included ("must scan"), guaranteeing zero false negatives.
   for zm in maps:
     let liveSize = s.segmentDataBytes(zm.segId)
-    if zm.stale or (zm.segByteLen != 0'u64 and liveSize != zm.segByteLen) or zm.matches(q):
+    if zm.stale or zm.segByteLen != liveSize or zm.matches(q):
       result.add(zm.segId)
 
 func pruneZoneMaps*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[SegmentZoneMap] =
