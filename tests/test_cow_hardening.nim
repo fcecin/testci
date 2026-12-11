@@ -13,13 +13,17 @@ import ../cow
 
 when compileOption("threads"):
   var gStressStop: Atomic[bool]
+  var gStressReady: Atomic[int]
   var gStressVolId: Atomic[uint32]
   var gStressHits: Atomic[int]
+  var gStressAttempts: Atomic[int]
 
   proc lookupWorker() {.thread.} =
+    discard gStressReady.fetchAdd(1, moRelease)
     while not gStressStop.load(moAcquire):
       let id = gStressVolId.load(moAcquire)
       if id != 0'u32:
+        discard gStressAttempts.fetchAdd(1, moRelaxed)
         let r = volumeById(id)
         if r.isOk:
           discard r.value.stats()
@@ -199,12 +203,27 @@ suite "nim-cow adversarial systems hardening":
   when compileOption("threads"):
     test "multithreaded volumeById vs concurrent Volume destroy never resurrects UAF":
       gStressStop.store(false, moRelease)
+      gStressReady.store(0, moRelease)
       gStressVolId.store(0'u32, moRelease)
       gStressHits.store(0, moRelease)
+      gStressAttempts.store(0, moRelease)
 
       var t1, t2: Thread[void]
       createThread(t1, lookupWorker)
       createThread(t2, lookupWorker)
+
+      while gStressReady.load(moAcquire) < 2:
+        sleep(1)
+
+      # Hold the first volume until lookup workers observe at least one live hit,
+      # proving workers are actively racing before slamming rapid destroy cycles.
+      block warmup:
+        let v0 = openVolume().get()
+        gStressVolId.store(v0.id, moRelease)
+        discard v0.put("x", "y").get()
+        while gStressHits.load(moAcquire) == 0:
+          sleep(1)
+      gStressVolId.store(0'u32, moRelease)
 
       for _ in 0 ..< 500:
         block life:
@@ -217,4 +236,6 @@ suite "nim-cow adversarial systems hardening":
 
       gStressStop.store(true, moRelease)
       joinThreads(t1, t2)
-      check gStressHits.load(moAcquire) >= 0
+      check:
+        gStressHits.load(moAcquire) > 0
+        gStressAttempts.load(moAcquire) > 0

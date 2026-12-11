@@ -233,8 +233,21 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
       var snaps: seq[tuple[tree: BTree[string, int], oracle: Table[string, int]]]
       var nextVal = 1
 
-      for step in 0 ..< 4000:
-        let k = "k" & $(rng.rand(0 .. 199))
+      # Pre-seed 3,500 keys so the B-tree reaches height >= 3 (root -> internal -> leaf),
+      # ensuring subsequent CoW splits/merges exercise multi-level internal-node path copying!
+      for i in 0 ..< 3500:
+        let k = "k" & $i
+        let v = nextVal
+        inc nextVal
+        onRetain(ctx, v)
+        var oldV = 0
+        check not live.putCow(k, v, oldV, ctx, onRetain, onRelease)
+        liveOracle[k] = v
+      check live.len == 3500
+      snaps.add((live.cloneShallow(), liveOracle))
+
+      for step in 0 ..< 6000:
+        let k = "k" & $(rng.rand(0 .. 4499))
         let op = rng.rand(0 .. 11)
         if op <= 4:
           let v = nextVal
@@ -247,7 +260,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
             check oldV == liveOracle[k]
             onRelease(ctx, oldV)
           liveOracle[k] = v
-        elif op <= 6:
+        elif op <= 7:
           var removed = 0
           let didDel = live.delCow(k, removed, ctx, onRetain, onRelease)
           check didDel == (k in liveOracle)
@@ -255,11 +268,11 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
             check removed == liveOracle[k]
             onRelease(ctx, removed)
             liveOracle.del(k)
-        elif op == 7:
+        elif op == 8:
           let existed = live.ensurePathUniqueCow(k, ctx, onRetain, onRelease)
           check existed == (k in liveOracle)
-        elif op <= 9:
-          if snaps.len < 8:
+        elif op == 9:
+          if snaps.len < 5:
             snaps.add((live.cloneShallow(), liveOracle))
         else:
           if snaps.len > 0:

@@ -13,8 +13,11 @@
 ## * Multi-handle `Collection` concurrent writers, catalog schema check, `forceDelete`, `dropIndex`
 ## * Bounded `scanRange("b", "d")`, big-endian `cowKey`, canonical `NaN`, hardened `codec`, stale ZoneMaps
 
-import std/[algorithm, atomics, math, options, os, sets, tables, times, unittest]
+import std/[deques, heapqueue, math, options, os, sets, strutils, tables, times, unittest]
+when compileOption("threads"):
+  import std/atomics
 import ../cow
+import ../cow/btree
 import ../cow/private/wal
 
 type
@@ -33,11 +36,34 @@ type
     of true: a: int
     of false: b: string
 
+  BasePoly = object of RootObj
+    id: int32
+
+  SubVariant = object of BasePoly
+    case flag: bool
+    of true: x: int32
+    of false: y: string
+
+  BadUnion {.union.} = object
+    a: int32
+    b: float32
+
+  BadBitfield = object
+    flags {.bitsize: 3.}: uint8
+
+  FloatRangeRec = object
+    prob: range[0.0..1.0]
+
+  RecNode = object
+    name: string
+    kids: seq[RecNode]
+
   TagRec = object
     tag: string
     v: int
 
 func `$`(x: RecTree): string = "RecTree(" & $x.kids.len & ")"
+func `$`(x: RecNode): string = "RecNode(" & x.name & "," & $x.kids.len & ")"
 
 when compileOption("threads"):
   type
@@ -45,14 +71,50 @@ when compileOption("threads"):
       vol: Volume
       tid: int
 
+    SegDeadWriterArg = object
+      store: SegmentStore
+      tid: int
+      errs: ptr Atomic[int]
+
     ColRaceArg = object
       vol: Volume
       tid: int
       errs: ptr Atomic[int]
 
+    ColGetRaceArg = object
+      vol: Volume
+      stopFlag: ptr Atomic[bool]
+      errs: ptr Atomic[int]
+
   proc deadWriterWorker(a: DeadWriterArg) {.thread.} =
     for i in 0 ..< 500:
       discard a.vol.put("t" & $a.tid & "-" & $i, newSeq[byte](128))
+
+  proc segDeadWriterWorker(a: SegDeadWriterArg) {.thread.} =
+    let segId = uint64(a.tid + 1)
+    for i in 0 ..< 40:
+      if a.store.append(segId, cowBytes("seg-" & $a.tid & "-" & $i), sync = false).isErr:
+        discard a.errs[].fetchAdd(1, moRelaxed)
+        return
+    if a.store.writeMeta("m" & $a.tid, cowBytes("ok-" & $a.tid), sync = false).isErr:
+      discard a.errs[].fetchAdd(1, moRelaxed)
+
+  proc colGetRaceWriter(a: ColGetRaceArg) {.thread.} =
+    let colRes = openCollection[TagRec](
+      a.vol,
+      "get_race_ns",
+      @[indexDef[TagRec]("by_tag", proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @[r.tag])],
+    )
+    if colRes.isErr:
+      discard a.errs[].fetchAdd(1, moRelaxed)
+      return
+    let col = colRes.value
+    var i = 0
+    while not a.stopFlag[].load(moAcquire):
+      if col.put("anchor", TagRec(tag: "t" & $(i and 7), v: i)).isErr:
+        discard a.errs[].fetchAdd(1, moRelaxed)
+        return
+      inc i
 
   proc colRaceWorker(a: ColRaceArg) {.thread.} =
     let colRes = openCollection[TagRec](
@@ -499,3 +561,359 @@ suite "nim-cow adversarial regression suite":
     check loaded[0].stale
     check pruneSegments(loaded, q) == @[7'u64]
     check pruneSegments(s, @[zm], q) == @[7'u64]
+
+  when compileOption("threads"):
+    test "SegmentStore ephemeral writer threads exiting before main reads/drops never crash (RAM & disk)":
+      for mode in ["ram", "disk"]:
+        let dir =
+          if mode == "disk": getTempDir() / ("nim_cow_reg_seg_dead_" & $getCurrentProcessId())
+          else: ""
+        if dir.len > 0 and dirExists(dir): removeDir(dir)
+        defer:
+          if dir.len > 0 and dirExists(dir): removeDir(dir)
+
+        let s = openSegmentStore(dir = dir).get()
+        var errs: Atomic[int]
+        errs.store(0, moRelaxed)
+        var ths = newSeq[Thread[SegDeadWriterArg]](16)
+        for i in 0 ..< ths.len:
+          createThread(ths[i], segDeadWriterWorker, SegDeadWriterArg(store: s, tid: i, errs: addr errs))
+        joinThreads(ths)
+        check errs.load(moAcquire) == 0
+        check s.listSegments().len == 16
+        for i in 0 ..< 16:
+          check s.readMeta("m" & $i).get() == cowBytes("ok-" & $i)
+          check s.dropSegment(uint64(i + 1)).isOk
+        s.close()
+
+    test "Collection.get is atomic under concurrent overwrites (zero cowStaleHandle)":
+      let vol = openVolume(trackWal = false).get()
+      defer: vol.close()
+      let col = openCollection[TagRec](
+        vol,
+        "get_race_ns",
+        @[indexDef[TagRec]("by_tag", proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @[r.tag])],
+      ).get()
+      col.put("anchor", TagRec(tag: "t0", v: 0)).get()
+
+      var stopFlag: Atomic[bool]
+      var errs: Atomic[int]
+      stopFlag.store(false, moRelaxed)
+      errs.store(0, moRelaxed)
+      var wt: Thread[ColGetRaceArg]
+      createThread(wt, colGetRaceWriter, ColGetRaceArg(vol: vol, stopFlag: addr stopFlag, errs: addr errs))
+
+      var okReads = 0
+      var staleReads = 0
+      for _ in 0 ..< 10_000:
+        let r = col.get("anchor")
+        if r.isOk:
+          inc okReads
+        else:
+          if r.error.kind == cowStaleHandle:
+            inc staleReads
+          else:
+            discard errs.fetchAdd(1, moRelaxed)
+      stopFlag.store(true, moRelease)
+      joinThread(wt)
+      check:
+        errs.load(moAcquire) == 0
+        staleReads == 0
+        okReads == 10_000
+
+  test "Volume atomic crash under pinned reader with maxBytes, applySnapshot guards, O(1) snaps, and cursor =copy guard":
+    # VolumeCursorObj must reject copying at compile time (`=copy` / `=dup` {.error.})!
+    check not compiles(block:
+      var a, b: VolumeCursorObj
+      `=copy`(a, b)
+    )
+
+    # Atomic crash() under maxBytes while an unlocked readView pins an old block!
+    let v = openVolume(maxBytes = 256'u64, verifyOnRead = true).get()
+    defer: v.close()
+    let h = v.put("k", newSeq[byte](200)).get()
+    discard v.flush().get()
+    var crashOk = false
+    let vr = v.readView(
+      h,
+      proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
+        if bytes.len == 200:
+          let cr = v.crash()
+          crashOk = cr.isOk
+    )
+    check vr.isOk and crashOk
+    check v.exists("k") and v.stats().liveBytes == 200'u64
+
+    # applySnapshot oversized for follower maxBytes must NOT wipe follower state!
+    let bigSrc = openVolume().get()
+    defer: bigSrc.close()
+    discard bigSrc.put("huge", newSeq[byte](1024)).get()
+    discard bigSrc.save().get()
+    let bigSnap = bigSrc.exportSnapshot().get()
+
+    let smallF = openVolume(maxBytes = 256'u64).get()
+    defer: smallF.close()
+    discard smallF.put("keep", "alive").get()
+    discard smallF.flush().get()
+    check smallF.applySnapshot(bigSnap).error.kind == cowFull
+    check smallF.readString(smallF.open("keep").get()).get() == "alive"
+
+    # applySnapshot refuses pending local writes AND sequence rollback unless allowRollback = true
+    let srcLow = openVolume().get()
+    defer: srcLow.close()
+    discard srcLow.put("r", "v1").get()
+    discard srcLow.save().get() # seq 1
+    let snapSeq1 = srcLow.exportSnapshot().get()
+
+    let follower = openVolume().get()
+    defer: follower.close()
+    discard follower.put("f1", "a").get(); discard follower.flush().get()
+    discard follower.put("f2", "b").get(); discard follower.flush().get() # seq 2
+    discard follower.put("dirty", "unflushed").get()
+    check follower.applySnapshot(snapSeq1, allowRollback = true).error.kind == cowInvalidArg
+    discard follower.crash().get()
+    check follower.applySnapshot(snapSeq1).error.kind == cowSeqGap
+    check follower.applySnapshot(snapSeq1, allowRollback = true).get() == 1'u64
+    check follower.exists("r") and not follower.exists("f2")
+
+    # O(1) snapshot slot reuse across 2,000 snapshots
+    let sv = openVolume(trackWal = false).get()
+    defer: sv.close()
+    discard sv.put("a", "1").get()
+    var snaps = newSeqOfCap[SnapId](512)
+    for _ in 0 ..< 512:
+      snaps.add(sv.snapshot().get())
+    for s in snaps:
+      check sv.releaseSnapshot(s).isOk
+    check sv.stats().liveSnapshots == 0
+    for _ in 0 ..< 512:
+      let sid = sv.snapshot().get()
+      check sv.releaseSnapshot(sid).isOk
+    check sv.stats().liveSnapshots == 0
+
+  test "SegmentStore 1-bit flip refusal on zero records, .idx corrupt open refusal, meta_ prefix, and reserved names":
+    let dir = getTempDir() / ("nim_cow_reg_seg2_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+
+    block:
+      let s = openSegmentStore(dir = dir).get()
+      # Foreign .meta file in directory must be preserved by deleteData and never collide with writeMeta!
+      writeFile(dir / "foreign_asset.meta", "unity-guid")
+      check s.writeMeta("CON", cowBytes("nope")).error.kind == cowInvalidArg
+      check s.writeMeta("nul", cowBytes("nope")).error.kind == cowInvalidArg
+      check s.writeMeta("com1", cowBytes("nope")).error.kind == cowInvalidArg
+      check s.writeMeta("manifest", cowBytes("v1"), sync = true).isOk
+      check fileExists(dir / "meta_manifest.meta")
+      for _ in 0 ..< 20:
+        discard s.append(1'u64, newSeq[byte](256), sync = true).get()
+      s.close()
+
+    # Flip 1 bit in record #2 length header of an ALL-ZERO active segment -> MUST refuse, never truncate!
+    let segPath = dir / "seg_0000000000000001.dat"
+    let origSize = getFileSize(segPath)
+    var raw = readFile(segPath)
+    # Record 0 starts at offset 8, size = 16 + 256 = 272 -> record 1 starts at 280
+    raw[280 + 4] = char(uint8(raw[280 + 4]) xor 0x01'u8)
+    writeFile(segPath, raw)
+    let badOpen = openSegmentStore(dir = dir)
+    check badOpen.isErr and badOpen.error.kind == cowCorrupt
+    check getFileSize(segPath) == origSize
+
+    # Restore valid .dat, seal .idx, then corrupt .idx -> openSegmentStore MUST reject corrupt .idx!
+    raw[280 + 4] = char(uint8(raw[280 + 4]) xor 0x01'u8)
+    writeFile(segPath, raw)
+    block:
+      let s2 = openSegmentStore(dir = dir).get()
+      check s2.sealIndex(1'u64, cowBytes("index-body"), sync = true).isOk
+      s2.close()
+    let idxPath = dir / "seg_0000000000000001.idx"
+    var idxRaw = readFile(idxPath)
+    idxRaw[^1] = char(uint8(idxRaw[^1]) xor 0x01'u8)
+    writeFile(idxPath, idxRaw)
+    check openSegmentStore(dir = dir).error.kind == cowCorrupt
+
+    # deleteData=true removes nim-cow files while preserving foreign_asset.meta!
+    let s3 = openSegmentStore(dir = dir, deleteData = true).get()
+    check fileExists(dir / "foreign_asset.meta")
+    check not fileExists(dir / "meta_manifest.meta")
+    s3.close()
+
+  test "Collection shadow-generation rebuild/autoSync rollback, IndexDef.version, recursive type, put budget, and scanPrimary":
+    let v = openVolume().get()
+    defer: v.close()
+
+    # Recursive record type compiles & round-trips through openCollection!
+    let rc = openCollection[RecNode](v, "tree").get()
+    rc.put("root", RecNode(name: "r", kids: @[RecNode(name: "c1"), RecNode(name: "c2")])).get()
+    check rc.get("root").get().kids.len == 2
+
+    # put rejects records exceeding maxRecordBytes symmetrically with get!
+    let bc = openCollection[TagRec](v, "budget", maxRecordBytes = 32).get()
+    check bc.put("huge", TagRec(tag: repeat("x", 100), v: 1)).error.kind == cowCodec
+    check not bc.exists("huge")
+    bc.put("ok", TagRec(tag: "hi", v: 7)).get()
+    check bc.get("ok").get().v == 7
+
+    # IndexDef.version bump triggers cowSchemaMismatch and migrates cleanly with autoSyncIndexes!
+    let idxV1 = @[
+      indexDef[TagRec]("by_tag", proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @[r.tag], version = 1'u32),
+      indexDef[TagRec]("by_v", proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @[encodeI64(int64(r.v))], version = 1'u32),
+    ]
+    let c1 = openCollection[TagRec](v, "ver_ns", idxV1).get()
+    for i in 0 ..< 20:
+      c1.put("k" & align($i, 2, '0'), TagRec(tag: (if i mod 2 == 0: "a" else: "b"), v: i)).get()
+    check c1.keys().get().len == 20
+    check c1.scanPrimary("k05", "k10").get().len == 5
+
+    let idxV2 = @[
+      indexDef[TagRec]("by_tag", proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @["v2:" & r.tag], version = 2'u32),
+      idxV1[1],
+    ]
+    check openCollection[TagRec](v, "ver_ns", idxV2).error.kind == cowSchemaMismatch
+    let c2 = openCollection[TagRec](v, "ver_ns", idxV2, autoSyncIndexes = true).get()
+    check c2.queryExact("by_tag", "v2:a").get().len == 10
+    check c2.queryExact("by_tag", "a").get().len == 0
+
+    # Failed rebuildIndex AND failed autoSyncIndexes migration preserve old catalog & indexes 100%!
+    discard v.put(encodeString("ver_ns") & "d\x00k00", @[byte(0xFF)]).get()
+    check c2.rebuildIndex("by_tag").error.kind == cowCodec
+    # Non-corrupt half ("v2:b") still returns all 10 records!
+    check c2.queryExact("by_tag", "v2:b").get().len == 10
+    # Failed autoSync migration dropping by_v and adding by_tag v3 must leave idxV2 intact for rollback!
+    let idxV3 = @[
+      indexDef[TagRec]("by_tag", proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @["v3:" & r.tag], version = 3'u32),
+    ]
+    check openCollection[TagRec](v, "ver_ns", idxV3, autoSyncIndexes = true).error.kind == cowCodec
+    let rolledBack = openCollection[TagRec](v, "ver_ns", idxV2).get()
+    check rolledBack.queryExact("by_tag", "v2:b").get().len == 10
+    check rolledBack.queryRange("by_v", encodeI64(1), encodeI64(20)).get().len == 19
+
+    # rebuildIndex(flushNow = true) on trackWal = false RAM volume refuses BEFORE wiping index!
+    let vr = openVolume(dir = "", trackWal = false).get()
+    defer: vr.close()
+    let cr = openCollection[TagRec](vr, "nowal", @[idxV1[0]]).get()
+    cr.put("a", TagRec(tag: "t", v: 1)).get()
+    check cr.rebuildIndex("by_tag", flushNow = true).error.kind == cowInvalidArg
+    check cr.queryExact("by_tag", "t").get().len == 1
+
+  test "codec float subranges, disallowed types, cowEncodeResult, duplicate keys, and decodeFrom pos restore":
+    # Float subrange bounds enforced even under -d:danger, including NaN!
+    check cowDecode[FloatRangeRec](cowEncode(FloatRangeRec(prob: 0.5))).get().prob == 0.5
+    check cowDecode[FloatRangeRec](cowEncode(1.5'f64)).error.kind == cowCodec
+    check cowDecode[FloatRangeRec](cowEncode(-0.1'f64)).error.kind == cowCodec
+    check cowDecode[FloatRangeRec](cowEncode(NaN)).error.kind == cowCodec
+    check cowDecode[FloatRangeRec](cowEncode(Inf)).error.kind == cowCodec
+
+    # Inherited case object, union, bitfield, CountTable, Deque, HeapQueue compile-rejected!
+    check not compiles(cowEncode(SubVariant(id: 1, flag: true, x: 2)))
+    check not compiles(cowDecode[SubVariant](@[]))
+    check not compiles(cowEncode(BadUnion(a: 1)))
+    check not compiles(cowEncode(BadBitfield(flags: 1)))
+    check not compiles(cowEncode(initCountTable[string]()))
+    check not compiles(cowEncode(initDeque[int]()))
+    check not compiles(cowEncode(initHeapQueue[int]()))
+
+    # cowEncodeResult enforces depth and byte budgets without aborting
+    var deepNode = RecTree()
+    for _ in 0 ..< 40:
+      deepNode = RecTree(kids: @[deepNode])
+    check cowEncodeResult(deepNode).error.kind == cowCodec
+    check cowEncodeResult(repeat("a", 200), maxBytes = 64).error.kind == cowCodec
+
+    # Duplicate keys in Table / HashSet rejected cleanly
+    var dupTbl: seq[byte]
+    encodeInto(dupTbl, 2'u32)
+    encodeInto(dupTbl, "dup")
+    encodeInto(dupTbl, 1'i64)
+    encodeInto(dupTbl, "dup")
+    encodeInto(dupTbl, 2'i64)
+    check cowDecode[Table[string, int64]](dupTbl).error.kind == cowCodec
+
+    var dupSet: seq[byte]
+    encodeInto(dupSet, 2'u32)
+    encodeInto(dupSet, "dup")
+    encodeInto(dupSet, "dup")
+    check cowDecode[HashSet[string]](dupSet).error.kind == cowCodec
+
+    # decodeFrom restores pos on failure
+    let prefixBytes = cowEncode(42'i64) & @[byte(0x01)] # truncated second int64
+    var pos = 0
+    var gotI64 = 0'i64
+    check decodeFrom(prefixBytes, pos, gotI64).isOk and gotI64 == 42'i64
+    check pos == 8
+    var gotI64b = 0'i64
+    check decodeFrom(prefixBytes, pos, gotI64b).isErr
+    check pos == 8
+
+  test "keyenc pos/descending/error-pos, ZoneMap same-size rewrite & Bloom checks, arena empty-slice bitrot, and BTree generic heap-key":
+    # keyenc pos() preserved on error across string/bytes/descString/descBytes + descending encoders
+    var d1 = newKeyDecoder("\x01\x01\x01") # unterminated escaped string
+    check d1.readString().isErr and d1.pos() == 0
+    check d1.readBytes().isErr and d1.pos() == 0
+    var d2 = newKeyDecoder("\xFE\xFE") # unterminated desc string
+    check d2.readDescString().isErr and d2.pos() == 0
+    check d2.readDescBytes().isErr and d2.pos() == 0
+    check encodeDescI8(10'i8) < encodeDescI8(-10'i8)
+    check encodeDescI16(100'i16) < encodeDescI16(-100'i16)
+    check encodeDescI32(1000'i32) < encodeDescI32(-1000'i32)
+    check encodeDescU8(200'u8) < encodeDescU8(10'u8)
+    check encodeDescU16(2000'u16) < encodeDescU16(10'u16)
+    check encodeDescU32(20000'u32) < encodeDescU32(10'u32)
+    var dd = newKeyDecoder(
+      encodeDescI8(-5'i8) & encodeDescI16(1234'i16) & encodeDescI32(-99999'i32) &
+      encodeDescU8(250'u8) & encodeDescU16(60000'u16) & encodeDescU32(123456'u32)
+    )
+    check dd.readDescI8().get() == -5'i8
+    check dd.readDescI16().get() == 1234'i16
+    check dd.readDescI32().get() == -99999'i32
+    check dd.readDescU8().get() == 250'u8
+    check dd.readDescU16().get() == 60000'u16
+    check dd.readDescU32().get() == 123456'u32
+
+    # ZoneMap same-size rewritten segment detected as stale via fingerprint!
+    let s = openSegmentStore().get()
+    defer: s.close()
+    let locA = s.append(9'u64, cowBytes("AAAA-1111")).get()
+    var zm = initZoneMap(9'u64, @[(field: "f", expectedItems: 10, fpRate: NaN)])
+    zm.observeRecord()
+    zm.observeLoc(locA)
+    zm.observeInt(10)
+    s.saveZoneMaps(@[zm]).get()
+    let beforeRewrite = s.loadZoneMaps().get()
+    let q = ZoneQuery(hasMinInt: true, minInt: 90, hasMaxInt: true, maxInt: 100)
+    check not beforeRewrite[0].stale
+    check pruneSegments(s, beforeRewrite, q).len == 0
+    # Drop and rewrite segment 9 with DIFFERENT content of the EXACT SAME byte length!
+    check s.dropSegment(9'u64).isOk
+    discard s.append(9'u64, cowBytes("BBBB-9999")).get()
+    let reloaded = s.loadZoneMaps().get()
+    check reloaded[0].stale
+    check pruneSegments(reloaded, q) == @[9'u64]
+    check pruneSegments(s, beforeRewrite, q) == @[9'u64]
+
+    # Duplicate segId rejected by decodeZoneMaps
+    let dupZm = encodeZoneMaps(@[zm, zm])
+    check decodeZoneMaps(dupZm).error.kind == cowCorrupt
+
+    # arena.injectBitRot on empty slice(len, len) must NOT write OOB (flips CRC safely)!
+    let av = openVolume(verifyOnRead = true).get()
+    defer: av.close()
+    let hFull = av.put("z", "hello").get()
+    let emptySlice = hFull.slice(5, 5).get()
+    check av.injectBitRot(emptySlice).isOk
+    check av.readString(hFull).error.kind == cowBitRot
+
+    # BTree generic non-string heap keys + BTreeCursor move-assignment zero-leak
+    type PairKey = tuple[a: string, b: int]
+    var bt = initBTree[PairKey, int]()
+    for i in 0 ..< 200:
+      discard bt.put(("k" & $i, i), i)
+    var cur = initCursor(bt)
+    for _ in 0 ..< 50:
+      cur = initCursor(bt)
+      check cur.seekFirst()
+    cur.close()
+    bt.clear()
+    check bt.len == 0

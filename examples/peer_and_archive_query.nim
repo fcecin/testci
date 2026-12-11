@@ -4,12 +4,13 @@
 ## realistic P2P node:
 ## 1. `cow/keyenc` composite sortable keys (`(region ASC, latency ASC)`).
 ## 2. `cow/index` atomic secondary-indexed `Collection` (single, sparse,
-##    multi-value tags, online `rebuildIndex`, and ZigZag multi-index `intersect`).
-## 3. `VolumeCursor` lock-free MVCC snapshot streaming.
+##    multi-value tags, crash-atomic `rebuildIndex`, `autoSyncIndexes` +
+##    `IndexDef.version` schema evolution, `forceDelete`, and ZigZag `intersect`).
+## 3. `VolumeCursor` lock-free MVCC snapshot streaming (`openCursor`).
 ## 4. `cow/zonemap` per-segment min/max range + Bloom filter pruning on cold
-##    `SegmentStore` archives.
+##    `SegmentStore` archives with `observeLoc` and store-aware `pruneSegments`.
 ##
-## Run: `nim c -r examples/peer_and_archive_query.nim`
+## Run: `nim c -r --outdir:build examples/peer_and_archive_query.nim`
 
 import std/[os, strformat]
 import cow
@@ -21,6 +22,31 @@ type PeerInfo = object
   latencyMs: int64
   online: bool
   protocols: seq[string]
+
+proc makePeerIndexes(regionIdxVersion: uint32 = 1'u32): seq[IndexDef[PeerInfo]] =
+  @[
+    indexDef[PeerInfo](
+      "by_region_latency",
+      proc(p: PeerInfo): seq[string] {.gcsafe, raises: [].} =
+        var e = newKeyEncoder(24)
+        e.addString(p.region)
+        e.addI64(p.latencyMs)
+        @[e.toKey()],
+      version = regionIdxVersion,
+    ),
+    indexDef[PeerInfo](
+      "by_online",
+      proc(p: PeerInfo): seq[string] {.gcsafe, raises: [].} =
+        # Sparse index: only index currently online peers!
+        if p.online: @["1"] else: @[],
+    ),
+    indexDef[PeerInfo](
+      "by_protocol",
+      proc(p: PeerInfo): seq[string] {.gcsafe, raises: [].} =
+        # Multi-value inverted index over supported protocols
+        p.protocols,
+    ),
+  ]
 
 proc main() =
   let baseDir = getTempDir() / ("cow_example_" & $getCurrentProcessId())
@@ -36,28 +62,7 @@ proc main() =
   let peers = openCollection[PeerInfo](
     vol,
     namespace = "peers",
-    indexes = @[
-      indexDef[PeerInfo](
-        "by_region_latency",
-        proc(p: PeerInfo): seq[string] {.gcsafe, raises: [].} =
-          var e = newKeyEncoder(24)
-          e.addString(p.region)
-          e.addI64(p.latencyMs)
-          @[e.toKey()],
-      ),
-      indexDef[PeerInfo](
-        "by_online",
-        proc(p: PeerInfo): seq[string] {.gcsafe, raises: [].} =
-          # Sparse index: only index currently online peers!
-          if p.online: @["1"] else: @[],
-      ),
-      indexDef[PeerInfo](
-        "by_protocol",
-        proc(p: PeerInfo): seq[string] {.gcsafe, raises: [].} =
-          # Multi-value inverted index over supported protocols
-          p.protocols,
-      ),
-    ],
+    indexes = makePeerIndexes(regionIdxVersion = 1'u32),
   ).get()
 
   # Populate peers atomically (primary + all 3 secondary indexes commit together!)
@@ -92,6 +97,29 @@ proc main() =
   doAssert match.items.len > 0
   echo fmt"[ZigZag intersect] matched={match.items.len} (seeks={match.stats.seeks}, steps={match.stats.steps})"
 
+  # Query C: Lock-free MVCC VolumeCursor streaming over the primary namespace!
+  let cur = vol.openPrefixCursor(encodeString("peers") & "d\x00").get()
+  var streamedCount = 0
+  while cur.valid():
+    inc streamedCount
+    discard cur.next()
+  cur.close()
+  doAssert streamedCount == 300
+  echo fmt"[MVCC VolumeCursor] streamed {streamedCount} primary records lock-free"
+
+  # Maintenance: crash-atomic online rebuildIndex + versioned autoSyncIndexes + forceDelete!
+  let rebuilt = peers.rebuildIndex("by_online", flushNow = true).get()
+  doAssert rebuilt == 150
+  let migrated = openCollection[PeerInfo](
+    vol,
+    namespace = "peers",
+    indexes = makePeerIndexes(regionIdxVersion = 2'u32),
+    autoSyncIndexes = true,
+  ).get()
+  doAssert migrated.queryExact("by_online", "1").get().len == 150
+  doAssert migrated.forceDelete("peer-0299", flushNow = true).get()
+  echo fmt"[Index maintenance] rebuilt={rebuilt}, migrated v1->v2, remaining={migrated.count().get()}"
+
   # --- 2. Cold immutable segment archive with Zone Maps + Bloom pruning ------
   let segs = openSegmentStore(dir = baseDir / "archive", createDir = true).get()
   defer: segs.close()
@@ -102,8 +130,9 @@ proc main() =
     for j in 0 ..< 25:
       let ts = int64(segId) * 1000 + int64(j) * 10
       let topic = fmt"/app/1/room-{segId}/proto"
-      discard segs.append(segId, cowBytes(fmt"{ts}|{topic}|hello")).get()
+      let loc = segs.append(segId, cowBytes(fmt"{ts}|{topic}|hello")).get()
       zm.observeRecord()
+      zm.observeLoc(loc)
       zm.observeInt(ts)
       zm.observeField("topic", topic)
     maps.add(zm)
@@ -113,7 +142,7 @@ proc main() =
 
   var q = ZoneQuery(hasMinInt: true, minInt: 20_000, hasMaxInt: true, maxInt: 30_000)
   q.addFieldEq("topic", "/app/1/room-25/proto")
-  let candidates = pruneSegments(reloaded, q)
+  let candidates = pruneSegments(segs, reloaded, q)
   doAssert 25'u64 in candidates
   doAssert candidates.len <= 2
   echo fmt"[ZoneMap pruning] scanned {candidates.len}/{reloaded.len} cold segments ({candidates})"
