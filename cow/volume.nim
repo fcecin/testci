@@ -333,14 +333,27 @@ proc recoverFromBuffersLocked(
   if snapBuf.len > 0:
     let snapRes = decodeSnapshot(snapBuf)
     if snapRes.isErr:
-      return err(cowErr(cowIo, "failed to load snapshot: " & $snapRes.error))
+      return err(cowErr(snapRes.error.kind, "failed to load snapshot: " & $snapRes.error))
     let dec = snapRes.value
     st.durableFrameSeq = dec.lastFrameSeq
-    for e in dec.entries:
-      let hRes = st.arena.allocBlock(e.data)
+    var blockSlots = newSeqOfCap[uint32](dec.blocks.len)
+    var blockUsed = newSeq[bool](dec.blocks.len)
+    for b in dec.blocks:
+      let hRes = st.arena.allocBlock(b)
       if hRes.isErr:
-        return err(cowErr(cowIo, "failed to load snapshot entry: " & $hRes.error))
-      st.entries[e.key] = LiveEntry(slot: hRes.value.slot, version: e.version)
+        return err(cowErr(hRes.error.kind, "failed to load snapshot block: " & $hRes.error))
+      blockSlots.add(hRes.value.slot)
+    for e in dec.entries:
+      let bi = int(e.blockIdx)
+      let sl = blockSlots[bi]
+      if blockUsed[bi]:
+        st.arena.retainSlot(sl)
+      else:
+        blockUsed[bi] = true
+      st.entries[e.key] = LiveEntry(slot: sl, version: e.version)
+    for bi in 0 ..< blockSlots.len:
+      if not blockUsed[bi]:
+        st.arena.releaseSlot(blockSlots[bi])
 
   var truncated = false
   if walBuf.len > 0:
@@ -375,14 +388,26 @@ proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] =
   if st.pendingOps.len > 0:
     inc st.durableFrameSeq
     st.pendingOps.setLen(0)
+  var snapBlocks = newSeqOfCap[seq[byte]](st.arena.liveBlocks)
+  var slotToBlock = initTable[uint32, uint32]()
   var snapEntries = newSeqOfCap[SnapEntry](st.entries.len)
   for k, ent in st.entries.pairs:
-    let hdr = st.arena.slots[int(ent.slot)].hdr
-    var data = newSeq[byte](int(hdr.len))
-    if hdr.len > 0'u32:
-      copyMem(addr data[0], dataPtr(hdr), int(hdr.len))
-    snapEntries.add(SnapEntry(key: k, version: ent.version, data: data))
-  let encoded = encodeSnapshot(st.durableFrameSeq, snapEntries)
+    var bIdx: uint32
+    if ent.slot in slotToBlock:
+      bIdx = slotToBlock.getOrDefault(ent.slot)
+    else:
+      bIdx = uint32(snapBlocks.len)
+      slotToBlock[ent.slot] = bIdx
+      let hdr = st.arena.slots[int(ent.slot)].hdr
+      var data = newSeq[byte](int(hdr.len))
+      if hdr.len > 0'u32:
+        copyMem(addr data[0], dataPtr(hdr), int(hdr.len))
+      snapBlocks.add(data)
+    snapEntries.add(SnapEntry(key: k, version: ent.version, blockIdx: bIdx))
+  let encRes = encodeSnapshot(st.durableFrameSeq, snapBlocks, snapEntries)
+  if encRes.isErr:
+    return err(encRes.error)
+  let encoded = encRes.value
   if st.dir.len > 0:
     # 1. Atomically write snapshot.cow.tmp -> fsync -> rename -> fsync(dirfd)
     let w = atomicWriteFile(
@@ -420,7 +445,10 @@ proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, CowError] =
   if st.pendingOps.len == 0:
     return ok(st.durableFrameSeq)
   let nextSeq = st.durableFrameSeq + 1'u64
-  let frame = encodeWalFrame(nextSeq, st.pendingOps)
+  let frameRes = encodeWalFrame(nextSeq, st.pendingOps)
+  if frameRes.isErr:
+    return err(frameRes.error)
+  let frame = frameRes.value
   if st.dir.len > 0:
     let a = appendWalFrameDiskLocked(st, frame, sync = sync)
     if a.isErr:
@@ -783,7 +811,10 @@ proc commit*(
         combinedOps.add(op)
       for op in batch.ops:
         combinedOps.add(op)
-      let frame = encodeWalFrame(nextSeq, combinedOps)
+      let frameRes = encodeWalFrame(nextSeq, combinedOps)
+      if frameRes.isErr:
+        return err(frameRes.error)
+      let frame = frameRes.value
       if v.raw.dir.len > 0:
         let a = appendWalFrameDiskLocked(v.raw, frame, sync = sync)
         if a.isErr:
@@ -1685,8 +1716,8 @@ proc exportFrames*(v: Volume, sinceSeq: uint64 = 0'u64): seq[byte] =
       let wRes = readAllBytes(walPath(v.raw.dir))
       if wRes.isErr:
         return
-      return sliceWalFramesAfter(wRes.value, sinceSeq)
-    return sliceWalFramesAfter(v.raw.walBytes, sinceSeq)
+      return sliceWalFramesAfter(wRes.value, sinceSeq).bytes
+    return sliceWalFramesAfter(v.raw.walBytes, sinceSeq).bytes
 
 proc exportSnapshot*(v: Volume): seq[byte] =
   ## Exports the latest durable CRC32 snapshot bytes (call `save()` first to
@@ -1727,7 +1758,10 @@ proc applyFrames*(
         let r = applyOpLocked(v.raw, op)
         if r.isErr:
           return err(cowErr(cowIo, "applyFrames failed at seq #" & $frame.seqNo & ": " & $r.error))
-      let enc = encodeWalFrame(frame.seqNo, frame.ops)
+      let encRes = encodeWalFrame(frame.seqNo, frame.ops)
+      if encRes.isErr:
+        return err(encRes.error)
+      let enc = encRes.value
       if v.raw.dir.len > 0:
         if persist:
           let a = appendWalFrameDiskLocked(v.raw, enc, sync = true)
@@ -1776,7 +1810,7 @@ proc crash*(
     var tornBytes: seq[byte]
     if corruptTail:
       # Simulate a half-written frame torn midway during power loss.
-      var torn =
+      var tornRes =
         if v.raw.pendingOps.len > 0:
           encodeWalFrame(v.raw.durableFrameSeq + 1'u64, v.raw.pendingOps)
         else:
@@ -1784,6 +1818,9 @@ proc crash*(
             v.raw.durableFrameSeq + 1'u64,
             [WalOp(kind: CowOpKind.Put, key: "torn", data: cowBytes("partial-write"))],
           )
+      if tornRes.isErr:
+        return err(tornRes.error)
+      var torn = tornRes.value
       let cut = max(5, torn.len div 2)
       torn.setLen(cut)
       tornBytes = torn
