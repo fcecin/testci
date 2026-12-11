@@ -23,7 +23,7 @@ export results
 
 type
   EncodeProc*[T] = proc(val: T): seq[byte] {.gcsafe, raises: [].}
-  DecodeProc*[T] = proc(data: openArray[byte]): Result[T, string] {.gcsafe, raises: [].}
+  DecodeProc*[T] = proc(data: openArray[byte]): Result[T, CowError] {.gcsafe, raises: [].}
   IndexExtractProc*[T] = proc(val: T): seq[string] {.gcsafe, raises: [].}
   RecordFilterProc*[T] = proc(pk: string, val: T): bool {.gcsafe, raises: [].}
   RecordVisitProc*[T] = proc(pk: string, val: T): bool {.gcsafe, raises: [].}
@@ -74,14 +74,14 @@ proc openCollection*[T](
     encode: EncodeProc[T],
     decode: DecodeProc[T],
     indexes: openArray[IndexDef[T]] = [],
-): Result[Collection[T], string] =
+): Result[Collection[T], CowError] =
   ## Opens a typed secondary-indexed collection stored under `namespace` in `vol`.
   if vol.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if namespace.len == 0:
-    return err("collection namespace must not be empty")
+    return err(cowErr(cowInvalidArg, "collection namespace must not be empty"))
   if encode.isNil or decode.isNil:
-    return err("collection requires non-nil encode and decode procs")
+    return err(cowErr(cowInvalidArg, "collection requires non-nil encode and decode procs"))
   var seen = sets.initHashSet[string]()
   let nsEnc = encodeString(namespace)
   let dataPrefix = nsEnc & "d\x00"
@@ -90,11 +90,11 @@ proc openCollection*[T](
   var prefixes = newSeqOfCap[string](indexes.len)
   for d in indexes:
     if d.name.len == 0:
-      return err("index name must not be empty")
+      return err(cowErr(cowInvalidArg, "index name must not be empty"))
     if d.extract.isNil:
-      return err("index `" & d.name & "` extractor is nil")
+      return err(cowErr(cowInvalidArg, "index `" & d.name & "` extractor is nil"))
     if sets.contains(seen, d.name):
-      return err("duplicate index name: `" & d.name & "`")
+      return err(cowErr(cowInvalidArg, "duplicate index name: `" & d.name & "`"))
     sets.incl(seen, d.name)
     defs.add(d)
     prefixes.add(idxBase & encodeString(d.name))
@@ -115,7 +115,7 @@ proc openCollection*[T](
     vol: Volume,
     namespace: string,
     indexes: openArray[IndexDef[T]] = [],
-): Result[Collection[T], string] =
+): Result[Collection[T], CowError] =
   ## Opens a typed secondary-indexed collection using `cow/codec`'s automatic
   ## portable binary serializer (`cowEncode[T]` / `cowDecode[T]`).
   openCollection[T](vol, namespace, cowEncode[T], cowDecode[T], indexes)
@@ -132,7 +132,7 @@ func findIndex[T](col: Collection[T], idxName: string): int =
 func buildIndexKey(idxPrefix, val, pk: string): string {.inline.} =
   idxPrefix & encodeString(val) & pk
 
-func extractPkFromIndexKey(idxPrefix, fullKey: string): Result[string, string] =
+func extractPkFromIndexKey(idxPrefix, fullKey: string): Result[string, CowError] =
   var dec = newKeyDecoder(fullKey, offset = idxPrefix.len)
   let vr = dec.readString()
   if vr.isErr:
@@ -146,7 +146,7 @@ proc collectIndexKeys[T](col: Collection[T], pk: string, val: T): HashSet[string
     for rawVal in d.extract(val):
       sets.incl(result, buildIndexKey(pref, rawVal, pk))
 
-proc decodeFromHandle[T](col: Collection[T], h: BlockRef): Result[T, string] =
+proc decodeFromHandle[T](col: Collection[T], h: BlockRef): Result[T, CowError] =
   let rawRes = col.vol.readBytes(h)
   if rawRes.isErr:
     return err(rawRes.error)
@@ -157,25 +157,25 @@ proc decodeFromHandle[T](col: Collection[T], h: BlockRef): Result[T, string] =
 proc exists*[T](col: Collection[T], pk: string): bool =
   not col.isNil and col.vol.exists(col.primaryKey(pk))
 
-proc get*[T](col: Collection[T], pk: string): Result[T, string] =
+proc get*[T](col: Collection[T], pk: string): Result[T, CowError] =
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   let hRes = col.vol.open(col.primaryKey(pk))
   if hRes.isErr:
     return err(hRes.error)
   col.decodeFromHandle(hRes.value)
 
-proc getAt*[T](col: Collection[T], snap: SnapId, pk: string): Result[T, string] =
+proc getAt*[T](col: Collection[T], snap: SnapId, pk: string): Result[T, CowError] =
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   let hRes = col.vol.openAt(snap, col.primaryKey(pk))
   if hRes.isErr:
     return err(hRes.error)
   col.decodeFromHandle(hRes.value)
 
-proc count*[T](col: Collection[T]): Result[int, string] =
+proc count*[T](col: Collection[T]): Result[int, CowError] =
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   col.vol.countPrefix(col.dataPrefix)
 
 proc put*[T](
@@ -184,11 +184,11 @@ proc put*[T](
     val: T,
     flushNow = false,
     sync = true,
-): Result[void, string] =
+): Result[void, CowError] =
   ## Atomically stores `pk -> val` and diffs all derived secondary index keys
   ## inside a single `WriteBatch`.
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   let encoded = col.encode(val)
   let newIdxKeys = col.collectIndexKeys(pk, val)
   let pKey = col.primaryKey(pk)
@@ -199,7 +199,7 @@ proc put*[T](
     if existing.isOk:
       let oldRec = col.decodeFromHandle(existing.value)
       if oldRec.isErr:
-        return err("failed to decode previous record for index diff: " & oldRec.error)
+        return err(cowErr(cowIo, "failed to decode previous record for index diff: " & $oldRec.error))
       oldIdxKeys = col.collectIndexKeys(pk, oldRec.value)
 
     var batch: WriteBatch
@@ -217,10 +217,10 @@ proc del*[T](
     pk: string,
     flushNow = false,
     sync = true,
-): Result[bool, string] =
+): Result[bool, CowError] =
   ## Atomically deletes `pk` and all its secondary index entries in one `WriteBatch`.
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   let pKey = col.primaryKey(pk)
   withLock col.writeLock:
     let existing = col.vol.open(pKey)
@@ -228,7 +228,7 @@ proc del*[T](
       return ok(false)
     let oldRec = col.decodeFromHandle(existing.value)
     if oldRec.isErr:
-      return err("failed to decode record for index cleanup: " & oldRec.error)
+      return err(cowErr(cowIo, "failed to decode record for index cleanup: " & $oldRec.error))
     let oldIdxKeys = col.collectIndexKeys(pk, oldRec.value)
     var batch: WriteBatch
     batch.del(pKey)
@@ -244,14 +244,14 @@ proc rebuildIndex*[T](
     idxName: string,
     flushNow = false,
     sync = true,
-): Result[int, string] =
+): Result[int, CowError] =
   ## Rebuilds index `idxName` atomically from primary records (useful after
   ## adding a new index to an existing volume). Returns number of index entries written.
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
-    return err("unknown index: `" & idxName & "`")
+    return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
   let def = col.indexes[idxPos]
   let pref = col.idxPrefixes[idxPos]
 
@@ -269,7 +269,7 @@ proc rebuildIndex*[T](
       let pk = cur.key()[col.dataPrefix.len .. ^1]
       let recRes = col.decodeFromHandle(cur.handle())
       if recRes.isErr:
-        return err("rebuildIndex failed decoding `" & pk & "`: " & recRes.error)
+        return err(cowErr(cowIo, "rebuildIndex failed decoding `" & pk & "`: " & $recRes.error))
       var seen = initHashSet[string]()
       for rawVal in def.extract(recRes.value):
         let ik = buildIndexKey(pref, rawVal, pk)
@@ -287,10 +287,10 @@ proc rebuildAllIndexes*[T](
     col: Collection[T],
     flushNow = false,
     sync = true,
-): Result[int, string] =
+): Result[int, CowError] =
   ## Rebuilds every declared secondary index atomically from primary records.
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   var total = 0
   for d in col.indexes:
     let r = col.rebuildIndex(d.name, flushNow = false, sync = sync)
@@ -315,14 +315,14 @@ proc eachByIndex*[T](
     hasStop = false,
     reverse = false,
     dedup = false,
-): Result[int, string] =
+): Result[int, CowError] =
   ## Streams records matching index `idxName` in `[startVal, stopVal)` over a
   ## consistent MVCC snapshot cursor. Return `false` from `visitor` to stop early.
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
-    return err("unknown index: `" & idxName & "`")
+    return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
   let pref = col.idxPrefixes[idxPos]
 
   let snapRes = col.vol.snapshot()
@@ -356,14 +356,14 @@ proc eachByIndex*[T](
   while cur.valid():
     let pkRes = extractPkFromIndexKey(pref, cur.key())
     if pkRes.isErr:
-      return err("corrupt index key: " & pkRes.error)
+      return err(cowErr(cowCorrupt, "corrupt index key: " & $pkRes.error))
     let pk = pkRes.value
     if not dedup or not sets.contains(seenPks, pk):
       if dedup:
         sets.incl(seenPks, pk)
       let recRes = col.getAt(snap, pk)
       if recRes.isErr:
-        return err("dangling index entry for `" & pk & "`: " & recRes.error)
+        return err(cowErr(cowCorrupt, "dangling index entry for `" & pk & "`: " & $recRes.error))
       inc visited
       if not visitor(pk, recRes.value):
         break
@@ -381,7 +381,7 @@ proc queryRange*[T](
     limit = 0,
     reverse = false,
     dedup = false,
-): Result[seq[tuple[pk: string, val: T]], string] =
+): Result[seq[tuple[pk: string, val: T]], CowError] =
   ## Queries index `idxName` over `[startVal, stopVal)` with optional streaming
   ## Nim `filter` predicate and early `limit` stop.
   var outItems: seq[tuple[pk: string, val: T]]
@@ -412,13 +412,13 @@ proc queryExact*[T](
     filter: RecordFilterProc[T] = nil,
     limit = 0,
     reverse = false,
-): Result[seq[tuple[pk: string, val: T]], string] =
+): Result[seq[tuple[pk: string, val: T]], CowError] =
   ## Queries all records where index `idxName == val`, sorted by `pk`.
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
-    return err("unknown index: `" & idxName & "`")
+    return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
   let exactPrefix = col.idxPrefixes[idxPos] & encodeString(val)
 
   let snapRes = col.vol.snapshot()
@@ -440,7 +440,7 @@ proc queryExact*[T](
     let pk = cur.key()[exactPrefix.len .. ^1]
     let recRes = col.getAt(snap, pk)
     if recRes.isErr:
-      return err("dangling index entry for `" & pk & "`: " & recRes.error)
+      return err(cowErr(cowCorrupt, "dangling index entry for `" & pk & "`: " & $recRes.error))
     if filter.isNil or filter(pk, recRes.value):
       outItems.add((pk, recRes.value))
       if limit > 0 and outItems.len >= limit:
@@ -456,7 +456,7 @@ proc queryPrefix*[T](
     limit = 0,
     reverse = false,
     dedup = false,
-): Result[seq[tuple[pk: string, val: T]], string] =
+): Result[seq[tuple[pk: string, val: T]], CowError] =
   ## Queries index `idxName` for all indexed values starting with binary `valPrefix`
   ## (ideal for leading-column prefix scans on `KeyEncoder` composite tuples!).
   let (hasStop, stopVal) = prefixStop(valPrefix)
@@ -478,20 +478,20 @@ proc eachIntersect*[T](
     col: Collection[T],
     terms: openArray[IndexTerm],
     visitor: RecordVisitProc[T],
-): Result[IntersectStats, string] =
+): Result[IntersectStats, CowError] =
   ## Intersects `terms` (`index_1 == val_1 AND index_2 == val_2 AND ...`) under
   ## one MVCC snapshot using ZigZag / leapfrog `seek(prefix & maxPk)` cursor
   ## advancement. Return `false` from `visitor` to stop early.
   if col.isNil:
-    return err("collection is nil")
+    return err(cowErr(cowInvalidArg, "collection is nil"))
   if terms.len == 0:
-    return err("intersect requires at least one IndexTerm")
+    return err(cowErr(cowInvalidArg, "intersect requires at least one IndexTerm"))
 
   var prefixes = newSeqOfCap[string](terms.len)
   for t in terms:
     let pos = col.findIndex(t.index)
     if pos < 0:
-      return err("unknown index: `" & t.index & "`")
+      return err(cowErr(cowNotFound, "unknown index: `" & t.index & "`"))
     prefixes.add(col.idxPrefixes[pos] & encodeString(t.value))
 
   let snapRes = col.vol.snapshot()
@@ -531,7 +531,7 @@ proc eachIntersect*[T](
       inc stats.matches
       let recRes = col.getAt(snap, maxPk)
       if recRes.isErr:
-        return err("dangling index entry for `" & maxPk & "`: " & recRes.error)
+        return err(cowErr(cowCorrupt, "dangling index entry for `" & maxPk & "`: " & $recRes.error))
       inc stats.returned
       if not visitor(maxPk, recRes.value):
         return ok(stats)
@@ -550,7 +550,7 @@ proc intersect*[T](
     terms: openArray[IndexTerm],
     filter: RecordFilterProc[T] = nil,
     limit = 0,
-): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], string] =
+): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], CowError] =
   ## Runs a multi-index ZigZag intersection (`AND` across all `terms`) with an
   ## optional Nim `filter` predicate and `limit`, returning matched records and
   ## leapfrog cursor statistics (`seeks`, `steps`, `matches`, `returned`).

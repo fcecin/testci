@@ -140,11 +140,11 @@ func mightContain*(bf: BloomFilter, s: string): bool {.inline.} =
     return bf.mightContain(empty)
   bf.mightContain(s.toOpenArrayByte(0, s.len - 1))
 
-proc merge*(dst: var BloomFilter, other: BloomFilter): Result[void, string] =
+proc merge*(dst: var BloomFilter, other: BloomFilter): Result[void, CowError] =
   ## Bitwise-OR merges `other` into `dst` (both filters must share dimensions).
   if dst.numBits != other.numBits or dst.hashCount != other.hashCount or
       dst.bits.len != other.bits.len:
-    return err("cannot merge Bloom filters with different dimensions")
+    return err(cowErr(cowInvalidArg, "cannot merge Bloom filters with different dimensions"))
   for i in 0 ..< dst.bits.len:
     dst.bits[i] = dst.bits[i] or other.bits[i]
   ok()
@@ -326,15 +326,15 @@ proc appendStr(dst: var seq[byte], s: string) =
   for ch in s:
     dst.add(byte(ch))
 
-proc readU8(src: openArray[byte], pos: var int): Result[uint8, string] =
+proc readU8(src: openArray[byte], pos: var int): Result[uint8, CowError] =
   if pos + 1 > src.len:
-    return err("truncated zone map u8")
+    return err(cowErr(cowCorrupt, "truncated zone map u8"))
   result = ok(src[pos])
   inc pos
 
-proc readU32LE(src: openArray[byte], pos: var int): Result[uint32, string] =
+proc readU32LE(src: openArray[byte], pos: var int): Result[uint32, CowError] =
   if pos + 4 > src.len:
-    return err("truncated zone map u32")
+    return err(cowErr(cowCorrupt, "truncated zone map u32"))
   let v =
     uint32(src[pos]) or
     (uint32(src[pos + 1]) shl 8) or
@@ -343,22 +343,22 @@ proc readU32LE(src: openArray[byte], pos: var int): Result[uint32, string] =
   pos += 4
   ok(v)
 
-proc readU64LE(src: openArray[byte], pos: var int): Result[uint64, string] =
+proc readU64LE(src: openArray[byte], pos: var int): Result[uint64, CowError] =
   if pos + 8 > src.len:
-    return err("truncated zone map u64")
+    return err(cowErr(cowCorrupt, "truncated zone map u64"))
   var v = 0'u64
   for i in 0 ..< 8:
     v = v or (uint64(src[pos + i]) shl (i * 8))
   pos += 8
   ok(v)
 
-proc readStr(src: openArray[byte], pos: var int): Result[string, string] =
+proc readStr(src: openArray[byte], pos: var int): Result[string, CowError] =
   let nRes = readU32LE(src, pos)
   if nRes.isErr:
     return err(nRes.error)
   let n = int(nRes.value)
   if n < 0 or pos + n > src.len:
-    return err("truncated zone map string")
+    return err(cowErr(cowCorrupt, "truncated zone map string"))
   var s = newString(n)
   if n > 0:
     copyMem(addr s[0], unsafeAddr src[pos], n)
@@ -392,18 +392,18 @@ proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
       for b in fb.filter.bits:
         result.add(b)
 
-proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], string] =
+proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowError] =
   if data.len < 12:
-    return err("zone map payload too short")
+    return err(cowErr(cowIo, "zone map payload too short"))
   for i in 0 ..< 4:
     if data[i] != ZoneMapMagic[i]:
-      return err("invalid zone map magic")
+      return err(cowErr(cowInvalidArg, "invalid zone map magic"))
   var pos = 4
   let verRes = readU32LE(data, pos)
   if verRes.isErr:
     return err(verRes.error)
   if verRes.value != ZoneMapVersion:
-    return err("unsupported zone map version: " & $verRes.value)
+    return err(cowErr(cowCorrupt, "unsupported zone map version: " & $verRes.value))
   let countRes = readU32LE(data, pos)
   if countRes.isErr:
     return err(countRes.error)
@@ -448,9 +448,9 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], string]
       if bLenRes.isErr: return err(bLenRes.error)
       let bLen = int(bLenRes.value)
       if bLen < 0 or pos + bLen > data.len:
-        return err("truncated bloom filter bytes in zone map")
+        return err(cowErr(cowCorrupt, "truncated bloom filter bytes in zone map"))
       if uint64(bLen) * 8'u64 < uint64(nBits.value):
-        return err("bloom filter bit length mismatch")
+        return err(cowErr(cowCorrupt, "bloom filter bit length mismatch"))
       var bits = newSeq[byte](bLen)
       if bLen > 0:
         copyMem(addr bits[0], unsafeAddr data[pos], bLen)
@@ -463,7 +463,7 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], string]
       )
     outMaps.add(zm)
   if pos != data.len:
-    return err("trailing garbage bytes in zone map payload")
+    return err(cowErr(cowCorrupt, "trailing garbage bytes in zone map payload"))
   ok(outMaps)
 
 proc saveZoneMaps*(
@@ -471,13 +471,13 @@ proc saveZoneMaps*(
     maps: openArray[SegmentZoneMap],
     name = "zonemaps",
     sync = true,
-): Result[void, string] =
+): Result[void, CowError] =
   ## Atomically persists segment zone maps into `<name>.meta` on `s`.
   s.writeMeta(name, encodeZoneMaps(maps), sync = sync)
 
 proc loadZoneMaps*(
     s: SegmentStore, name = "zonemaps"
-): Result[seq[SegmentZoneMap], string] =
+): Result[seq[SegmentZoneMap], CowError] =
   ## Loads and CRC32-verifies segment zone maps from `<name>.meta` on `s`.
   let raw = s.readMeta(name)
   if raw.isErr:

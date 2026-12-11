@@ -18,7 +18,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       discard v.put(2'u64, "beta").get()
       check v.flush(sync = true).get() == 1'u64
 
-      discard v.patch(1'u64, 0, toBytes("A")).get()
+      discard v.patch(1'u64, 0, cowBytes("A")).get()
       discard v.del(2'u64).get()
       check v.flush(sync = true).get() == 2'u64
 

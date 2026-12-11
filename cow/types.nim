@@ -1,4 +1,5 @@
-## Core binary handle types, binary key constructors, and metadata for `nim-cow`.
+## Core binary handle types, typed errors, binary key constructors, and
+## metadata for `nim-cow` (`cow/types.nim`).
 ##
 ## All handles (`BlockRef`, `SnapId`) are small, fixed-size binary POD structs
 ## (`supportsCopyMem == true`): zero heap allocations, trivially copyable across
@@ -11,23 +12,49 @@ import results
 
 export results
 
+when not (defined(gcArc) or defined(gcOrc) or defined(gcAtomicArc)):
+  {.error: "nim-cow requires --mm:orc, --mm:arc, or --mm:atomicArc (--mm:refc is unsupported)".}
+
 type
+  CowErrorKind* = enum
+    ## Structured error category returned in `Result[T, CowError]`.
+    cowInvalidArg      ## Invalid caller argument (nil handle, bad offset/range/limit, unsafe name).
+    cowClosed          ## Operation invoked on a closed volume or segment store.
+    cowNotFound        ## Requested key, snapshot, segment, index, or metadata does not exist.
+    cowStaleHandle     ## BlockRef or SnapId was invalidated by deletion, patch, close, or crash.
+    cowVersionMismatch ## Optimistic CAS `putIfVersion` expected version did not match.
+    cowAlreadyLocked   ## Exclusive OS directory lock is held by another handle or process.
+    cowFull            ## Quota (`maxBytes`), `ENOSPC`, or 4 GiB block/frame/segment limit exceeded.
+    cowBitRot          ## Per-block or per-record IEEE CRC32 checksum mismatch on read.
+    cowCorrupt         ## Corrupted WAL, snapshot, segment, sidecar index, or zone map on disk.
+    cowSeqGap          ## Replication stream gap, out-of-order frame, or snapshot catch-up required.
+    cowCodec           ## Binary key/value codec encode or decode failure.
+    cowIo              ## Underlying OS filesystem I/O error.
+    cowSchemaMismatch  ## Collection declared indexes do not match the stored index catalog.
+
+  CowError* = object
+    ## Structured error returned by all fallible `nim-cow` operations.
+    kind*: CowErrorKind
+    msg*: string
+
   BlockRef* = object
-    ## A 20-byte generational handle to an immutable byte block (or zero-copy
-    ## sub-slice) living in a `Volume`'s Copy-on-Write shared-heap arena.
+    ## A 24-byte naturally-aligned generational handle to an immutable byte
+    ## block (or zero-copy sub-slice) living in a `Volume`'s Copy-on-Write
+    ## libc-backed shared arena (`supportsCopyMem == true`).
     ##
-    ## If the underlying block is later reclaimed and its slot reused, `gen`
-    ## mismatches and any read fails cleanly with `"stale block handle"`.
+    ## If the underlying block is later reclaimed or mutated in place via
+    ## `patch`, `gen` advances (64-bit monotonic counter) and any read through
+    ## an older handle fails cleanly with `cowStaleHandle`.
     volId*: uint32
     slot*: uint32
-    gen*: uint32
+    gen*: uint64
     offset*: uint32
     len*: uint32
 
   SnapId* = object
-    ## A 16-byte handle to a frozen point-in-time MVCC snapshot of a `Volume`.
-    ## All blocks referenced by `SnapId` remain pinned and immutable until
-    ## `releaseSnapshot(snap)` is called.
+    ## A 16-byte handle to a frozen point-in-time MVCC snapshot of a `Volume`
+    ## (`supportsCopyMem == true`). All blocks referenced by `SnapId` remain
+    ## pinned and immutable until `releaseSnapshot(snap)` is called.
     volId*: uint32
     pad: uint32
     snap*: uint64
@@ -40,7 +67,7 @@ type
     crc*: uint32
 
   CowStats* = object
-    ## Deterministic accounting metrics for observability and DST leak checks.
+    ## Deterministic accounting metrics for observability and simulation checks.
     liveKeys*: int
     liveBlocks*: int
     liveBytes*: uint64
@@ -61,11 +88,12 @@ type
     Del = 2'u8
     Patch = 3'u8
     DelRange = 4'u8
+    Clone = 5'u8
 
   WalOp* = object
     kind*: CowOpKind
     key*: string
-    offset*: uint32
+    offset*: int64
     data*: seq[byte]
 
   WriteBatch* = object
@@ -75,22 +103,37 @@ type
 
 static:
   doAssert supportsCopyMem(BlockRef)
-  doAssert sizeof(BlockRef) == 20
+  doAssert sizeof(BlockRef) == 24
   doAssert supportsCopyMem(SnapId)
   doAssert sizeof(SnapId) == 16
 
+func cowErr*(kind: CowErrorKind, msg: string): CowError {.inline.} =
+  ## Constructs a structured `CowError`.
+  CowError(kind: kind, msg: msg)
+
+func `$`*(e: CowError): string {.inline.} =
+  ## Formats `e` as its human-readable error message.
+  e.msg
+
 func isNil*(h: BlockRef): bool {.inline.} =
-  h.volId == 0'u32 or h.gen == 0'u32
+  ## Returns `true` if `h` is an uninitialized/null `BlockRef`.
+  h.volId == 0'u32 or h.gen == 0'u64
 
 func isNil*(s: SnapId): bool {.inline.} =
+  ## Returns `true` if `s` is an uninitialized/null `SnapId`.
   s.volId == 0'u32 or s.snap == 0'u64
 
-func slice*(h: BlockRef, a, b: int): Result[BlockRef, string] {.inline.} =
+func slice*(h: BlockRef, a, b: int): Result[BlockRef, CowError] {.inline.} =
   ## Zero-copy sub-slice `a ..< b` of `h` (pure value math; zero allocation).
   if h.isNil:
-    return err("cannot slice nil BlockRef")
-  if a < 0 or b < a or b > int(h.len):
-    return err("slice bounds [" & $a & " ..< " & $b & "] out of range 0 ..< " & $h.len)
+    return err(cowErr(cowInvalidArg, "cannot slice nil BlockRef"))
+  if a < 0 or b < a or uint64(b) > uint64(h.len):
+    return err(
+      cowErr(
+        cowInvalidArg,
+        "slice bounds [" & $a & " ..< " & $b & "] out of range 0 ..< " & $h.len,
+      )
+    )
   ok(
     BlockRef(
       volId: h.volId,
@@ -101,7 +144,7 @@ func slice*(h: BlockRef, a, b: int): Result[BlockRef, string] {.inline.} =
     )
   )
 
-# --- Binary key constructors (zero UTF-8 assumptions) ------------------------
+# --- Binary key constructors (sortable, zero UTF-8 assumptions) --------------
 
 func cowKey*(s: string): string {.inline.} =
   ## Binary key from raw Nim `string` bytes (may contain arbitrary binary / `\0`).
@@ -114,41 +157,43 @@ func cowKey*(bytes: openArray[byte]): string {.inline.} =
     copyMem(addr result[0], unsafeAddr bytes[0], bytes.len)
 
 func cowKey*(x: uint64): string {.inline.} =
-  ## Fixed 8-byte little-endian binary key for an integer ID / inode / seqNo.
+  ## Fixed 8-byte big-endian binary key: sorts in natural numeric order
+  ## (`0'u64 < 1'u64 < 256'u64 < high(uint64)`).
   result = newString(8)
-  var v = x
   for i in 0 ..< 8:
-    result[i] = char(v and 0xFF'u64)
-    v = v shr 8
+    result[i] = char((x shr ((7 - i) * 8)) and 0xFF'u64)
 
 func cowKey*(x: int64): string {.inline.} =
-  cowKey(cast[uint64](x))
+  ## Fixed 8-byte order-preserving signed binary key
+  ## (`low(int64) < -1 < 0 < 1 < high(int64)`).
+  cowKey(cast[uint64](x) xor 0x8000_0000_0000_0000'u64)
 
 func cowKey*(x: uint32): string {.inline.} =
-  ## Fixed 4-byte little-endian binary key.
+  ## Fixed 4-byte big-endian binary key: sorts in natural numeric order.
   result = newString(4)
-  var v = x
   for i in 0 ..< 4:
-    result[i] = char(v and 0xFF'u32)
-    v = v shr 8
+    result[i] = char((x shr ((3 - i) * 8)) and 0xFF'u32)
 
 func cowKey*(x: int): string {.inline.} =
+  ## Fixed 8-byte order-preserving signed binary key from platform `int`.
   cowKey(int64(x))
 
 func cowKey*[N: static int](a: array[N, byte]): string {.inline.} =
-  ## Fixed N-byte binary key (e.g. SHA-256 / BLAKE3 hash / PeerId).
+  ## Fixed N-byte binary key (e.g. SHA-256 / BLAKE3 hash / fixed identifier).
   result = newString(N)
   when N > 0:
     copyMem(addr result[0], unsafeAddr a[0], N)
 
-func toBytes*(s: string): seq[byte] {.inline.} =
-  ## Converts raw `string` bytes into `seq[byte]`.
+func cowBytes*(s: string): seq[byte] {.inline.} =
+  ## Converts raw `string` bytes into `seq[byte]` (avoids name clashes with
+  ## `stew/byteutils.toBytes`).
   result = newSeq[byte](s.len)
   if s.len > 0:
     copyMem(addr result[0], unsafeAddr s[0], s.len)
 
-func fromBytes*(bytes: openArray[byte]): string {.inline.} =
-  ## Converts raw `openArray[byte]` into a Nim `string`.
+func cowString*(bytes: openArray[byte]): string {.inline.} =
+  ## Converts raw `openArray[byte]` into a Nim `string` (avoids name clashes
+  ## with `stew/byteutils.fromBytes`).
   result = newString(bytes.len)
   if bytes.len > 0:
     copyMem(addr result[0], unsafeAddr bytes[0], bytes.len)
@@ -156,26 +201,41 @@ func fromBytes*(bytes: openArray[byte]): string {.inline.} =
 # --- Atomic WriteBatch builder -----------------------------------------------
 
 proc put*(b: var WriteBatch, key: string, data: openArray[byte]) =
+  ## Stages a `Put` operation inside `b`.
   b.ops.add(WalOp(kind: CowOpKind.Put, key: key, data: @data))
 
 proc put*(b: var WriteBatch, key: uint64, data: openArray[byte]) =
+  ## Stages a `Put` operation under big-endian binary key `cowKey(key)`.
   b.put(cowKey(key), data)
 
 proc put*(b: var WriteBatch, key: string, text: string) =
-  b.ops.add(WalOp(kind: CowOpKind.Put, key: key, data: toBytes(text)))
+  ## Stages a `Put` operation with raw string bytes.
+  b.ops.add(WalOp(kind: CowOpKind.Put, key: key, data: cowBytes(text)))
 
 proc patch*(b: var WriteBatch, key: string, offset: int, delta: openArray[byte]) =
+  ## Stages a `Patch` operation at byte `offset` (validated atomically by `commit`).
   b.ops.add(
-    WalOp(kind: CowOpKind.Patch, key: key, offset: uint32(max(0, offset)), data: @delta)
+    WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offset), data: @delta)
   )
 
 proc patch*(b: var WriteBatch, key: uint64, offset: int, delta: openArray[byte]) =
+  ## Stages a `Patch` operation under big-endian binary key `cowKey(key)`.
   b.patch(cowKey(key), offset, delta)
 
+proc clone*(b: var WriteBatch, srcKey, dstKey: string) =
+  ## Stages an O(1) Copy-on-Write `reflink` clone from `srcKey` to `dstKey`.
+  b.ops.add(WalOp(kind: CowOpKind.Clone, key: srcKey, data: cowBytes(dstKey)))
+
+proc clone*(b: var WriteBatch, srcKey, dstKey: uint64) =
+  ## Stages an O(1) `reflink` clone between big-endian `uint64` keys.
+  b.clone(cowKey(srcKey), cowKey(dstKey))
+
 proc del*(b: var WriteBatch, key: string) =
+  ## Stages a `Del` operation inside `b`.
   b.ops.add(WalOp(kind: CowOpKind.Del, key: key))
 
 proc del*(b: var WriteBatch, key: uint64) =
+  ## Stages a `Del` operation under big-endian binary key `cowKey(key)`.
   b.del(cowKey(key))
 
 proc delRange*(b: var WriteBatch, startKey, stopKey: string, hasStop = true) =
@@ -185,8 +245,8 @@ proc delRange*(b: var WriteBatch, startKey, stopKey: string, hasStop = true) =
     WalOp(
       kind: CowOpKind.DelRange,
       key: startKey,
-      offset: if hasStop: 1'u32 else: 0'u32,
-      data: if hasStop: toBytes(stopKey) else: @[],
+      offset: if hasStop: 1'i64 else: 0'i64,
+      data: if hasStop: cowBytes(stopKey) else: @[],
     )
   )
 

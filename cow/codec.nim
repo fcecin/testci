@@ -13,6 +13,7 @@
 
 import std/typetraits
 import results
+import ./types
 
 export results
 
@@ -30,22 +31,22 @@ proc putLE64(dst: var seq[byte], v: uint64) {.inline.} =
   for shift in [0, 8, 16, 24, 32, 40, 48, 56]:
     dst.add(byte((v shr shift) and 0xFF'u64))
 
-proc getU8(src: openArray[byte], pos: var int): Result[uint8, string] {.inline.} =
+proc getU8(src: openArray[byte], pos: var int): Result[uint8, CowError] {.inline.} =
   if pos + 1 > src.len:
-    return err("codec: truncated u8")
+    return err(cowErr(cowCodec, "codec: truncated u8"))
   result = ok(src[pos])
   inc pos
 
-proc getLE16(src: openArray[byte], pos: var int): Result[uint16, string] {.inline.} =
+proc getLE16(src: openArray[byte], pos: var int): Result[uint16, CowError] {.inline.} =
   if pos + 2 > src.len:
-    return err("codec: truncated u16")
+    return err(cowErr(cowCodec, "codec: truncated u16"))
   let v = uint16(src[pos]) or (uint16(src[pos + 1]) shl 8)
   pos += 2
   ok(v)
 
-proc getLE32(src: openArray[byte], pos: var int): Result[uint32, string] {.inline.} =
+proc getLE32(src: openArray[byte], pos: var int): Result[uint32, CowError] {.inline.} =
   if pos + 4 > src.len:
-    return err("codec: truncated u32")
+    return err(cowErr(cowCodec, "codec: truncated u32"))
   let v =
     uint32(src[pos]) or
     (uint32(src[pos + 1]) shl 8) or
@@ -54,9 +55,9 @@ proc getLE32(src: openArray[byte], pos: var int): Result[uint32, string] {.inlin
   pos += 4
   ok(v)
 
-proc getLE64(src: openArray[byte], pos: var int): Result[uint64, string] {.inline.} =
+proc getLE64(src: openArray[byte], pos: var int): Result[uint64, CowError] {.inline.} =
   if pos + 8 > src.len:
-    return err("codec: truncated u64")
+    return err(cowErr(cowCodec, "codec: truncated u64"))
   var v = 0'u64
   for i in 0 ..< 8:
     v = v or (uint64(src[pos + i]) shl (i * 8))
@@ -128,7 +129,7 @@ proc encodeInto*[T](dst: var seq[byte], val: T) {.gcsafe, raises: [].} =
   else:
     {.error: "cow/codec does not support type `" & $T & "` (use share-nothing value types or provide custom encode/decode)".}
 
-proc decodeFrom*[T](src: openArray[byte], pos: var int, val: var T): Result[void, string] {.gcsafe, raises: [].} =
+proc decodeFrom*[T](src: openArray[byte], pos: var int, val: var T): Result[void, CowError] {.gcsafe, raises: [].} =
   when T is bool:
     let b = getU8(src, pos).valueOr: return err(error)
     if b == 0'u8:
@@ -136,7 +137,7 @@ proc decodeFrom*[T](src: openArray[byte], pos: var int, val: var T): Result[void
     elif b == 1'u8:
       val = true
     else:
-      return err("codec: invalid bool byte")
+      return err(cowErr(cowCodec, "codec: invalid bool byte"))
     ok()
   elif T is char:
     let b = getU8(src, pos).valueOr: return err(error)
@@ -174,13 +175,13 @@ proc decodeFrom*[T](src: openArray[byte], pos: var int, val: var T): Result[void
     let u = getLE64(src, pos).valueOr: return err(error)
     let i64 = cast[int64](u)
     if i64 < int64(low(int)) or i64 > int64(high(int)):
-      return err("codec: int out of platform range")
+      return err(cowErr(cowCodec, "codec: int out of platform range"))
     val = int(i64)
     ok()
   elif T is uint:
     let u = getLE64(src, pos).valueOr: return err(error)
     if u > uint64(high(uint)):
-      return err("codec: uint out of platform range")
+      return err(cowErr(cowCodec, "codec: uint out of platform range"))
     val = uint(u)
     ok()
   elif T is float32:
@@ -195,14 +196,14 @@ proc decodeFrom*[T](src: openArray[byte], pos: var int, val: var T): Result[void
     let u = getLE64(src, pos).valueOr: return err(error)
     let ordVal = cast[int64](u)
     if ordVal < int64(ord(low(T))) or ordVal > int64(ord(high(T))):
-      return err("codec: enum ordinal out of range")
+      return err(cowErr(cowCodec, "codec: enum ordinal out of range"))
     val = T(ordVal)
     ok()
   elif T is string:
     let nU32 = getLE32(src, pos).valueOr: return err(error)
     let n = int(nU32)
     if n < 0 or pos + n > src.len:
-      return err("codec: truncated string")
+      return err(cowErr(cowCodec, "codec: truncated string"))
     val = newString(n)
     if n > 0:
       copyMem(addr val[0], unsafeAddr src[pos], n)
@@ -215,10 +216,10 @@ proc decodeFrom*[T](src: openArray[byte], pos: var int, val: var T): Result[void
       # Even 0-byte elements cannot sensibly exceed remaining payload in typical records;
       # for byte seqs this is exact. Check byte fast-path first.
       when typeof(val[0]) is byte:
-        return err("codec: truncated byte seq")
+        return err(cowErr(cowCodec, "codec: truncated byte seq"))
       else:
         if n < 0 or (sizeof(typeof(val[0])) > 0 and n > src.len - pos):
-          return err("codec: truncated seq length")
+          return err(cowErr(cowCodec, "codec: truncated seq length"))
     when typeof(val[0]) is byte:
       val = newSeq[byte](n)
       if n > 0:
@@ -244,7 +245,7 @@ proc decodeFrom*[T](src: openArray[byte], pos: var int, val: var T): Result[void
     let nU32 = getLE32(src, pos).valueOr: return err(error)
     let n = int(nU32)
     if n < 0 or n > src.len - pos:
-      return err("codec: truncated set length")
+      return err(cowErr(cowCodec, "codec: truncated set length"))
     val = {}
     for _ in 0 ..< n:
       var elem: elementType(val)
@@ -274,7 +275,7 @@ proc cowEncode*[T](val: T): seq[byte] {.gcsafe, raises: [].} =
   result = newSeqOfCap[byte](64)
   encodeInto(result, val)
 
-proc cowDecode*[T](data: openArray[byte]): Result[T, string] {.gcsafe, raises: [].} =
+proc cowDecode*[T](data: openArray[byte]): Result[T, CowError] {.gcsafe, raises: [].} =
   ## Decodes a share-nothing Nim value `T` from bytes produced by `cowEncode`.
   var val: T
   var pos = 0
@@ -282,5 +283,5 @@ proc cowDecode*[T](data: openArray[byte]): Result[T, string] {.gcsafe, raises: [
   if r.isErr:
     return err(r.error)
   if pos != data.len:
-    return err("codec: trailing unread bytes (" & $(data.len - pos) & ")")
+    return err(cowErr(cowCodec, "codec: trailing unread bytes (" & $(data.len - pos) & ")"))
   ok(val)

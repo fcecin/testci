@@ -178,12 +178,12 @@ func isNil*(v: Volume): bool {.inline.} =
 func id*(v: Volume): uint32 {.inline.} =
   if v.raw.isNil: 0'u32 else: v.raw.id
 
-proc volumeById*(volId: uint32): Result[Volume, string] {.gcsafe.} =
+proc volumeById*(volId: uint32): Result[Volume, CowError] {.gcsafe.} =
   ## Looks up an open `Volume` by its numeric `volId` (thread-safe & gcsafe).
   ## Uses a CAS loop on `handleRefs > 0` so a volume whose last reference just
   ## dropped to 0 can never be resurrected into a use-after-free.
   if volId == 0'u32:
-    return err("invalid volume id 0")
+    return err(cowErr(cowInvalidArg, "invalid volume id 0"))
   withLock gRegLock:
     for i in 0 ..< gVolLen:
       if gVolData[i].id == volId:
@@ -192,8 +192,8 @@ proc volumeById*(volId: uint32): Result[Volume, string] {.gcsafe.} =
         while cur > 0:
           if r.handleRefs.compareExchange(cur, cur + 1, moAcquireRelease, moAcquire):
             return ok(Volume(raw: r))
-        return err("volume #" & $volId & " is closing")
-  err("volume #" & $volId & " is not open")
+        return err(cowErr(cowIo, "volume #" & $volId & " is closing"))
+  err(cowErr(cowIo, "volume #" & $volId & " is not open"))
 
 # --- Disk I/O helpers (isolated, `{.raises: [].}`) ---------------------------
 
@@ -208,7 +208,7 @@ proc walPath(dir: string): string {.inline.} =
 
 proc appendWalFrameDiskLocked(
     st: ptr VolumeState, frame: openArray[byte], sync: bool
-): Result[void, string] =
+): Result[void, CowError] =
   let path = walPath(st.dir)
   var createdNew = false
   if not st.hasWalFile:
@@ -217,28 +217,28 @@ proc appendWalFrameDiskLocked(
       st.walFile = open(path, fmAppend)
       st.hasWalFile = true
     except CatchableError as e:
-      return err("cannot open WAL `" & path & "` for append: " & e.msg)
+      return err(cowErr(cowIo, "cannot open WAL `" & path & "` for append: " & e.msg))
   try:
     if frame.len > 0:
       let written = st.walFile.writeBuffer(unsafeAddr frame[0], frame.len)
       if written != frame.len:
         closeWalHandleLocked(st)
-        return err("short append to `" & path & "`")
+        return err(cowErr(cowIo, "short append to `" & path & "`"))
     if sync:
       let sr = syncFileHandle(st.walFile)
       if sr.isErr:
         closeWalHandleLocked(st)
-        return err("WAL sync failed: " & sr.error)
+        return err(cowErr(cowIo, "WAL sync failed: " & $sr.error))
       if createdNew:
         let dr = fsyncDir(st.dir)
         if dr.isErr:
-          return err("WAL dir fsync failed: " & dr.error)
+          return err(cowErr(cowIo, "WAL dir fsync failed: " & $dr.error))
     else:
       st.walFile.flushFile()
     ok()
   except CatchableError as e:
     closeWalHandleLocked(st)
-    err("cannot append to `" & path & "`: " & e.msg)
+    err(cowErr(cowIo, "cannot append to `" & path & "`: " & e.msg))
 
 # --- Internal locked operations (caller holds `st.lock`) ---------------------
 
@@ -252,7 +252,7 @@ proc makeHandle(st: ptr VolumeState, slot: uint32): BlockRef {.inline.} =
     len: sl.hdr.len,
   )
 
-proc applyOpLocked(st: ptr VolumeState, op: WalOp): Result[BlockRef, string] =
+proc applyOpLocked(st: ptr VolumeState, op: WalOp): Result[BlockRef, CowError] =
   case op.kind
   of CowOpKind.Put:
     let hRes = st.arena.allocBlock(op.data)
@@ -291,8 +291,8 @@ proc applyOpLocked(st: ptr VolumeState, op: WalOp): Result[BlockRef, string] =
       st.arena.releaseSlot(old.slot)
     ok(BlockRef())
   of CowOpKind.DelRange:
-    let hasStop = op.offset != 0'u32
-    let stopKey = if hasStop: fromBytes(op.data) else: ""
+    let hasStop = op.offset != 0'i64
+    let stopKey = if hasStop: cowString(op.data) else: ""
     let victims = st.entries.scanRange(
       hasStart = true,
       startKey = op.key,
@@ -305,12 +305,25 @@ proc applyOpLocked(st: ptr VolumeState, op: WalOp): Result[BlockRef, string] =
       if st.entries.del(item[0], old):
         st.arena.releaseSlot(old.slot)
     ok(BlockRef())
+  of CowOpKind.Clone:
+    let dstKey = cowString(op.data)
+    if op.key notin st.entries:
+      return err(cowErr(cowNotFound, "source key not found"))
+    let srcEnt = st.entries.getOrDefault(op.key)
+    st.arena.retainSlot(srcEnt.slot)
+    var ver = 1'u64
+    if dstKey in st.entries:
+      let old = st.entries.getOrDefault(dstKey)
+      ver = old.version + 1'u64
+      st.arena.releaseSlot(old.slot)
+    st.entries[dstKey] = LiveEntry(slot: srcEnt.slot, version: ver)
+    ok(makeHandle(st, srcEnt.slot))
 
 proc recoverFromBuffersLocked(
     st: ptr VolumeState,
     snapBuf: openArray[byte],
     walBuf: var seq[byte],
-): Result[tuple[recoveredSeq: uint64, truncatedTail: bool], string] =
+): Result[tuple[recoveredSeq: uint64, truncatedTail: bool], CowError] =
   ## Rebuilds `st.entries` + `st.arena` cleanly from `snapBuf` + `walBuf`.
   st.entries.clear()
   clearSnapshotsLocked(st)
@@ -323,23 +336,23 @@ proc recoverFromBuffersLocked(
   if snapBuf.len > 0:
     let snapRes = decodeSnapshot(snapBuf)
     if snapRes.isErr:
-      return err("failed to load snapshot: " & snapRes.error)
+      return err(cowErr(cowIo, "failed to load snapshot: " & $snapRes.error))
     let dec = snapRes.value
     st.durableFrameSeq = dec.lastFrameSeq
     for e in dec.entries:
       let hRes = st.arena.allocBlock(e.data)
       if hRes.isErr:
-        return err("failed to load snapshot entry: " & hRes.error)
+        return err(cowErr(cowIo, "failed to load snapshot entry: " & $hRes.error))
       st.entries[e.key] = LiveEntry(slot: hRes.value.slot, version: e.version)
 
   var truncated = false
   if walBuf.len > 0:
     let decoded = decodeWalFrames(walBuf, sinceSeq = st.durableFrameSeq)
     if decoded.corruptMiddle and not st.allowTruncateCorruptMidWal:
-      return err(
+      return err(cowErr(cowCorrupt,
         "corrupted WAL frame detected in middle of WAL at byte " &
         $decoded.validBytes & " (refusing to silently discard later frames)"
-      )
+      ))
     truncated = decoded.truncatedTail
     if truncated:
       walBuf.setLen(decoded.validBytes)
@@ -347,7 +360,7 @@ proc recoverFromBuffersLocked(
       for op in frame.ops:
         let r = applyOpLocked(st, op)
         if r.isErr:
-          return err("failed replaying WAL frame #" & $frame.seqNo & ": " & r.error)
+          return err(cowErr(cowIo, "failed replaying WAL frame #" & $frame.seqNo & ": " & $r.error))
       if frame.seqNo > st.durableFrameSeq:
         st.durableFrameSeq = frame.seqNo
 
@@ -361,7 +374,7 @@ proc recoverFromBuffersLocked(
 
   ok((st.durableFrameSeq, truncated))
 
-proc saveLocked(st: ptr VolumeState): Result[uint64, string] =
+proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] =
   if st.pendingOps.len > 0:
     inc st.durableFrameSeq
     st.pendingOps.setLen(0)
@@ -406,7 +419,7 @@ proc shouldAutoCompactLocked(st: ptr VolumeState): bool {.inline.} =
   let threshold = max(st.autoCompactWalBytes, ratioFloor)
   st.walSize >= threshold
 
-proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, string] =
+proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, CowError] =
   if st.pendingOps.len == 0:
     return ok(st.durableFrameSeq)
   let nextSeq = st.durableFrameSeq + 1'u64
@@ -439,7 +452,7 @@ proc openVolume*(
     autoCompactWalBytes = 0,
     autoCompactWalRatio = 2,
     allowTruncateCorruptMidWal = false,
-): Result[Volume, string] =
+): Result[Volume, CowError] =
   ## Opens a persistent Copy-on-Write shared memory volume.
   ## * `dir = ""`: RAM-backed persistent volume (uses identical CRC32 WAL &
   ##   snapshot framing in memory — ideal for zero-copy IPC, cross-thread
@@ -460,9 +473,9 @@ proc openVolume*(
         if createDir:
           os.createDir(dir)
         else:
-          return err("volume directory does not exist: `" & dir & "`")
+          return err(cowErr(cowNotFound, "volume directory does not exist: `" & dir & "`"))
     except Exception as e:
-      return err("cannot prepare volume directory `" & dir & "`: " & e.msg)
+      return err(cowErr(cowIo, "cannot prepare volume directory `" & dir & "`: " & e.msg))
     let lkRes = acquireDirLock(dir)
     if lkRes.isErr:
       return err(lkRes.error)
@@ -498,12 +511,14 @@ proc openVolume*(
       destroyState(raw)
       return err(wRes.error)
     var walBuf = wRes.value
-    var recErr = ""
+    var recErr: CowError
+    var hasRecErr = false
     withLock raw.lock:
       let rec = recoverFromBuffersLocked(raw, sRes.value, walBuf)
       if rec.isErr:
         recErr = rec.error
-    if recErr.len > 0:
+        hasRecErr = true
+    if hasRecErr:
       destroyState(raw)
       return err(recErr)
 
@@ -557,14 +572,14 @@ proc stats*(v: Volume): CowStats =
 
 proc putEx*(
     v: Volume, key: string, data: openArray[byte]
-): Result[tuple[handle: BlockRef, replaced: bool], string] =
+): Result[tuple[handle: BlockRef, replaced: bool], CowError] =
   ## Stores `data` under binary `key`, returning both the new `BlockRef` and
   ## whether an existing key was overwritten (`replaced`).
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let existed = key in v.raw.entries
     let op = WalOp(kind: CowOpKind.Put, key: key, data: @data)
     let r = applyOpLocked(v.raw, op)
@@ -573,7 +588,7 @@ proc putEx*(
     v.raw.pendingOps.add(op)
     return ok((r.value, existed))
 
-proc put*(v: Volume, key: string, data: openArray[byte]): Result[BlockRef, string] =
+proc put*(v: Volume, key: string, data: openArray[byte]): Result[BlockRef, CowError] =
   ## Stores `data` under binary `key` (copy-on-write; old snapshots stay frozen)
   ## and buffers a `Put` op for the next `flush()`.
   let r = v.putEx(key, data)
@@ -581,16 +596,16 @@ proc put*(v: Volume, key: string, data: openArray[byte]): Result[BlockRef, strin
     return err(r.error)
   ok(r.value.handle)
 
-proc put*(v: Volume, key: uint64, data: openArray[byte]): Result[BlockRef, string] =
+proc put*(v: Volume, key: uint64, data: openArray[byte]): Result[BlockRef, CowError] =
   v.put(cowKey(key), data)
 
-proc put*(v: Volume, key: string, text: string): Result[BlockRef, string] =
-  v.put(key, toBytes(text))
+proc put*(v: Volume, key: string, text: string): Result[BlockRef, CowError] =
+  v.put(key, cowBytes(text))
 
-proc put*(v: Volume, key: uint64, text: string): Result[BlockRef, string] =
-  v.put(cowKey(key), toBytes(text))
+proc put*(v: Volume, key: uint64, text: string): Result[BlockRef, CowError] =
+  v.put(cowKey(key), cowBytes(text))
 
-proc putVal*[T](v: Volume, key: string, val: T): Result[BlockRef, string] =
+proc putVal*[T](v: Volume, key: string, val: T): Result[BlockRef, CowError] =
   ## Stores a POD value (`supportsCopyMem(T)`) directly as raw binary bytes.
   static:
     doAssert supportsCopyMem(T), "`putVal` requires a POD type (`supportsCopyMem`)"
@@ -599,26 +614,26 @@ proc putVal*[T](v: Volume, key: string, val: T): Result[BlockRef, string] =
     copyMem(addr buf[0], unsafeAddr val, sizeof(T))
   v.put(key, buf)
 
-proc putVal*[T](v: Volume, key: uint64, val: T): Result[BlockRef, string] =
+proc putVal*[T](v: Volume, key: uint64, val: T): Result[BlockRef, CowError] =
   v.putVal(cowKey(key), val)
 
 proc putIfVersion*(
     v: Volume, key: string, expectedVersion: uint64, data: openArray[byte]
-): Result[EntryMeta, string] =
+): Result[EntryMeta, CowError] =
   ## Optimistic Compare-And-Swap write: succeeds only if `key`'s current version
   ## equals `expectedVersion` (use `0` for create-if-absent).
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let curVer =
       if key in v.raw.entries: v.raw.entries.getOrDefault(key).version
       else: 0'u64
     if curVer != expectedVersion:
-      return err(
+      return err(cowErr(cowVersionMismatch,
         "version conflict: expected " & $expectedVersion & ", actual " & $curVer
-      )
+      ))
     let op = WalOp(kind: CowOpKind.Put, key: key, data: @data)
     let r = applyOpLocked(v.raw, op)
     if r.isErr:
@@ -630,24 +645,24 @@ proc putIfVersion*(
 
 proc putIfVersion*(
     v: Volume, key: uint64, expectedVersion: uint64, data: openArray[byte]
-): Result[EntryMeta, string] =
+): Result[EntryMeta, CowError] =
   v.putIfVersion(cowKey(key), expectedVersion, data)
 
 proc patch*(
     v: Volume, key: string, offset: int, delta: openArray[byte]
-): Result[BlockRef, string] =
+): Result[BlockRef, CowError] =
   ## Copy-on-Write partial update at `offset`:
   ## * Mutates in place with zero allocation when unshared.
   ## * Clones a new block automatically when shared by a snapshot, clone, or
   ##   concurrent reader.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if offset < 0:
-    return err("negative patch offset")
+    return err(cowErr(cowInvalidArg, "negative patch offset"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
-    let op = WalOp(kind: CowOpKind.Patch, key: key, offset: uint32(offset), data: @delta)
+      return err(cowErr(cowClosed, "volume is closed"))
+    let op = WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offset), data: @delta)
     let r = applyOpLocked(v.raw, op)
     if r.isErr:
       return err(r.error)
@@ -656,19 +671,19 @@ proc patch*(
 
 proc patch*(
     v: Volume, key: uint64, offset: int, delta: openArray[byte]
-): Result[BlockRef, string] =
+): Result[BlockRef, CowError] =
   v.patch(cowKey(key), offset, delta)
 
-proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, string] =
+proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, CowError] =
   ## O(1) Copy-on-Write `reflink` clone (`cp --reflink=always`): `dstKey` shares
   ## the exact same physical block as `srcKey` until either key is mutated.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if srcKey notin v.raw.entries:
-      return err("source key not found")
+      return err(cowErr(cowNotFound, "source key not found"))
     let srcEnt = v.raw.entries.getOrDefault(srcKey)
     let hdr = v.raw.arena.slots[int(srcEnt.slot)].hdr
     # Record a Put WAL op with the block's bytes so WAL replay reproduces dstKey.
@@ -685,17 +700,17 @@ proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, string] =
     v.raw.pendingOps.add(WalOp(kind: CowOpKind.Put, key: dstKey, data: copyData))
     return ok(makeHandle(v.raw, srcEnt.slot))
 
-proc clone*(v: Volume, srcKey, dstKey: uint64): Result[BlockRef, string] =
+proc clone*(v: Volume, srcKey, dstKey: uint64): Result[BlockRef, CowError] =
   v.clone(cowKey(srcKey), cowKey(dstKey))
 
-proc del*(v: Volume, key: string): Result[bool, string] =
+proc del*(v: Volume, key: string): Result[bool, CowError] =
   ## Deletes `key` from the live map. Any snapshot referencing its block keeps
   ## the block pinned until that snapshot is released.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let existed = key in v.raw.entries
     if existed:
       let op = WalOp(kind: CowOpKind.Del, key: key)
@@ -703,20 +718,20 @@ proc del*(v: Volume, key: string): Result[bool, string] =
       v.raw.pendingOps.add(op)
     return ok(existed)
 
-proc del*(v: Volume, key: uint64): Result[bool, string] =
+proc del*(v: Volume, key: uint64): Result[bool, CowError] =
   v.del(cowKey(key))
 
 proc delRange*(
     v: Volume, startKey: string, stopKey = "", hasStop = true
-): Result[int, string] =
+): Result[int, CowError] =
   ## Deletes all keys in half-open byte range `[startKey, stopKey)` (or
   ## `[startKey, +inf)` when `hasStop == false`), returning the number of keys
   ## removed, and buffers one atomic `DelRange` WAL op.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let count = v.raw.entries.countRange(
       hasStart = true, startKey = startKey, hasStop = hasStop, stopKey = stopKey
     )
@@ -724,30 +739,30 @@ proc delRange*(
       let op = WalOp(
         kind: CowOpKind.DelRange,
         key: startKey,
-        offset: if hasStop: 1'u32 else: 0'u32,
-        data: if hasStop: toBytes(stopKey) else: @[],
+        offset: if hasStop: 1'i64 else: 0'i64,
+        data: if hasStop: cowBytes(stopKey) else: @[],
       )
       discard applyOpLocked(v.raw, op)
       v.raw.pendingOps.add(op)
     return ok(count)
 
-proc delPrefix*(v: Volume, prefix: string): Result[int, string] =
+proc delPrefix*(v: Volume, prefix: string): Result[int, CowError] =
   ## Deletes all keys starting with binary `prefix`, returning how many were removed.
   let (hasStop, stopKey) = prefixStop(prefix)
   v.delRange(prefix, stopKey, hasStop = hasStop)
 
 proc commit*(
     v: Volume, batch: WriteBatch, flushNow = false, sync = true
-): Result[void, string] =
+): Result[void, CowError] =
   ## Applies every op in `batch` atomically under the volume lock (pre-checking
   ## quota so an `ENOSPC` fails cleanly without partial state mutation).
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if batch.ops.len == 0:
     return ok()
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if v.raw.arena.maxBytes > 0'u64:
       var addBytes = 0'u64
       for op in batch.ops:
@@ -761,7 +776,7 @@ proc commit*(
               0'u64
           addBytes += max(baseLen, uint64(op.offset) + uint64(op.data.len))
       if v.raw.arena.liveBytes + addBytes > v.raw.arena.maxBytes:
-        return err("volume full (ENOSPC)")
+        return err(cowErr(cowFull, "volume full (ENOSPC)"))
     if flushNow:
       # Write-before-apply: persist the WAL frame BEFORE mutating live RAM so
       # a disk ENOSPC/EIO error leaves RAM and disk 100% consistent!
@@ -801,37 +816,37 @@ proc commit*(
 
 # --- Volatile-to-Durable Promotion (zero-copy ingress -> storage) ------------
 
-proc alloc*(v: Volume, data: openArray[byte]): Result[BlockRef, string] =
+proc alloc*(v: Volume, data: openArray[byte]): Result[BlockRef, CowError] =
   ## Allocates an anonymous volatile CoW block (never touches the WAL until
   ## promoted via `link()`). Free it with `release()` if not promoted.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let hRes = v.raw.arena.allocBlock(data)
     if hRes.isErr:
       return err(hRes.error)
     v.raw.scratchSlots.incl(hRes.value.slot)
     return ok(hRes.value)
 
-proc alloc*(v: Volume, text: string): Result[BlockRef, string] =
-  v.alloc(toBytes(text))
+proc alloc*(v: Volume, text: string): Result[BlockRef, CowError] =
+  v.alloc(cowBytes(text))
 
-proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, string] =
+proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
   ## Promotes a volatile `alloc()`ed block `h` into the persistent KV map under
   ## `key` with ZERO byte copy in RAM, releasing the scratch pin and queueing
   ## a WAL `Put` for the next `flush()`.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let hdrRes = v.raw.arena.resolveSlot(h)
     if hdrRes.isErr:
       return err(hdrRes.error)
     if h.offset != 0'u32 or h.len != hdrRes.value.len:
-      return err("cannot link a sub-slice; link the full BlockRef")
+      return err(cowErr(cowInvalidArg, "cannot link a sub-slice; link the full BlockRef"))
     let hdr = hdrRes.value
     var walData = newSeq[byte](int(hdr.len))
     if hdr.len > 0'u32:
@@ -850,21 +865,21 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, string] =
     v.raw.pendingOps.add(WalOp(kind: CowOpKind.Put, key: key, data: walData))
     return ok(EntryMeta(handle: h, version: ver, size: hdr.len, crc: hdr.crc))
 
-proc link*(v: Volume, h: BlockRef, key: uint64): Result[EntryMeta, string] =
+proc link*(v: Volume, h: BlockRef, key: uint64): Result[EntryMeta, CowError] =
   v.link(h, cowKey(key))
 
-proc release*(v: Volume, h: BlockRef): Result[void, string] =
+proc release*(v: Volume, h: BlockRef): Result[void, CowError] =
   ## Releases an unlinked volatile scratch block allocated by `alloc()`.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let hdrRes = v.raw.arena.resolveSlot(h)
     if hdrRes.isErr:
       return err(hdrRes.error)
     if h.slot notin v.raw.scratchSlots:
-      return err("block handle is not an active scratch allocation")
+      return err(cowErr(cowStaleHandle, "block handle is not an active scratch allocation"))
     v.raw.scratchSlots.excl(h.slot)
     v.raw.arena.releaseSlot(h.slot)
     return ok()
@@ -898,16 +913,16 @@ proc scanRange*(
     hasStop = false,
     reverse = false,
     limit = 0,
-): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+): Result[seq[tuple[key: string, handle: BlockRef]], CowError] =
   ## Returns `(key, BlockRef)` pairs in half-open byte range `[startKey, stopKey)`
   ## in ascending (`reverse = false`) or descending (`reverse = true`) order.
   ## Set `hasStart = true` / `hasStop = true` to enable bounds, or use
   ## `scanBetween(startKey, stopKey)` / `scanPrefix(prefix)` for bounded ranges.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let rawItems = v.raw.entries.scanRange(
       hasStart = hasStart,
       startKey = startKey,
@@ -926,7 +941,7 @@ proc scanBetween*(
     startKey, stopKey: string,
     reverse = false,
     limit = 0,
-): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+): Result[seq[tuple[key: string, handle: BlockRef]], CowError] =
   ## Returns `(key, BlockRef)` pairs in bounded half-open byte range `[startKey, stopKey)`.
   v.scanRange(
     startKey = startKey,
@@ -939,7 +954,7 @@ proc scanBetween*(
 
 proc scanPrefix*(
     v: Volume, prefix: string, reverse = false, limit = 0
-): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+): Result[seq[tuple[key: string, handle: BlockRef]], CowError] =
   ## Returns all `(key, BlockRef)` pairs starting with binary `prefix` in
   ## ascending or descending byte order.
   let (hasStop, stopKey) = prefixStop(prefix)
@@ -958,13 +973,13 @@ proc countRange*(
     stopKey = "",
     hasStart = false,
     hasStop = false,
-): Result[int, string] =
+): Result[int, CowError] =
   ## Counts live keys in half-open byte range `[startKey, stopKey)`.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     return ok(
       v.raw.entries.countRange(
         hasStart = hasStart,
@@ -974,11 +989,11 @@ proc countRange*(
       )
     )
 
-proc countBetween*(v: Volume, startKey, stopKey: string): Result[int, string] =
+proc countBetween*(v: Volume, startKey, stopKey: string): Result[int, CowError] =
   ## Counts live keys in bounded half-open byte range `[startKey, stopKey)`.
   v.countRange(startKey = startKey, stopKey = stopKey, hasStart = true, hasStop = true)
 
-proc countPrefix*(v: Volume, prefix: string): Result[int, string] =
+proc countPrefix*(v: Volume, prefix: string): Result[int, CowError] =
   let (hasStop, stopKey) = prefixStop(prefix)
   v.countRange(
     startKey = prefix,
@@ -987,14 +1002,14 @@ proc countPrefix*(v: Volume, prefix: string): Result[int, string] =
     hasStop = hasStop,
   )
 
-proc stat*(v: Volume, key: string): Result[EntryMeta, string] =
+proc stat*(v: Volume, key: string): Result[EntryMeta, CowError] =
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if key notin v.raw.entries:
-      return err("key not found")
+      return err(cowErr(cowNotFound, "key not found"))
     let ent = v.raw.entries.getOrDefault(key)
     let hdr = v.raw.arena.slots[int(ent.slot)].hdr
     return ok(
@@ -1006,16 +1021,16 @@ proc stat*(v: Volume, key: string): Result[EntryMeta, string] =
       )
     )
 
-proc stat*(v: Volume, key: uint64): Result[EntryMeta, string] =
+proc stat*(v: Volume, key: uint64): Result[EntryMeta, CowError] =
   v.stat(cowKey(key))
 
-proc open*(v: Volume, key: string): Result[BlockRef, string] =
+proc open*(v: Volume, key: string): Result[BlockRef, CowError] =
   let m = v.stat(key)
   if m.isErr:
     return err(m.error)
   ok(m.value.handle)
 
-proc open*(v: Volume, key: uint64): Result[BlockRef, string] =
+proc open*(v: Volume, key: uint64): Result[BlockRef, CowError] =
   v.open(cowKey(key))
 
 proc takeSnapshotLocked(st: ptr VolumeState): tuple[id: uint64, data: SnapData] =
@@ -1046,73 +1061,73 @@ proc reclaimSnapshotIfUnusedLocked(st: ptr VolumeState, sid: uint64) =
     )
     releaseSnapMem(sd)
 
-proc snapshot*(v: Volume): Result[SnapId, string] =
+proc snapshot*(v: Volume): Result[SnapId, CowError] =
   ## Takes a Copy-on-Write MVCC snapshot of the entire live volume (zero-copy
   ## O(1) block sharing; structural O(K) B-tree clone supporting O(log K)
   ## point lookups, range scans, and lock-free lazy cursors).
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let (sid, _) = takeSnapshotLocked(v.raw)
     return ok(SnapId(volId: v.raw.id, snap: sid))
 
-proc releaseSnapshot*(v: Volume, snap: SnapId): Result[void, string] =
+proc releaseSnapshot*(v: Volume, snap: SnapId): Result[void, CowError] =
   ## Releases `snap` and reclaims any CoW blocks no longer referenced elsewhere.
   ## If cursors opened via `openCursorAt` are still live on `snap`, block
   ## reclamation is deferred automatically until the last cursor closes.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if snap.isNil or snap.volId != v.raw.id:
-    return err("invalid snapshot handle")
+    return err(cowErr(cowCorrupt, "invalid snapshot handle"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if snap.snap notin v.raw.snapshots:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     let sd = v.raw.snapshots.getOrDefault(snap.snap)
     if sd.releasedByUser:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     sd.releasedByUser = true
     reclaimSnapshotIfUnusedLocked(v.raw, snap.snap)
     return ok()
 
-proc openAt*(v: Volume, snap: SnapId, key: string): Result[BlockRef, string] =
+proc openAt*(v: Volume, snap: SnapId, key: string): Result[BlockRef, CowError] =
   ## Opens `key` as it existed inside frozen MVCC snapshot `snap` in O(log K).
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if snap.isNil or snap.volId != v.raw.id:
-    return err("invalid snapshot handle")
+    return err(cowErr(cowCorrupt, "invalid snapshot handle"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if snap.snap notin v.raw.snapshots:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     let sd = v.raw.snapshots.getOrDefault(snap.snap)
     if sd.releasedByUser:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     var ent: SnapEntryRef
     if not sd.tree.tryGet(key, ent):
-      return err("key not found in snapshot")
+      return err(cowErr(cowNotFound, "key not found in snapshot"))
     return ok(ent.handle)
 
-proc openAt*(v: Volume, snap: SnapId, key: uint64): Result[BlockRef, string] =
+proc openAt*(v: Volume, snap: SnapId, key: uint64): Result[BlockRef, CowError] =
   v.openAt(snap, cowKey(key))
 
-proc keysAt*(v: Volume, snap: SnapId): Result[seq[string], string] =
+proc keysAt*(v: Volume, snap: SnapId): Result[seq[string], CowError] =
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if snap.isNil or snap.volId != v.raw.id:
-    return err("invalid snapshot handle")
+    return err(cowErr(cowCorrupt, "invalid snapshot handle"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if snap.snap notin v.raw.snapshots:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     let sd = v.raw.snapshots.getOrDefault(snap.snap)
     if sd.releasedByUser:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     var ks = newSeqOfCap[string](sd.tree.len)
     for k in sd.tree.keys:
       ks.add(k)
@@ -1127,21 +1142,21 @@ proc scanRangeAt*(
     hasStop = false,
     reverse = false,
     limit = 0,
-): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+): Result[seq[tuple[key: string, handle: BlockRef]], CowError] =
   ## Returns `(key, BlockRef)` pairs in half-open byte range `[startKey, stopKey)`
   ## inside frozen MVCC snapshot `snap`.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if snap.isNil or snap.volId != v.raw.id:
-    return err("invalid snapshot handle")
+    return err(cowErr(cowCorrupt, "invalid snapshot handle"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if snap.snap notin v.raw.snapshots:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     let sd = v.raw.snapshots.getOrDefault(snap.snap)
     if sd.releasedByUser:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     let rawItems = sd.tree.scanRange(
       hasStart = hasStart,
       startKey = startKey,
@@ -1161,7 +1176,7 @@ proc scanBetweenAt*(
     startKey, stopKey: string,
     reverse = false,
     limit = 0,
-): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+): Result[seq[tuple[key: string, handle: BlockRef]], CowError] =
   ## Returns `(key, BlockRef)` pairs in bounded `[startKey, stopKey)` inside `snap`.
   v.scanRangeAt(
     snap,
@@ -1175,7 +1190,7 @@ proc scanBetweenAt*(
 
 proc scanPrefixAt*(
     v: Volume, snap: SnapId, prefix: string, reverse = false, limit = 0
-): Result[seq[tuple[key: string, handle: BlockRef]], string] =
+): Result[seq[tuple[key: string, handle: BlockRef]], CowError] =
   let (hasStop, stopKey) = prefixStop(prefix)
   v.scanRangeAt(
     snap,
@@ -1194,19 +1209,19 @@ proc countRangeAt*(
     stopKey = "",
     hasStart = false,
     hasStop = false,
-): Result[int, string] =
+): Result[int, CowError] =
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if snap.isNil or snap.volId != v.raw.id:
-    return err("invalid snapshot handle")
+    return err(cowErr(cowCorrupt, "invalid snapshot handle"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if snap.snap notin v.raw.snapshots:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     let sd = v.raw.snapshots.getOrDefault(snap.snap)
     if sd.releasedByUser:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     return ok(
       sd.tree.countRange(
         hasStart = hasStart,
@@ -1216,7 +1231,7 @@ proc countRangeAt*(
       )
     )
 
-proc countPrefixAt*(v: Volume, snap: SnapId, prefix: string): Result[int, string] =
+proc countPrefixAt*(v: Volume, snap: SnapId, prefix: string): Result[int, CowError] =
   let (hasStop, stopKey) = prefixStop(prefix)
   v.countRangeAt(
     snap,
@@ -1329,22 +1344,22 @@ proc openCursorAt*(
     hasStart = false,
     hasStop = false,
     reverse = false,
-): Result[VolumeCursor, string] =
+): Result[VolumeCursor, CowError] =
   ## Opens a lazy seekable cursor over `[startKey, stopKey)` inside existing
   ## MVCC snapshot `snap`. Holds no volume lock during iteration or seeks.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   if snap.isNil or snap.volId != v.raw.id:
-    return err("invalid snapshot handle")
+    return err(cowErr(cowCorrupt, "invalid snapshot handle"))
   var sd: SnapData
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     if snap.snap notin v.raw.snapshots:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     sd = v.raw.snapshots.getOrDefault(snap.snap)
     if sd.releasedByUser:
-      return err("stale snapshot handle")
+      return err(cowErr(cowStaleHandle, "stale snapshot handle"))
     inc sd.activeCursors
     retainSnapMem(sd)
   ok(initVolumeCursor(v, snap.snap, sd, startKey, stopKey, hasStart, hasStop, reverse))
@@ -1354,7 +1369,7 @@ proc openBetweenCursorAt*(
     snap: SnapId,
     startKey, stopKey: string,
     reverse = false,
-): Result[VolumeCursor, string] =
+): Result[VolumeCursor, CowError] =
   ## Opens a lazy cursor bounded to `[startKey, stopKey)` inside `snap`.
   v.openCursorAt(
     snap,
@@ -1367,7 +1382,7 @@ proc openBetweenCursorAt*(
 
 proc openPrefixCursorAt*(
     v: Volume, snap: SnapId, prefix: string, reverse = false
-): Result[VolumeCursor, string] =
+): Result[VolumeCursor, CowError] =
   let (hasStop, stopKey) = prefixStop(prefix)
   v.openCursorAt(
     snap,
@@ -1385,16 +1400,16 @@ proc openCursor*(
     hasStart = false,
     hasStop = false,
     reverse = false,
-): Result[VolumeCursor, string] =
+): Result[VolumeCursor, CowError] =
   ## Opens a lazy seekable cursor backed by an internal MVCC snapshot that is
   ## automatically released when `cursor.close()` is called.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   var sid: uint64
   var sd: SnapData
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     (sid, sd) = takeSnapshotLocked(v.raw)
     sd.releasedByUser = true # Auto-reclaim as soon as this cursor closes!
     sd.activeCursors = 1
@@ -1405,7 +1420,7 @@ proc openBetweenCursor*(
     v: Volume,
     startKey, stopKey: string,
     reverse = false,
-): Result[VolumeCursor, string] =
+): Result[VolumeCursor, CowError] =
   ## Opens a lazy snapshot cursor bounded to `[startKey, stopKey)`.
   v.openCursor(
     startKey = startKey,
@@ -1417,7 +1432,7 @@ proc openBetweenCursor*(
 
 proc openPrefixCursor*(
     v: Volume, prefix: string, reverse = false
-): Result[VolumeCursor, string] =
+): Result[VolumeCursor, CowError] =
   let (hasStop, stopKey) = prefixStop(prefix)
   v.openCursor(
     startKey = prefix,
@@ -1483,7 +1498,7 @@ proc eachRange*(
     hasStart = false,
     hasStop = false,
     reverse = false,
-): Result[int, string] =
+): Result[int, CowError] =
   ## Streams `(key, BlockRef)` entries in `[startKey, stopKey)` over an internal
   ## lock-free MVCC snapshot cursor. Return `false` from `visitor` to stop early.
   let cRes = v.openCursor(
@@ -1511,7 +1526,7 @@ proc eachPrefix*(
     prefix: string,
     visitor: proc(key: string, handle: BlockRef): bool {.gcsafe, raises: [].},
     reverse = false,
-): Result[int, string] =
+): Result[int, CowError] =
   let (hasStop, stopKey) = prefixStop(prefix)
   v.eachRange(
     visitor = visitor,
@@ -1526,19 +1541,19 @@ proc readView*(
     v: Volume,
     h: BlockRef,
     visitor: proc(bytes: openArray[byte]) {.gcsafe, raises: [].},
-): Result[void, string] =
+): Result[void, CowError] =
   ## Zero-copy, lock-free-during-read borrow of `h`'s bytes.
   ## Pins the block under `v.lock`, verifies per-block IEEE CRC32 outside the
   ## lock (catching bit-rot!), invokes `visitor`, and unpins in `finally`.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   var pinnedHdr: ptr BlockHeader = nil
   var pinnedSlot: uint32 = 0
   var expectedCrc: uint32 = 0
   var doVerify = false
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let pinRes = v.raw.arena.pinReader(h)
     if pinRes.isErr:
       return err(pinRes.error)
@@ -1570,10 +1585,10 @@ proc readView*(
       v.raw.arena.unpinReader(pinnedSlot, pinnedHdr)
 
   if corrupt:
-    return err("checksum mismatch (bit-rot detected)")
+    return err(cowErr(cowBitRot, "checksum mismatch (bit-rot detected)"))
   ok()
 
-proc readBytes*(v: Volume, h: BlockRef): Result[seq[byte], string] =
+proc readBytes*(v: Volume, h: BlockRef): Result[seq[byte], CowError] =
   var outBuf: seq[byte]
   let r = v.readView(
     h,
@@ -1584,21 +1599,21 @@ proc readBytes*(v: Volume, h: BlockRef): Result[seq[byte], string] =
     return err(r.error)
   ok(outBuf)
 
-proc readString*(v: Volume, h: BlockRef): Result[string, string] =
+proc readString*(v: Volume, h: BlockRef): Result[string, CowError] =
   let b = v.readBytes(h)
   if b.isErr:
     return err(b.error)
-  ok(fromBytes(b.value))
+  ok(cowString(b.value))
 
-proc readVal*[T](v: Volume, h: BlockRef): Result[T, string] =
+proc readVal*[T](v: Volume, h: BlockRef): Result[T, CowError] =
   ## Reads a POD value (`supportsCopyMem(T)`) directly from `h` with zero
   ## intermediate heap allocation.
   static:
     doAssert supportsCopyMem(T), "`readVal` requires a POD type (`supportsCopyMem`)"
   if int(h.len) != sizeof(T):
-    return err(
+    return err(cowErr(cowCorrupt,
       "POD size mismatch: handle has " & $h.len & " bytes, expected " & $sizeof(T)
-    )
+    ))
   var val: T
   let r = v.readView(
     h,
@@ -1615,25 +1630,25 @@ proc readVal*[T](v: Volume, h: BlockRef): Result[T, string] =
 proc readView*(
     h: BlockRef,
     visitor: proc(bytes: openArray[byte]) {.gcsafe, raises: [].},
-): Result[void, string] =
+): Result[void, CowError] =
   let vr = volumeById(h.volId)
   if vr.isErr:
     return err(vr.error)
   vr.value.readView(h, visitor)
 
-proc readBytes*(h: BlockRef): Result[seq[byte], string] =
+proc readBytes*(h: BlockRef): Result[seq[byte], CowError] =
   let vr = volumeById(h.volId)
   if vr.isErr:
     return err(vr.error)
   vr.value.readBytes(h)
 
-proc readString*(h: BlockRef): Result[string, string] =
+proc readString*(h: BlockRef): Result[string, CowError] =
   let vr = volumeById(h.volId)
   if vr.isErr:
     return err(vr.error)
   vr.value.readString(h)
 
-proc readVal*[T](h: BlockRef): Result[T, string] =
+proc readVal*[T](h: BlockRef): Result[T, CowError] =
   let vr = volumeById(h.volId)
   if vr.isErr:
     return err(vr.error)
@@ -1641,24 +1656,24 @@ proc readVal*[T](h: BlockRef): Result[T, string] =
 
 # --- Durability (`flush` & `save`), Replication & Time-Travel ----------------
 
-proc flush*(v: Volume, sync = true): Result[uint64, string] =
+proc flush*(v: Volume, sync = true): Result[uint64, CowError] =
   ## Seals all buffered writes into one atomic CRC32-protected WAL frame.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     return flushLocked(v.raw, sync = sync)
 
-proc save*(v: Volume): Result[uint64, string] =
+proc save*(v: Volume): Result[uint64, CowError] =
   ## Compacts the entire current live volume into an atomic CRC32 snapshot
   ## (`snapshot.cow.tmp` -> `fsync` -> rename -> `snapshot.cow`) and truncates
   ## the WAL, matching `logkv::Store::save()`.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     return saveLocked(v.raw)
 
 proc exportFrames*(v: Volume, sinceSeq: uint64 = 0'u64): seq[byte] =
@@ -1696,25 +1711,25 @@ proc applyFrames*(
     raw: openArray[byte],
     stopAtSeq: uint64 = high(uint64),
     persist = true,
-): Result[int, string] =
+): Result[int, CowError] =
   ## Verifies CRC32 and applies WAL frames from `raw` (stopping at `stopAtSeq`
   ## for point-in-time recovery), returning the number of frames applied.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     let decoded = decodeWalFrames(
       raw, sinceSeq = v.raw.durableFrameSeq, stopAtSeq = stopAtSeq
     )
     if decoded.truncatedTail:
-      return err("corrupted or truncated WAL frame in stream")
+      return err(cowErr(cowCorrupt, "corrupted or truncated WAL frame in stream"))
     var applied = 0
     for frame in decoded.frames:
       for op in frame.ops:
         let r = applyOpLocked(v.raw, op)
         if r.isErr:
-          return err("applyFrames failed at seq #" & $frame.seqNo & ": " & r.error)
+          return err(cowErr(cowIo, "applyFrames failed at seq #" & $frame.seqNo & ": " & $r.error))
       let enc = encodeWalFrame(frame.seqNo, frame.ops)
       if v.raw.dir.len > 0:
         if persist:
@@ -1733,21 +1748,21 @@ proc applyFrames*(
 
 # --- Deterministic Fault Injection (DST / Chaos) -----------------------------
 
-proc injectBitRot*(v: Volume, h: BlockRef): Result[void, string] =
+proc injectBitRot*(v: Volume, h: BlockRef): Result[void, CowError] =
   ## Flips 1 bit in `h`'s stored block without updating its CRC32 so the next
   ## read detects bit-rot cleanly.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     return v.raw.arena.injectBitRot(h)
 
 proc crash*(
     v: Volume,
     corruptTail = false,
     extraGarbage: openArray[byte] = [],
-): Result[tuple[recoveredSeq: uint64, truncatedTail: bool], string] =
+): Result[tuple[recoveredSeq: uint64, truncatedTail: bool], CowError] =
   ## Simulates an abrupt power loss & reboot:
   ## 1. Drops ALL unflushed buffered writes (`pendingOps`), volatile `alloc()`
   ##    scratch blocks, and in-memory `SnapId`s.
@@ -1756,10 +1771,10 @@ proc crash*(
   ## 3. Bumps all slot generations (invalidating pre-crash `BlockRef`s) and
   ##    recovers cleanly from the durable snapshot + surviving CRC32 WAL frames.
   if v.raw.isNil:
-    return err("volume is nil")
+    return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
     if v.raw.closed:
-      return err("volume is closed")
+      return err(cowErr(cowClosed, "volume is closed"))
     inc v.raw.crashesSimulated
     var tornBytes: seq[byte]
     if corruptTail:
@@ -1770,7 +1785,7 @@ proc crash*(
         else:
           encodeWalFrame(
             v.raw.durableFrameSeq + 1'u64,
-            [WalOp(kind: CowOpKind.Put, key: "torn", data: toBytes("partial-write"))],
+            [WalOp(kind: CowOpKind.Put, key: "torn", data: cowBytes("partial-write"))],
           )
       let cut = max(5, torn.len div 2)
       torn.setLen(cut)

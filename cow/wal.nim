@@ -124,13 +124,16 @@ proc encodeWalFrame*(seqNo: uint64, ops: openArray[WalOp]): seq[byte] =
       payload.putU32(uint32(op.data.len))
       payload.putRaw(op.data)
     of CowOpKind.Patch:
-      payload.putU32(op.offset)
+      payload.putU32(uint32(op.offset))
       payload.putU32(uint32(op.data.len))
       payload.putRaw(op.data)
     of CowOpKind.Del:
       discard
     of CowOpKind.DelRange:
-      payload.putU32(op.offset)
+      payload.putU32(uint32(op.offset))
+      payload.putU32(uint32(op.data.len))
+      payload.putRaw(op.data)
+    of CowOpKind.Clone:
       payload.putU32(uint32(op.data.len))
       payload.putRaw(op.data)
 
@@ -254,7 +257,7 @@ proc decodeWalFrames*(
             not getBytes(raw, pPos, int(dLen), data):
           bad = true
           break
-        ops.add(WalOp(kind: CowOpKind.Patch, key: key, offset: off, data: data))
+        ops.add(WalOp(kind: CowOpKind.Patch, key: key, offset: int64(off), data: data))
       of 4'u8: # DelRange
         var hasStopFlag, sLen: uint32
         var stopData: seq[byte]
@@ -263,7 +266,15 @@ proc decodeWalFrames*(
             not getBytes(raw, pPos, int(sLen), stopData):
           bad = true
           break
-        ops.add(WalOp(kind: CowOpKind.DelRange, key: key, offset: hasStopFlag, data: stopData))
+        ops.add(WalOp(kind: CowOpKind.DelRange, key: key, offset: int64(hasStopFlag), data: stopData))
+      of 5'u8: # Clone
+        var dLen: uint32
+        var dstData: seq[byte]
+        if not getU32(raw, pPos, dLen) or int(dLen) > frameEnd - pPos or
+            not getBytes(raw, pPos, int(dLen), dstData):
+          bad = true
+          break
+        ops.add(WalOp(kind: CowOpKind.Clone, key: key, data: dstData))
       else:
         bad = true
         break
@@ -322,29 +333,29 @@ proc encodeSnapshot*(lastFrameSeq: uint64, entries: openArray[SnapEntry]): seq[b
   let c = crc32(result)
   result.putU32(c)
 
-proc decodeSnapshot*(raw: openArray[byte]): Result[DecodedSnapshot, string] =
+proc decodeSnapshot*(raw: openArray[byte]): Result[DecodedSnapshot, CowError] =
   ## Verifies whole-file CRC32 and decodes a binary snapshot image.
   if raw.len < 24:
-    return err("snapshot truncated")
+    return err(cowErr(cowCorrupt, "snapshot truncated"))
   let bodyLen = raw.len - 4
   var crcPos = bodyLen
   var storedCrc: uint32
   discard getU32(raw, crcPos, storedCrc)
   let actualCrc = crc32(raw.toOpenArray(0, bodyLen - 1))
   if actualCrc != storedCrc:
-    return err("snapshot checksum mismatch")
+    return err(cowErr(cowBitRot, "snapshot checksum mismatch"))
 
   var pos = 0
   if raw[0] != SnapMagic[0] or raw[1] != SnapMagic[1] or
       raw[2] != SnapMagic[2] or raw[3] != SnapMagic[3]:
-    return err("invalid snapshot magic")
+    return err(cowErr(cowCorrupt, "invalid snapshot magic"))
   pos = 4
   var ver, entryCount: uint32
   var lastSeq: uint64
   if not getU32(raw, pos, ver) or ver != FormatVersion or
       not getU64(raw, pos, lastSeq) or
       not getU32(raw, pos, entryCount):
-    return err("corrupted snapshot header")
+    return err(cowErr(cowCorrupt, "corrupted snapshot header"))
 
   var entries = newSeqOfCap[SnapEntry](int(entryCount))
   for _ in 0'u32 ..< entryCount:
@@ -357,8 +368,8 @@ proc decodeSnapshot*(raw: openArray[byte]): Result[DecodedSnapshot, string] =
         not getU64(raw, pos, kVer) or
         not getU32(raw, pos, vLen) or int(vLen) > bodyLen - pos or
         not getBytes(raw, pos, int(vLen), data):
-      return err("corrupted snapshot entry")
+      return err(cowErr(cowCorrupt, "corrupted snapshot entry"))
     entries.add(SnapEntry(key: key, version: kVer, data: data))
   if pos != bodyLen:
-    return err("snapshot trailing bytes")
+    return err(cowErr(cowCorrupt, "snapshot trailing bytes"))
   ok(DecodedSnapshot(lastFrameSeq: lastSeq, entries: entries))

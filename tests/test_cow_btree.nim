@@ -137,9 +137,9 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
     defer:
       v.close()
 
-    let p1 = v.putEx("sds/ch1/001", toBytes("m1")).get()
+    let p1 = v.putEx("sds/ch1/001", cowBytes("m1")).get()
     check not p1.replaced
-    let p2 = v.putEx("sds/ch1/001", toBytes("m1-v2")).get()
+    let p2 = v.putEx("sds/ch1/001", cowBytes("m1-v2")).get()
     check p2.replaced
     discard v.put("sds/ch1/002", "m2").get()
     discard v.put("sds/ch1/003", "m3").get()

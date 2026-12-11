@@ -102,7 +102,7 @@ proc main() =
     for j in 0 ..< 25:
       let ts = int64(segId) * 1000 + int64(j) * 10
       let topic = fmt"/app/1/room-{segId}/proto"
-      discard segs.append(segId, toBytes(fmt"{ts}|{topic}|hello")).get()
+      discard segs.append(segId, cowBytes(fmt"{ts}|{topic}|hello")).get()
       zm.observeRecord()
       zm.observeInt(ts)
       zm.observeField("topic", topic)

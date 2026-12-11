@@ -9,9 +9,9 @@ proc runSegmentSuite(dir: string) =
   for seg in 1'u64 .. 12'u64:
     for i in 0 ..< 15:
       let payload = "seg=" & $seg & ",idx=" & $i & ",body=0123456789abcdef"
-      let loc = s.append(seg, toBytes(payload), sync = false).get()
+      let loc = s.append(seg, cowBytes(payload), sync = false).get()
       locs.add((seg, loc, payload))
-    let idxPayload = toBytes("index-for-seg-" & $seg)
+    let idxPayload = cowBytes("index-for-seg-" & $seg)
     s.sealIndex(seg, idxPayload, sync = true).get()
     check s.hasIndex(seg)
 
@@ -21,11 +21,11 @@ proc runSegmentSuite(dir: string) =
   # Random pread across all 12 segments (exercises read-FD LRU rotation).
   for item in locs:
     let got = s.read(item[1]).get()
-    check fromBytes(got) == item[2]
+    check cowString(got) == item[2]
 
   for seg in 1'u64 .. 12'u64:
     let idxBytes = s.readIndex(seg).get()
-    check fromBytes(idxBytes) == "index-for-seg-" & $seg
+    check cowString(idxBytes) == "index-for-seg-" & $seg
 
   # O(1) dropSegment reclaims space cleanly.
   let bytesBefore = s.totalBytes()
@@ -40,7 +40,7 @@ proc runSegmentSuite(dir: string) =
   var hotExpected: seq[string]
   for i in 0 ..< 5:
     let p = "hot-" & $i
-    discard s.append(hotSeg, toBytes(p)).get()
+    discard s.append(hotSeg, cowBytes(p)).get()
     hotExpected.add(p)
   s.crash(corruptSegId = hotSeg, corruptTail = true).get()
 
@@ -48,7 +48,7 @@ proc runSegmentSuite(dir: string) =
   let scanRes = s.iterRecords(
     hotSeg,
     proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
-      recovered.add(fromBytes(data))
+      recovered.add(cowString(data))
       true,
   ).get()
   check scanRes.truncatedTail
@@ -56,13 +56,13 @@ proc runSegmentSuite(dir: string) =
   check recovered == hotExpected
 
   # Appending AFTER torn-tail truncation works cleanly and scans without truncation!
-  let postLoc = s.append(hotSeg, toBytes("after-recovery")).get()
-  check fromBytes(s.read(postLoc).get()) == "after-recovery"
+  let postLoc = s.append(hotSeg, cowBytes("after-recovery")).get()
+  check cowString(s.read(postLoc).get()) == "after-recovery"
   var recovered2: seq[string]
   let scanRes2 = s.iterRecords(
     hotSeg,
     proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
-      recovered2.add(fromBytes(data))
+      recovered2.add(cowString(data))
       true,
   ).get()
   check not scanRes2.truncatedTail
@@ -90,7 +90,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       defer:
         s2.close()
       check s2.listSegments() == @[3'u64, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
-      check fromBytes(s2.readIndex(3'u64).get()) == "index-for-seg-3"
+      check cowString(s2.readIndex(3'u64).get()) == "index-for-seg-3"
       var count13 = 0
       let sr = s2.iterRecords(
         13'u64,

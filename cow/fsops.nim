@@ -16,6 +16,7 @@
 
 import std/os
 import results
+import ./types
 
 when defined(posix):
   import std/posix
@@ -65,7 +66,7 @@ type
     elif defined(windows):
       handle: WinHandle
 
-proc fsyncFd*(fd: cint): Result[void, string] =
+proc fsyncFd*(fd: cint): Result[void, CowError] =
   when defined(posix):
     while true:
       let rc = posix.fsync(fd)
@@ -74,22 +75,22 @@ proc fsyncFd*(fd: cint): Result[void, string] =
       let e = errno
       if e == EINTR:
         continue
-      return err("fsync failed (errno=" & $e & ")")
+      return err(cowErr(cowIo, "fsync failed (errno=" & $e & ")"))
   elif defined(windows):
     if cCommit(fd) != 0:
-      return err("_commit failed")
+      return err(cowErr(cowIo, "_commit failed"))
     ok()
   else:
     ok()
 
-proc syncFileHandle*(f: File): Result[void, string] =
+proc syncFileHandle*(f: File): Result[void, CowError] =
   try:
     f.flushFile()
   except CatchableError as e:
-    return err("flushFile failed: " & e.msg)
+    return err(cowErr(cowIo, "flushFile failed: " & e.msg))
   fsyncFd(cint(f.getFileHandle()))
 
-proc fsyncDir*(dir: string): Result[void, string] =
+proc fsyncDir*(dir: string): Result[void, CowError] =
   ## Persists directory entry mutations (`rename`, `unlink`, new files) on POSIX.
   if dir.len == 0:
     return ok()
@@ -99,7 +100,7 @@ proc fsyncDir*(dir: string): Result[void, string] =
       let e = errno
       if e == EINVAL or e == EACCES:
         return ok()
-      return err("cannot open directory `" & dir & "` for fsync (errno=" & $e & ")")
+      return err(cowErr(cowIo, "cannot open directory `" & dir & "` for fsync (errno=" & $e & ")"))
     defer:
       discard posix.close(fd)
     while true:
@@ -112,11 +113,11 @@ proc fsyncDir*(dir: string): Result[void, string] =
       # Some virtual filesystems (e.g. tmpfs/FUSE/some NFS) return EINVAL/EROFS/EBADF for dir fsync.
       if e == EINVAL or e == EROFS or e == EBADF:
         return ok()
-      return err("fsync on directory `" & dir & "` failed (errno=" & $e & ")")
+      return err(cowErr(cowIo, "fsync on directory `" & dir & "` failed (errno=" & $e & ")"))
   else:
     ok()
 
-proc acquireDirLock*(dir: string): Result[DirLock, string] =
+proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
   ## Acquires an exclusive non-blocking OS lock on `<dir>/.lock`.
   if dir.len == 0:
     return ok(DirLock(active: false))
@@ -124,7 +125,7 @@ proc acquireDirLock*(dir: string): Result[DirLock, string] =
   when defined(posix):
     let fd = posix.open(lockPath.cstring, O_CREAT or O_RDWR, Mode(0o644))
     if fd < 0:
-      return err("cannot open lock file `" & lockPath & "` (errno=" & $errno & ")")
+      return err(cowErr(cowIo, "cannot open lock file `" & lockPath & "` (errno=" & $errno & ")"))
     while true:
       let rc = cFlock(fd, LockEx or LockNb)
       if rc == 0:
@@ -134,8 +135,8 @@ proc acquireDirLock*(dir: string): Result[DirLock, string] =
         continue
       discard posix.close(fd)
       if e == EWOULDBLOCK or e == EAGAIN:
-        return err("directory is already locked by another handle/process: `" & dir & "`")
-      return err("flock failed on `" & lockPath & "` (errno=" & $e & ")")
+        return err(cowErr(cowAlreadyLocked, "directory is already locked by another handle/process: `" & dir & "`"))
+      return err(cowErr(cowIo, "flock failed on `" & lockPath & "` (errno=" & $e & ")"))
   elif defined(windows):
     let wPath = newWideCString(lockPath)
     let h = winCreateFileW(
@@ -148,7 +149,7 @@ proc acquireDirLock*(dir: string): Result[DirLock, string] =
       nil,
     )
     if h == InvalidHandleValue:
-      return err("directory is already locked by another handle/process: `" & dir & "`")
+      return err(cowErr(cowAlreadyLocked, "directory is already locked by another handle/process: `" & dir & "`"))
     ok(DirLock(active: true, handle: h))
   else:
     ok(DirLock(active: false))
@@ -167,7 +168,7 @@ proc releaseDirLock*(dl: var DirLock) =
       discard winCloseHandle(dl.handle)
       dl.handle = nil
 
-proc readAllBytes*(path: string): Result[seq[byte], string] =
+proc readAllBytes*(path: string): Result[seq[byte], CowError] =
   try:
     if not fileExists(path):
       return ok(newSeq[byte]())
@@ -180,29 +181,29 @@ proc readAllBytes*(path: string): Result[seq[byte], string] =
       buf.setLen(got)
     ok(buf)
   except CatchableError as e:
-    err("cannot read `" & path & "`: " & e.msg)
+    err(cowErr(cowIo, "cannot read `" & path & "`: " & e.msg))
 
-proc writeAllBytes*(path: string, data: openArray[byte], sync: bool): Result[void, string] =
+proc writeAllBytes*(path: string, data: openArray[byte], sync: bool): Result[void, CowError] =
   try:
     let f = open(path, fmWrite)
     defer: f.close()
     if data.len > 0:
       let written = f.writeBuffer(unsafeAddr data[0], data.len)
       if written != data.len:
-        return err("short write to `" & path & "`")
+        return err(cowErr(cowIo, "short write to `" & path & "`"))
     if sync:
       let sr = syncFileHandle(f)
       if sr.isErr:
-        return err("sync failed on `" & path & "`: " & sr.error)
+        return err(cowErr(cowIo, "sync failed on `" & path & "`: " & $sr.error))
     else:
       f.flushFile()
     ok()
   except CatchableError as e:
-    err("cannot write `" & path & "`: " & e.msg)
+    err(cowErr(cowIo, "cannot write `" & path & "`: " & e.msg))
 
 proc atomicWriteFile*(
     tmpPath, finalPath: string, data: openArray[byte], sync: bool
-): Result[void, string] =
+): Result[void, CowError] =
   let w = writeAllBytes(tmpPath, data, sync = sync)
   if w.isErr:
     return w
@@ -210,24 +211,24 @@ proc atomicWriteFile*(
     let wTmp = newWideCString(tmpPath)
     let wDst = newWideCString(finalPath)
     if winMoveFileExW(wTmp, wDst, MoveFileReplaceExisting or MoveFileWriteThrough) == 0:
-      return err("cannot atomically replace `" & finalPath & "` from `" & tmpPath & "`")
+      return err(cowErr(cowIo, "cannot atomically replace `" & finalPath & "` from `" & tmpPath & "`"))
     ok()
   else:
     if cRename(tmpPath.cstring, finalPath.cstring) != 0:
-      return err("cannot atomically rename `" & tmpPath & "` to `" & finalPath & "` (errno=" & $errno & ")")
+      return err(cowErr(cowIo, "cannot atomically rename `" & tmpPath & "` to `" & finalPath & "` (errno=" & $errno & ")"))
     if sync:
       return fsyncDir(parentDir(finalPath))
     ok()
 
 proc truncateFileInPlace*(
     path: string, validBytes: int64, sync = true
-): Result[void, string] =
+): Result[void, CowError] =
   ## Shrinks `path` to `validBytes` in place via `ftruncate` (never zeroes the
   ## intact prefix `0 ..< validBytes`).
   when defined(posix):
     let fd = posix.open(path.cstring, O_RDWR)
     if fd < 0:
-      return err("cannot open `" & path & "` for truncate (errno=" & $errno & ")")
+      return err(cowErr(cowCorrupt, "cannot open `" & path & "` for truncate (errno=" & $errno & ")"))
     defer:
       discard posix.close(fd)
     while true:
@@ -237,11 +238,11 @@ proc truncateFileInPlace*(
       let e = errno
       if e == EINTR:
         continue
-      return err("ftruncate failed on `" & path & "` (errno=" & $e & ")")
+      return err(cowErr(cowCorrupt, "ftruncate failed on `" & path & "` (errno=" & $e & ")"))
     if sync:
       let sr = fsyncFd(fd)
       if sr.isErr:
-        return err("fsync after ftruncate failed on `" & path & "`: " & sr.error)
+        return err(cowErr(cowCorrupt, "fsync after ftruncate failed on `" & path & "`: " & $sr.error))
     ok()
   else:
     # Non-POSIX fallback: atomic write of intact prefix to `.tmp` + replace.
@@ -253,7 +254,7 @@ proc truncateFileInPlace*(
       buf.setLen(int(validBytes))
     atomicWriteFile(path & ".trunc.tmp", path, buf, sync = sync)
 
-proc unlinkFileSafe*(path: string, syncDir = false): Result[void, string] =
+proc unlinkFileSafe*(path: string, syncDir = false): Result[void, CowError] =
   try:
     if fileExists(path):
       removeFile(path)
@@ -261,4 +262,4 @@ proc unlinkFileSafe*(path: string, syncDir = false): Result[void, string] =
         return fsyncDir(parentDir(path))
     ok()
   except CatchableError as e:
-    err("cannot remove `" & path & "`: " & e.msg)
+    err(cowErr(cowIo, "cannot remove `" & path & "`: " & e.msg))

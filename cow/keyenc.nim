@@ -244,18 +244,18 @@ func readRemaining*(d: var KeyDecoder): string =
   result = d.src[d.pos .. ^1]
   d.pos = d.src.len
 
-func skipRaw*(d: var KeyDecoder, expected: string): Result[void, string] =
+func skipRaw*(d: var KeyDecoder, expected: string): Result[void, CowError] =
   if d.remaining() < expected.len:
-    return err("key shorter than expected prefix")
+    return err(cowErr(cowCodec, "key shorter than expected prefix"))
   for i in 0 ..< expected.len:
     if d.src[d.pos + i] != expected[i]:
-      return err("key prefix mismatch")
+      return err(cowErr(cowCodec, "key prefix mismatch"))
   d.pos += expected.len
   ok()
 
-func readBool*(d: var KeyDecoder): Result[bool, string] =
+func readBool*(d: var KeyDecoder): Result[bool, CowError] =
   if d.remaining() < 1:
-    return err("truncated bool in key")
+    return err(cowErr(cowCodec, "truncated bool in key"))
   let b = byte(d.src[d.pos])
   inc d.pos
   if b == 0x00'u8:
@@ -263,24 +263,24 @@ func readBool*(d: var KeyDecoder): Result[bool, string] =
   elif b == 0x01'u8:
     ok(true)
   else:
-    err("invalid bool byte in key")
+    err(cowErr(cowCodec, "invalid bool byte in key"))
 
-func readU8*(d: var KeyDecoder): Result[uint8, string] =
+func readU8*(d: var KeyDecoder): Result[uint8, CowError] =
   if d.remaining() < 1:
-    return err("truncated u8 in key")
+    return err(cowErr(cowCodec, "truncated u8 in key"))
   result = ok(uint8(d.src[d.pos]))
   inc d.pos
 
-func readU16*(d: var KeyDecoder): Result[uint16, string] =
+func readU16*(d: var KeyDecoder): Result[uint16, CowError] =
   if d.remaining() < 2:
-    return err("truncated u16 in key")
+    return err(cowErr(cowCodec, "truncated u16 in key"))
   let v = (uint16(byte(d.src[d.pos])) shl 8) or uint16(byte(d.src[d.pos + 1]))
   d.pos += 2
   ok(v)
 
-func readU32*(d: var KeyDecoder): Result[uint32, string] =
+func readU32*(d: var KeyDecoder): Result[uint32, CowError] =
   if d.remaining() < 4:
-    return err("truncated u32 in key")
+    return err(cowErr(cowCodec, "truncated u32 in key"))
   let v =
     (uint32(byte(d.src[d.pos])) shl 24) or
     (uint32(byte(d.src[d.pos + 1])) shl 16) or
@@ -289,68 +289,68 @@ func readU32*(d: var KeyDecoder): Result[uint32, string] =
   d.pos += 4
   ok(v)
 
-func readU64*(d: var KeyDecoder): Result[uint64, string] =
+func readU64*(d: var KeyDecoder): Result[uint64, CowError] =
   if d.remaining() < 8:
-    return err("truncated u64 in key")
+    return err(cowErr(cowCodec, "truncated u64 in key"))
   var v = 0'u64
   for i in 0 ..< 8:
     v = (v shl 8) or uint64(byte(d.src[d.pos + i]))
   d.pos += 8
   ok(v)
 
-func readDescU64*(d: var KeyDecoder): Result[uint64, string] =
+func readDescU64*(d: var KeyDecoder): Result[uint64, CowError] =
   let r = d.readU64()
   if r.isErr:
     return err(r.error)
   ok(not r.value)
 
-func readI32*(d: var KeyDecoder): Result[int32, string] =
+func readI32*(d: var KeyDecoder): Result[int32, CowError] =
   let r = d.readU32()
   if r.isErr:
     return err(r.error)
   ok(cast[int32](r.value xor 0x8000_0000'u32))
 
-func readI64*(d: var KeyDecoder): Result[int64, string] =
+func readI64*(d: var KeyDecoder): Result[int64, CowError] =
   let r = d.readU64()
   if r.isErr:
     return err(r.error)
   ok(cast[int64](r.value xor 0x8000_0000_0000_0000'u64))
 
-func readDescI64*(d: var KeyDecoder): Result[int64, string] =
+func readDescI64*(d: var KeyDecoder): Result[int64, CowError] =
   let r = d.readU64()
   if r.isErr:
     return err(r.error)
   ok(cast[int64]((not r.value) xor 0x8000_0000_0000_0000'u64))
 
-func readF64*(d: var KeyDecoder): Result[float64, string] =
+func readF64*(d: var KeyDecoder): Result[float64, CowError] =
   let r = d.readU64()
   if r.isErr:
     return err(r.error)
   ok(sortableU64ToFloat64(r.value))
 
-func readDescF64*(d: var KeyDecoder): Result[float64, string] =
+func readDescF64*(d: var KeyDecoder): Result[float64, CowError] =
   let r = d.readU64()
   if r.isErr:
     return err(r.error)
   ok(sortableU64ToFloat64(not r.value))
 
-func readFixed*(d: var KeyDecoder, n: int): Result[seq[byte], string] =
+func readFixed*(d: var KeyDecoder, n: int): Result[seq[byte], CowError] =
   if n < 0 or d.remaining() < n:
-    return err("truncated fixed bytes in key")
+    return err(cowErr(cowCodec, "truncated fixed bytes in key"))
   var outBytes = newSeq[byte](n)
   if n > 0:
     copyMem(addr outBytes[0], unsafeAddr d.src[d.pos], n)
   d.pos += n
   ok(outBytes)
 
-func readString*(d: var KeyDecoder): Result[string, string] =
+func readString*(d: var KeyDecoder): Result[string, CowError] =
   var outStr = newStringOfCap(16)
   while d.pos < d.src.len:
     let ch = d.src[d.pos]
     inc d.pos
     if ch == '\x00':
       if d.pos >= d.src.len:
-        return err("unterminated escaped string in key")
+        return err(cowErr(cowCodec, "unterminated escaped string in key"))
       let nextCh = d.src[d.pos]
       inc d.pos
       if nextCh == '\x00':
@@ -358,25 +358,25 @@ func readString*(d: var KeyDecoder): Result[string, string] =
       elif nextCh == '\x01':
         outStr.add('\x00')
       else:
-        return err("invalid escape byte in key")
+        return err(cowErr(cowCodec, "invalid escape byte in key"))
     else:
       outStr.add(ch)
-  err("unterminated string in key")
+  err(cowErr(cowCodec, "unterminated string in key"))
 
-func readBytes*(d: var KeyDecoder): Result[seq[byte], string] =
+func readBytes*(d: var KeyDecoder): Result[seq[byte], CowError] =
   let sr = d.readString()
   if sr.isErr:
     return err(sr.error)
-  ok(toBytes(sr.value))
+  ok(cowBytes(sr.value))
 
-func readDescString*(d: var KeyDecoder): Result[string, string] =
+func readDescString*(d: var KeyDecoder): Result[string, CowError] =
   var outStr = newStringOfCap(16)
   while d.pos < d.src.len:
     let b = byte(d.src[d.pos])
     inc d.pos
     if b == 0xFF'u8:
       if d.pos >= d.src.len:
-        return err("unterminated descending string in key")
+        return err(cowErr(cowCodec, "unterminated descending string in key"))
       let nextB = byte(d.src[d.pos])
       inc d.pos
       if nextB == 0xFF'u8:
@@ -384,13 +384,13 @@ func readDescString*(d: var KeyDecoder): Result[string, string] =
       elif nextB == 0xFE'u8:
         outStr.add('\x00')
       else:
-        return err("invalid descending escape byte in key")
+        return err(cowErr(cowCodec, "invalid descending escape byte in key"))
     else:
       outStr.add(char(not b))
-  err("unterminated descending string in key")
+  err(cowErr(cowCodec, "unterminated descending string in key"))
 
-func readDescBytes*(d: var KeyDecoder): Result[seq[byte], string] =
+func readDescBytes*(d: var KeyDecoder): Result[seq[byte], CowError] =
   let sr = d.readDescString()
   if sr.isErr:
     return err(sr.error)
-  ok(toBytes(sr.value))
+  ok(cowBytes(sr.value))

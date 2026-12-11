@@ -37,10 +37,10 @@ proc encodePeer(p: PeerRec): seq[byte] {.gcsafe, raises: [].} =
   e.addU32(uint32(p.tags.len))
   for t in p.tags:
     e.addString(t)
-  toBytes(e.toKey())
+  cowBytes(e.toKey())
 
-proc decodePeer(data: openArray[byte]): Result[PeerRec, string] {.gcsafe, raises: [].} =
-  var d = newKeyDecoder(fromBytes(data))
+proc decodePeer(data: openArray[byte]): Result[PeerRec, CowError] {.gcsafe, raises: [].} =
+  var d = newKeyDecoder(cowString(data))
   let region = d.readString().valueOr: return err(error)
   let status = d.readString().valueOr: return err(error)
   let score = d.readI64().valueOr: return err(error)
@@ -251,7 +251,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     let vol = openVolume(dir = "").get()
     defer: vol.close()
     for i in 0 ..< 40:
-      discard vol.put("item/" & align($i, 3, '0'), toBytes("v" & $i)).get()
+      discard vol.put("item/" & align($i, 3, '0'), cowBytes("v" & $i)).get()
 
     let snap = vol.snapshot().get()
     let cAt = vol.openCursorAt(
@@ -301,7 +301,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
 
     # Safety: closing volume while a cursor is open must never UAF!
     let vol2 = openVolume(dir = "").get()
-    discard vol2.put("a", toBytes("1")).get()
+    discard vol2.put("a", cowBytes("1")).get()
     let cDangle = vol2.openCursor().get()
     vol2.close()
     check cDangle.valid() # frozen BTree still safe in RAM
@@ -539,7 +539,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
         # Localized topics per segment-band so selective queries prune heavily
         let topic = "topic_" & $(s * 3 + (j mod 3))
         let sender = "sender_" & $((s * 7 + j) mod 500)
-        let payload = toBytes($ts & "|" & topic & "|" & sender)
+        let payload = cowBytes($ts & "|" & topic & "|" & sender)
         discard store.append(segId, payload).get()
         zm.observeRecord()
         zm.observeInt(ts)
@@ -669,7 +669,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
 
     # Bounded scanBetween / countBetween / openBetweenCursor
     for k in ["a", "b", "c", "d", "e"]:
-      discard vol.put("rng/" & k, toBytes(k)).get()
+      discard vol.put("rng/" & k, cowBytes(k)).get()
     let between = vol.scanBetween("rng/b", "rng/e").get()
     check between.mapIt(it.key) == @["rng/b", "rng/c", "rng/d"]
     check vol.countBetween("rng/b", "rng/e").get() == 3

@@ -59,7 +59,7 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
     let corrupted = vol.readString(h)
     check:
       corrupted.isErr
-      "bit-rot" in corrupted.error
+      "bit-rot" in $corrupted.error
       vol.stats().bitRotDetected == 1'u64
 
   test "maxBytes enforces ENOSPC without corrupting live state or leaking partial batches":
@@ -70,7 +70,7 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
     let tooBig = vol.put("b", "012345678901234567890") # 21 bytes -> 37 > 32
     check:
       tooBig.isErr
-      "ENOSPC" in tooBig.error
+      "ENOSPC" in $tooBig.error
       not vol.exists("b")
       vol.stats().liveBytes == 16'u64
 
@@ -81,7 +81,7 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
     let bRes = vol.commit(batch)
     check:
       bRes.isErr
-      "ENOSPC" in bRes.error
+      "ENOSPC" in $bRes.error
       not vol.exists("b")
       not vol.exists("c")
 

@@ -35,7 +35,7 @@ suite "nim-cow adversarial systems hardening":
     let v2Res = openVolume(dir = dir)
     check:
       v2Res.isErr
-      "already locked" in v2Res.error
+      "already locked" in $v2Res.error
 
     v1.close()
     let v3Res = openVolume(dir = dir)
@@ -54,7 +54,7 @@ suite "nim-cow adversarial systems hardening":
     let s2Res = openSegmentStore(dir = dir)
     check:
       s2Res.isErr
-      "already locked" in s2Res.error
+      "already locked" in $s2Res.error
 
     s1.close()
     let s3Res = openSegmentStore(dir = dir)
@@ -92,7 +92,7 @@ suite "nim-cow adversarial systems hardening":
     let badOpen = openVolume(dir = dir)
     check:
       badOpen.isErr
-      "middle of WAL" in badOpen.error
+      "middle of WAL" in $badOpen.error
 
     # Explicit opt-in recovery truncates cleanly back to frame #1.
     let recVol = openVolume(dir = dir, allowTruncateCorruptMidWal = true).get()
@@ -109,7 +109,7 @@ suite "nim-cow adversarial systems hardening":
 
     let h = v.put("k", "0123456789").get() # 10 bytes
     # Growing to 25 bytes exceeds 20-byte quota -> MUST fail cleanly!
-    let pRes = v.patch("k", 5, toBytes("abcdefghijklmnopqrst"))
+    let pRes = v.patch("k", 5, cowBytes("abcdefghijklmnopqrst"))
     check pRes.isErr
     check v.readString(h).get() == "0123456789"
     check v.stats().bitRotDetected == 0'u64
@@ -151,40 +151,40 @@ suite "nim-cow adversarial systems hardening":
           removeDir(dir)
 
       let s = openSegmentStore(dir = dir).get()
-      let loc1 = s.append(1'u64, toBytes("hello-world"), sync = true).get()
-      let loc2 = s.append(1'u64, toBytes("second-rec"), sync = false).get()
+      let loc1 = s.append(1'u64, cowBytes("hello-world"), sync = true).get()
+      let loc2 = s.append(1'u64, cowBytes("second-rec"), sync = false).get()
       check:
-        s.read(loc1).get() == toBytes("hello-world")
-        s.read(loc2).get() == toBytes("second-rec")
+        s.read(loc1).get() == cowBytes("hello-world")
+        s.read(loc2).get() == cowBytes("second-rec")
         s.totalBytes() == s.segmentBytes(1'u64)
         s.totalBytes() > 0'u64
 
-      let idxPayload = toBytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+      let idxPayload = cowBytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
       check s.sealIndex(1'u64, idxPayload, sync = true).isOk
       let totalWithIdx = s.totalBytes()
       check totalWithIdx > uint64(idxPayload.len)
 
       # Targeted preadIndexBody reads exact sub-range without full index decode
-      check s.preadIndexBody(1'u64, 10'i64, 6).get() == toBytes("ABCDEF")
-      check s.preadIndexBody(1'u64, 30'i64, 100).get() == toBytes("UVWXYZ")
+      check s.preadIndexBody(1'u64, 10'i64, 6).get() == cowBytes("ABCDEF")
+      check s.preadIndexBody(1'u64, 30'i64, 100).get() == cowBytes("UVWXYZ")
 
       # Atomic metadata manifest survives reopen and rejects corruption
       check not s.hasMeta("manifest")
-      check s.writeMeta("manifest", toBytes("gen=1;segs=1"), sync = true).isOk
+      check s.writeMeta("manifest", cowBytes("gen=1;segs=1"), sync = true).isOk
       check s.hasMeta("manifest")
-      check s.readMeta("manifest").get() == toBytes("gen=1;segs=1")
+      check s.readMeta("manifest").get() == cowBytes("gen=1;segs=1")
 
       # Overwrite manifest atomically
-      check s.writeMeta("manifest", toBytes("gen=2;segs=1,2"), sync = true).isOk
-      check s.readMeta("manifest").get() == toBytes("gen=2;segs=1,2")
+      check s.writeMeta("manifest", cowBytes("gen=2;segs=1,2"), sync = true).isOk
+      check s.readMeta("manifest").get() == cowBytes("gen=2;segs=1,2")
 
       if dir.len > 0:
         s.close()
         let s2 = openSegmentStore(dir = dir).get()
         check:
           s2.totalBytes() == totalWithIdx
-          s2.readMeta("manifest").get() == toBytes("gen=2;segs=1,2")
-          s2.preadIndexBody(1'u64, 10'i64, 6).get() == toBytes("ABCDEF")
+          s2.readMeta("manifest").get() == cowBytes("gen=2;segs=1,2")
+          s2.preadIndexBody(1'u64, 10'i64, 6).get() == cowBytes("ABCDEF")
         check s2.dropSegment(1'u64, syncDir = true).isOk
         check s2.totalBytes() == 0'u64
         s2.close()

@@ -13,7 +13,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
   test "BlockRef and SnapId are compact copyable binary POD structs":
     check:
       supportsCopyMem(BlockRef)
-      sizeof(BlockRef) == 20
+      sizeof(BlockRef) == 24
       supportsCopyMem(SnapId)
       sizeof(SnapId) == 16
 
@@ -61,7 +61,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
 
     let h0 = vol.put(1'u64, "aaaaaaaaaa").get()
     # Unshared -> patch mutates IN PLACE (zero allocation, same slot & gen)!
-    let h1 = vol.patch(1'u64, 2, toBytes("BB")).get()
+    let h1 = vol.patch(1'u64, 2, cowBytes("BB")).get()
     check:
       h1.slot == h0.slot
       h1.gen == h0.gen
@@ -71,7 +71,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
 
     # Take an MVCC snapshot -> block is now shared!
     let snap = vol.snapshot().get()
-    let h2 = vol.patch(1'u64, 4, toBytes("CCC")).get()
+    let h2 = vol.patch(1'u64, 4, cowBytes("CCC")).get()
     check:
       h2.slot != h1.slot # Copy-on-Write allocated a new block!
       vol.stats().cowCopies == 1
@@ -93,7 +93,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
       vol.stats().liveBlocks == 0
       vol.stats().liveBytes == 0'u64
       vol.readBytes(snapH).isErr
-      "stale block handle" in vol.readBytes(snapH).error
+      "stale block handle" in $vol.readBytes(snapH).error
 
   test "O(1) reflink clone shares physical block until mutated":
     let vol = openVolume().get()
@@ -107,7 +107,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
       vol.stats().liveBlocks == 1 # Physical block shared zero-copy!
 
     # Patching `copy` triggers CoW, leaving `orig` completely untouched!
-    let patched = vol.patch("copy", 0, toBytes("XXXX")).get()
+    let patched = vol.patch("copy", 0, cowBytes("XXXX")).get()
     check:
       patched.slot != src.slot
       vol.stats().liveBlocks == 2
@@ -146,19 +146,19 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     defer: vol.close()
 
     # Create-if-absent (expectedVersion = 0)
-    let m1 = vol.putIfVersion(10'u64, 0'u64, toBytes("v1")).get()
+    let m1 = vol.putIfVersion(10'u64, 0'u64, cowBytes("v1")).get()
     check m1.version == 1'u64
     # Conflicting CAS fails cleanly!
-    let bad = vol.putIfVersion(10'u64, 0'u64, toBytes("v1-race"))
-    check bad.isErr and "version conflict" in bad.error
+    let bad = vol.putIfVersion(10'u64, 0'u64, cowBytes("v1-race"))
+    check bad.isErr and "version conflict" in $bad.error
     # Matching CAS advances version!
-    let m2 = vol.putIfVersion(10'u64, 1'u64, toBytes("v2")).get()
+    let m2 = vol.putIfVersion(10'u64, 1'u64, cowBytes("v2")).get()
     check m2.version == 2'u64
 
     var batch: WriteBatch
     batch.put("k1", "one")
     batch.put("k2", "two")
-    batch.patch("k1", 0, toBytes("O"))
+    batch.patch("k1", 0, cowBytes("O"))
     batch.del(10'u64)
     check vol.commit(batch, flushNow = true).isOk
     check:

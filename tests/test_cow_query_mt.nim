@@ -16,10 +16,10 @@ proc encItem(x: Item): seq[byte] {.gcsafe, raises: [].} =
   e.addString(x.bucket)
   e.addString(x.parity)
   e.addI64(x.seqNo)
-  toBytes(e.toKey())
+  cowBytes(e.toKey())
 
-proc decItem(data: openArray[byte]): Result[Item, string] {.gcsafe, raises: [].} =
-  var d = newKeyDecoder(fromBytes(data))
+proc decItem(data: openArray[byte]): Result[Item, CowError] {.gcsafe, raises: [].} =
+  var d = newKeyDecoder(cowString(data))
   let b = d.readString().valueOr: return err(error)
   let p = d.readString().valueOr: return err(error)
   let s = d.readI64().valueOr: return err(error)
