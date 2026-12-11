@@ -246,38 +246,55 @@ proc mapRecordReadErr(pk: string, e: CowError): CowError {.inline.} =
   else:
     e
 
-proc shadowBuildAndSwapIndexLocked[T](
+proc maxExistingIndexGenLocked[T](col: Collection[T]): uint64 =
+  ## Scans index prefixes under `col.idxBasePrefix` in O(K log N) (skipping
+  ## each `(name, gen)` subtree via `prefixStop`) and returns the highest
+  ## observed generation number, or `0` if none exist.
+  let cRes = col.vol.openPrefixCursor(col.idxBasePrefix)
+  if cRes.isErr:
+    return 0'u64
+  let cur = cRes.value
+  defer:
+    cur.close()
+  var maxGen = 0'u64
+  while cur.valid():
+    let k = cur.key()
+    var dec = newKeyDecoder(k, offset = col.idxBasePrefix.len)
+    let nameRes = dec.readString()
+    if nameRes.isOk:
+      let genRes = dec.readU64()
+      if genRes.isOk:
+        if genRes.value > maxGen:
+          maxGen = genRes.value
+        let pref = indexGenPrefix(col.idxBasePrefix, nameRes.value, genRes.value)
+        let (hasStop, stopKey) = prefixStop(pref)
+        if hasStop:
+          if not cur.seek(stopKey):
+            break
+          continue
+        else:
+          break
+    discard cur.next()
+  maxGen
+
+proc buildShadowIndexLocked[T](
     col: Collection[T],
     idxPos: int,
-    cat: var IndexCatalog,
+    newGen: uint64,
     flushNow: bool,
     sync: bool,
 ): Result[int, CowError] =
-  ## Crash-atomic shadow-generation rebuild while holding `col.writeLock[]`:
-  ## 1. Validates `flushNow` against `vol.tracksWal` BEFORE writing anything.
-  ## 2. Allocates a fresh shadow generation `newGen = cat.nextGen + 1` (clearing
-  ##    any leftover keys from a previously crashed build at that same `newGen`,
-  ##    without ever touching the currently active generation!).
-  ## 3. Streams primary records over an O(1) MVCC snapshot into `shadowPrefix`
-  ##    in bounded `RebuildBatchSize` chunks.
-  ## 4. In ONE final atomic `WriteBatch`, commits the final shadow chunk,
-  ##    updates the persisted catalog to `newGen`, and deletes `oldPrefix`!
+  ## Streams all primary records into a fresh shadow generation `newGen` in
+  ## bounded `RebuildBatchSize` chunks WITHOUT modifying `catalogKey` or any
+  ## active index generation. On error or power loss, existing indexes stay intact.
   if flushNow and not col.vol.tracksWal():
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
 
   let def = col.indexes[idxPos]
-  let existingPos = findCatEntry(cat, def.name)
-  let hasOld = existingPos >= 0
-  let oldGen = if hasOld: cat.entries[existingPos].gen else: 0'u64
-
-  var maxUsedGen = cat.nextGen
-  if oldGen > maxUsedGen:
-    maxUsedGen = oldGen
-  let newGen = maxUsedGen + 1'u64
   let shadowPref = indexGenPrefix(col.idxBasePrefix, def.name, newGen)
 
-  # Scrub any orphan keys left at `shadowPref` from a previously crashed rebuild
-  # (never touches the active `oldGen` prefix!).
+  # Scrub any orphan keys left at `shadowPref` from a previously crashed build
+  # (never touches any active generation prefix!).
   var scrubBatch: WriteBatch
   scrubBatch.delPrefix(shadowPref)
   let sr0 = col.vol.commit(scrubBatch, flushNow = false, sync = sync)
@@ -305,7 +322,7 @@ proc shadowBuildAndSwapIndexLocked[T](
           "rebuildIndex failed decoding `" & pk & "`: " & $e,
         )
       )
-    var seen = initHashSet[string]()
+    var seen = sets.initHashSet[string]()
     for rawVal in def.extract(recRes.value):
       let ik = buildIndexKey(shadowPref, rawVal, pk)
       if not sets.contains(seen, ik):
@@ -321,7 +338,39 @@ proc shadowBuildAndSwapIndexLocked[T](
       pendingRecs = 0
     discard cur.next()
 
-  # Prepare updated catalog and swap atomically in the FINAL WriteBatch!
+  if batch.ops.len > 0:
+    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    if cr.isErr:
+      return err(cr.error)
+  ok(countWritten)
+
+proc shadowBuildAndSwapIndexLocked[T](
+    col: Collection[T],
+    idxPos: int,
+    cat: var IndexCatalog,
+    flushNow: bool,
+    sync: bool,
+): Result[int, CowError] =
+  ## Crash-atomic shadow-generation rebuild for one index while holding `col.writeLock[]`:
+  ## builds `newGen` completely before swapping `catalogKey` and deleting `oldGen`
+  ## in one final atomic `WriteBatch`.
+  if flushNow and not col.vol.tracksWal():
+    return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
+
+  let def = col.indexes[idxPos]
+  let existingPos = findCatEntry(cat, def.name)
+  let hasOld = existingPos >= 0
+  let oldGen = if hasOld: cat.entries[existingPos].gen else: 0'u64
+
+  var maxUsedGen = cat.nextGen
+  if oldGen > maxUsedGen:
+    maxUsedGen = oldGen
+  let newGen = maxUsedGen + 1'u64
+
+  let builtRes = col.buildShadowIndexLocked(idxPos, newGen, flushNow = flushNow, sync = sync)
+  if builtRes.isErr:
+    return err(builtRes.error)
+
   var nextCat = cat
   nextCat.formatVer = CatalogFormatVersion
   nextCat.nextGen = newGen
@@ -332,18 +381,19 @@ proc shadowBuildAndSwapIndexLocked[T](
     nextCat.entries.add(CatalogEntry(name: def.name, version: def.version, gen: newGen))
     sortCatalogEntries(nextCat.entries)
 
-  batch.put(col.catalogKey, cowEncode(nextCat))
+  var swapBatch: WriteBatch
+  swapBatch.put(col.catalogKey, cowEncode(nextCat))
   if hasOld and oldGen != newGen:
-    batch.delPrefix(indexGenPrefix(col.idxBasePrefix, def.name, oldGen))
-  let finRes = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    swapBatch.delPrefix(indexGenPrefix(col.idxBasePrefix, def.name, oldGen))
+  let finRes = col.vol.commit(swapBatch, flushNow = flushNow, sync = sync)
   if finRes.isErr:
     return err(finRes.error)
   cat = nextCat
-  ok(countWritten)
+  ok(builtRes.value)
 
 proc cleanupOrphanGenerationsLocked[T](col: Collection[T], cat: IndexCatalog) =
-  ## Best-effort removal of any stale shadow-generation keys left by a previous
-  ## crashed rebuild that do not match the active generation in `cat`.
+  ## O(K log N) best-effort removal of stale shadow-generation subtrees and stray
+  ## keys under `col.idxBasePrefix` that do not match the active generations in `cat`.
   var activePrefs = newSeqOfCap[string](cat.entries.len)
   for e in cat.entries:
     activePrefs.add(indexGenPrefix(col.idxBasePrefix, e.name, e.gen))
@@ -354,33 +404,44 @@ proc cleanupOrphanGenerationsLocked[T](col: Collection[T], cat: IndexCatalog) =
   defer:
     cur.close()
   var orphanPrefixes = sets.initHashSet[string]()
+  var orphanKeys: seq[string]
   while cur.valid():
     let k = cur.key()
-    var matched = false
+    var matchedPref = ""
     for p in activePrefs:
       if k.len >= p.len and k[0 ..< p.len] == p:
-        matched = true
+        matchedPref = p
         break
-    if not matched:
-      var dec = newKeyDecoder(k, offset = col.idxBasePrefix.len)
-      let nameRes = dec.readString()
-      if nameRes.isOk:
-        let genRes = dec.readU64()
-        if genRes.isOk:
-          let pref = indexGenPrefix(col.idxBasePrefix, nameRes.value, genRes.value)
-          sets.incl(orphanPrefixes, pref)
-          let (hasStop, stopKey) = prefixStop(pref)
-          if hasStop:
-            if not cur.seek(stopKey):
-              break
-            continue
-          else:
+    if matchedPref.len > 0:
+      let (hasStop, stopKey) = prefixStop(matchedPref)
+      if hasStop:
+        if not cur.seek(stopKey):
+          break
+        continue
+      else:
+        break
+    var dec = newKeyDecoder(k, offset = col.idxBasePrefix.len)
+    let nameRes = dec.readString()
+    if nameRes.isOk:
+      let genRes = dec.readU64()
+      if genRes.isOk:
+        let pref = indexGenPrefix(col.idxBasePrefix, nameRes.value, genRes.value)
+        sets.incl(orphanPrefixes, pref)
+        let (hasStop, stopKey) = prefixStop(pref)
+        if hasStop:
+          if not cur.seek(stopKey):
             break
+          continue
+        else:
+          break
+    orphanKeys.add(k)
     discard cur.next()
-  if orphanPrefixes.len > 0:
+  if orphanPrefixes.len > 0 or orphanKeys.len > 0:
     var batch: WriteBatch
     for p in sets.items(orphanPrefixes):
       batch.delPrefix(p)
+    for k in orphanKeys:
+      batch.del(k)
     discard col.vol.commit(batch, flushNow = false, sync = false)
 
 proc openCollectionInternal[T](
@@ -453,7 +514,10 @@ proc openCollectionInternal[T](
             "pass autoSyncIndexes = true to build declared indexes",
           )
         )
-      var cat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: 0'u64)
+      var cat = IndexCatalog(
+        formatVer: CatalogFormatVersion,
+        nextGen: col.maxExistingIndexGenLocked(),
+      )
       if recCountRes.value == 0:
         for d in defs:
           inc cat.nextGen
@@ -463,14 +527,19 @@ proc openCollectionInternal[T](
         if pr.isErr:
           return err(pr.error)
       else:
-        # Build each index atomically and update catalog per index!
-        let pr0 = vol.put(catalogKey, cowEncode(cat))
-        if pr0.isErr:
-          return err(pr0.error)
-        for i in 0 ..< col.indexes.len:
-          let rr = col.shadowBuildAndSwapIndexLocked(i, cat, flushNow = false, sync = true)
+        # Build all shadow generations FIRST; only write catalog once ALL succeed!
+        for i, d in col.indexes:
+          inc cat.nextGen
+          let newGen = cat.nextGen
+          let rr = col.buildShadowIndexLocked(i, newGen, flushNow = false, sync = true)
           if rr.isErr:
             return err(rr.error)
+          cat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: newGen))
+        sortCatalogEntries(cat.entries)
+        let pr = vol.put(catalogKey, cowEncode(cat))
+        if pr.isErr:
+          return err(pr.error)
+      col.cleanupOrphanGenerationsLocked(cat)
     else:
       let catRes = decodeCatalogBytes(rawCatRes.value)
       var cat: IndexCatalog
@@ -478,15 +547,11 @@ proc openCollectionInternal[T](
       if catRes.isErr:
         if not autoSyncIndexes:
           return err(catRes.error)
-        # Auto-repair corrupted catalog by scrubbing idxBase and rebuilding all declared indexes!
         needsFullRebuild = true
-        var clearAll: WriteBatch
-        clearAll.delPrefix(idxBase)
-        cat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: 0'u64)
-        clearAll.put(catalogKey, cowEncode(cat))
-        let cr = vol.commit(clearAll, flushNow = false, sync = true)
-        if cr.isErr:
-          return err(cr.error)
+        cat = IndexCatalog(
+          formatVer: CatalogFormatVersion,
+          nextGen: col.maxExistingIndexGenLocked(),
+        )
       else:
         cat = catRes.value
 
@@ -506,30 +571,40 @@ proc openCollectionInternal[T](
               "(pass autoSyncIndexes = true to migrate)",
             )
           )
-        # 1. Atomically drop removed indexes AND remove them from the catalog in ONE batch!
-        var keptEntries: seq[CatalogEntry]
-        var dropBatch: WriteBatch
+        # All-or-nothing migration:
+        # 1. Build ALL added / version-bumped / repaired indexes into fresh shadow
+        #    generations FIRST without touching `catalogKey` or deleting ANY old index!
+        var nextGen = max(cat.nextGen, col.maxExistingIndexGenLocked())
+        var finalCat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: nextGen)
+        var oldPrefixesToDrop: seq[string]
+        for i, d in col.indexes:
+          let pos = if needsFullRebuild: -1 else: findCatEntry(cat, d.name)
+          if pos >= 0 and cat.entries[pos].version == d.version:
+            finalCat.entries.add(cat.entries[pos])
+          else:
+            inc nextGen
+            let rr = col.buildShadowIndexLocked(i, nextGen, flushNow = false, sync = true)
+            if rr.isErr:
+              # Catalog and all old indexes remain 100% untouched for clean rollback!
+              return err(rr.error)
+            finalCat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: nextGen))
+            if pos >= 0:
+              oldPrefixesToDrop.add(indexGenPrefix(idxBase, d.name, cat.entries[pos].gen))
+        finalCat.nextGen = nextGen
+        sortCatalogEntries(finalCat.entries)
+
+        # 2. Atomically publish `finalCat` AND drop all removed/replaced indexes in ONE WriteBatch!
+        var swapBatch: WriteBatch
+        swapBatch.put(catalogKey, cowEncode(finalCat))
         for e in cat.entries:
           if e.name notin wantMap:
-            dropBatch.delPrefix(idxBase & encodeString(e.name))
-          else:
-            keptEntries.add(e)
-        if dropBatch.ops.len > 0:
-          cat.entries = keptEntries
-          sortCatalogEntries(cat.entries)
-          dropBatch.put(catalogKey, cowEncode(cat))
-          let dr = vol.commit(dropBatch, flushNow = false, sync = true)
-          if dr.isErr:
-            return err(dr.error)
-
-        # 2. Build added or version-bumped indexes into shadow generations, swapping
-        #    the catalog atomically at the end of each index!
-        for i, d in col.indexes:
-          let pos = findCatEntry(cat, d.name)
-          if pos < 0 or cat.entries[pos].version != d.version:
-            let rr = col.shadowBuildAndSwapIndexLocked(i, cat, flushNow = false, sync = true)
-            if rr.isErr:
-              return err(rr.error)
+            swapBatch.delPrefix(idxBase & encodeString(e.name))
+        for p in oldPrefixesToDrop:
+          swapBatch.delPrefix(p)
+        let dr = vol.commit(swapBatch, flushNow = false, sync = true)
+        if dr.isErr:
+          return err(dr.error)
+        cat = finalCat
       col.cleanupOrphanGenerationsLocked(cat)
   ok(col)
 
@@ -903,7 +978,8 @@ proc rebuildAllIndexes*[T](
     flushNow = false,
     sync = true,
 ): Result[int, CowError] =
-  ## Crash-atomically rebuilds every declared secondary index via shadow generations.
+  ## Crash-atomically rebuilds every declared secondary index via shadow generations,
+  ## swapping the catalog and removing all old generations in ONE final `WriteBatch`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   if flushNow and not col.vol.tracksWal():
@@ -913,13 +989,30 @@ proc rebuildAllIndexes*[T](
     let catRes = col.readLiveCatalog()
     if catRes.isErr:
       return err(catRes.error)
-    var cat = catRes.value
-    for i in 0 ..< col.indexes.len:
-      let r = col.shadowBuildAndSwapIndexLocked(i, cat, flushNow = flushNow, sync = sync)
+    let oldCat = catRes.value
+    var nextGen = max(oldCat.nextGen, col.maxExistingIndexGenLocked())
+    var nextCat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: nextGen)
+    var oldPrefs: seq[string]
+    for i, d in col.indexes:
+      inc nextGen
+      let r = col.buildShadowIndexLocked(i, nextGen, flushNow = flushNow, sync = sync)
       if r.isErr:
         return err(r.error)
       total += r.value
-    col.cleanupOrphanGenerationsLocked(cat)
+      nextCat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: nextGen))
+      let pos = findCatEntry(oldCat, d.name)
+      if pos >= 0:
+        oldPrefs.add(indexGenPrefix(col.idxBasePrefix, d.name, oldCat.entries[pos].gen))
+    nextCat.nextGen = nextGen
+    sortCatalogEntries(nextCat.entries)
+    var swapBatch: WriteBatch
+    swapBatch.put(col.catalogKey, cowEncode(nextCat))
+    for p in oldPrefs:
+      swapBatch.delPrefix(p)
+    let sr = col.vol.commit(swapBatch, flushNow = flushNow, sync = sync)
+    if sr.isErr:
+      return err(sr.error)
+    col.cleanupOrphanGenerationsLocked(nextCat)
   ok(total)
 
 # --- Snapshot-Consistent Secondary Index Queries -----------------------------
