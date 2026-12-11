@@ -235,7 +235,8 @@ suite "nim-cow adversarial systems hardening":
         gStressVolId.store(0'u32, moRelease)
 
       gStressStop.store(true, moRelease)
-      joinThreads(t1, t2)
+      joinThread(t1)
+      joinThread(t2)
       check:
         gStressHits.load(moAcquire) > 0
         gStressAttempts.load(moAcquire) > 0
