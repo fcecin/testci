@@ -365,10 +365,8 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
       # 2) Signed int64 range query on `by_seen` in [-2000, 1500)
       let gotSeen = c.queryRange(
         "by_seen",
-        startVal = encodeI64(-2000'i64),
-        stopVal = encodeI64(1500'i64),
-        hasStart = true,
-        hasStop = true,
+        encodeI64(-2000'i64),
+        encodeI64(1500'i64),
       ).get()
       var expSeen: seq[(int64, string)]
       for pk, r in expected.pairs:
@@ -425,10 +423,16 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
           @[encodeI64(p.score)],
       )
     )
-    let colUpgraded = openCollection[PeerRec](
+    # Default open rejects schema mismatch loudly until autoSyncIndexes = true!
+    let mismatchRes = openCollection[PeerRec](
       vol, "peers", encodePeer, decodePeer, upgradedIndexes
+    )
+    check mismatchRes.isErr and mismatchRes.error.kind == cowSchemaMismatch
+
+    let colUpgraded = openCollection[PeerRec](
+      vol, "peers", encodePeer, decodePeer, upgradedIndexes, autoSyncIndexes = true
     ).get()
-    check colUpgraded.queryRange("by_score").get().len == 0
+    check colUpgraded.queryRange("by_score").get().len == oracle.len
     let rebuilt = colUpgraded.rebuildIndex("by_score", flushNow = true).get()
     check rebuilt == oracle.len
     let top5 = colUpgraded.queryRange("by_score", reverse = true, limit = 5).get()
