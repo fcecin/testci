@@ -258,8 +258,6 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
       snap,
       startKey = "item/010",
       stopKey = "item/025",
-      hasStart = true,
-      hasStop = true,
       reverse = false,
     ).get()
     let cRev = vol.openPrefixCursor("item/", reverse = true).get()

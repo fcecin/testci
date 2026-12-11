@@ -101,14 +101,14 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     check leader.flush().get() == 3'u64
 
     # Stream incremental frames to follower (1..2, then 3)
-    let streamAll = leader.exportFrames(sinceSeq = 0'u64)
+    let streamAll = leader.exportFrames(sinceSeq = 0'u64).get()
     check follower.applyFrames(streamAll, stopAtSeq = 2'u64).get() == 2
     check:
       follower.readString(follower.open("acct").get()).get() == "250"
       follower.readString(follower.open("note").get()).get() == "bonus"
       follower.stats().durableFrameSeq == 2'u64
 
-    let tail = leader.exportFrames(sinceSeq = 2'u64)
+    let tail = leader.exportFrames(sinceSeq = 2'u64).get()
     check follower.applyFrames(tail).get() == 1
     check:
       follower.readString(follower.open("acct").get()).get() == "0"

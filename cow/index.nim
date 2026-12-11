@@ -339,10 +339,8 @@ proc eachByIndex*[T](
 
   let cRes = col.vol.openCursorAt(
     snap,
-    startKey = effStart,
-    stopKey = effStop,
-    hasStart = true,
-    hasStop = effHasStop,
+    startKey = Opt.some(effStart),
+    stopKey = if effHasStop: Opt.some(effStop) else: Opt.none(string),
     reverse = reverse,
   )
   if cRes.isErr:
