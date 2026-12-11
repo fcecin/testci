@@ -5,19 +5,25 @@
 ## * Primary records and all derived secondary index entries commit in ONE
 ##   atomic `WriteBatch`, serialized by a per-`(Volume, namespace)` shared lock
 ##   so multiple `Collection` handles across threads never corrupt indexes.
-## * Persists and validates an index schema catalog (`<ns>m\0`) on open,
-##   returning `cowSchemaMismatch` if declared indexes changed unless
-##   `autoSyncIndexes = true` is passed (which drops removed indexes, chunked-
-##   rebuilds added indexes, and updates the catalog).
-## * All reads (`queryExact`, `queryRange`, `queryPrefix`, `eachByIndex`,
-##   `intersect`, `eachIntersect`) run over an O(1) MVCC `SnapId` with zero
-##   write-lock contention and O(log N) seeks.
-## * Multi-column `AND` queries use ZigZag / leapfrog cursor intersection
-##   (`seek(prefix & maxPk)`), skipping non-matching entries in O(min * log max).
+## * Persists a versioned, generation-tracked index catalog (`<ns>m\0`) recording
+##   each index's `(name, version, gen)`. On open, mismatches return
+##   `cowSchemaMismatch` unless `autoSyncIndexes = true` is passed.
+## * `rebuildIndex` and `autoSyncIndexes` build new index entries into a shadow
+##   generation prefix in bounded `RebuildBatchSize = 4096` chunks and swap the
+##   catalog + drop the previous generation atomically in the final `WriteBatch`.
+##   A mid-rebuild error, `cowFull`, or abrupt power loss leaves the prior active
+##   index 100% intact with zero partial visibility to concurrent readers.
+## * All reads (`get`, `scanPrimary`, `queryExact`, `queryRange`, `queryPrefix`,
+##   `eachByIndex`, `intersect`, `eachIntersect`) run lock-free over O(1) MVCC
+##   snapshots (and `get` uses atomic single-lock `Volume.readKeyBytes` so
+##   concurrent overwrites never surface `cowStaleHandle`).
+## * Re-entrancy contract: user `extract`, `encode`, and `decode` callbacks run
+##   while the namespace write lock is held during `put`/`del`/`rebuildIndex`
+##   and MUST NOT invoke mutating methods on the same `(Volume, namespace)`.
 
 {.push raises: [].}
 
-import std/[algorithm, locks, sets]
+import std/[algorithm, locks, sets, tables]
 import results
 import ./[btree, codec, keyenc, types, volume]
 
@@ -27,17 +33,22 @@ const
   RebuildBatchSize = 4096
     ## Number of primary records processed per atomic batch during `rebuildIndex`
     ## to keep RAM bounded and well below the 4 GiB WAL frame limit.
+  CatalogFormatVersion = 1'u32
 
 type
   EncodeProc*[T] = proc(val: T): seq[byte] {.gcsafe, raises: [].}
+  EncodeResultProc*[T] = proc(val: T): Result[seq[byte], CowError] {.gcsafe, raises: [].}
   DecodeProc*[T] = proc(data: openArray[byte]): Result[T, CowError] {.gcsafe, raises: [].}
   IndexExtractProc*[T] = proc(val: T): seq[string] {.gcsafe, raises: [].}
   RecordFilterProc*[T] = proc(pk: string, val: T): bool {.gcsafe, raises: [].}
   RecordVisitProc*[T] = proc(pk: string, val: T): bool {.gcsafe, raises: [].}
 
   IndexDef*[T] = object
+    ## Secondary index declaration. Bump `version` whenever `extract` logic
+    ## changes so `openCollection` detects the schema change automatically.
     name*: string
     extract*: IndexExtractProc[T]
+    version*: uint32
 
   IndexTerm* = object
     ## Equality constraint `index == value` for ZigZag `intersect` queries.
@@ -50,26 +61,41 @@ type
     matches*: int  ## Total primary keys matching every index term (before `filter`).
     returned*: int ## Records emitted after `filter` and `limit`.
 
+  CatalogEntry = object
+    name: string
+    version: uint32
+    gen: uint64
+
+  IndexCatalog = object
+    formatVer: uint32
+    nextGen: uint64
+    entries: seq[CatalogEntry]
+
   CollectionObj[T] = object
     vol: Volume
     namespace: string
     dataPrefix: string
     idxBasePrefix: string
     catalogKey: string
+    useDefaultCodec: bool
+    maxRecordBytes: int
     encode: EncodeProc[T]
     decode: DecodeProc[T]
     indexes: seq[IndexDef[T]]
-    idxPrefixes: seq[string]
     writeLock: ptr Lock ## Owned by `VolumeState.nsLocks` (shared across handles & threads!).
 
   Collection*[T] = ref CollectionObj[T]
     ## Typed secondary-indexed collection stored under a namespace in a `Volume`.
     ## Thread-safe across multiple handles opened on the same `(Volume, namespace)`.
 
-func indexDef*[T](name: string, extract: IndexExtractProc[T]): IndexDef[T] =
+func indexDef*[T](
+    name: string, extract: IndexExtractProc[T], version: uint32 = 1'u32
+): IndexDef[T] =
   ## Declares a secondary index on a `Collection[T]`.
   ## `extract` returns 0 keys (sparse), 1 key (standard), or N keys (multi-value/tags).
-  IndexDef[T](name: name, extract: extract)
+  ## Bump `version` whenever `extract` semantics change so `openCollection`
+  ## detects the schema drift (`cowSchemaMismatch` or `autoSyncIndexes` rebuild).
+  IndexDef[T](name: name, extract: extract, version: version)
 
 func eqTerm*(index, value: string): IndexTerm {.inline.} =
   ## Constructs an exact-match term (`index == value`) for `intersect`.
@@ -84,6 +110,9 @@ func findIndex[T](col: Collection[T], idxName: string): int =
       return i
   -1
 
+func indexGenPrefix(idxBasePrefix, idxName: string, gen: uint64): string {.inline.} =
+  idxBasePrefix & encodeString(idxName) & encodeU64(gen)
+
 func buildIndexKey(idxPrefix, val, pk: string): string {.inline.} =
   idxPrefix & encodeString(val) & pk
 
@@ -94,38 +123,167 @@ func extractPkFromIndexKey(idxPrefix, fullKey: string): Result[string, CowError]
     return err(vr.error)
   ok(dec.readRemaining())
 
-proc collectIndexKeys[T](col: Collection[T], pk: string, val: T): HashSet[string] =
+func findCatEntry(cat: IndexCatalog, name: string): int =
+  for i, e in cat.entries:
+    if e.name == name:
+      return i
+  -1
+
+proc sortCatalogEntries(entries: var seq[CatalogEntry]) =
+  entries.sort(proc(a, b: CatalogEntry): int = cmp(a.name, b.name))
+
+proc decodeCatalogBytes(raw: openArray[byte]): Result[IndexCatalog, CowError] =
+  let res = cowDecode[IndexCatalog](raw)
+  if res.isErr:
+    return err(cowErr(cowCorrupt, "corrupted collection index catalog: " & $res.error))
+  let cat = res.value
+  if cat.formatVer != CatalogFormatVersion:
+    return err(cowErr(cowCorrupt, "unsupported collection index catalog version: " & $cat.formatVer))
+  ok(cat)
+
+proc readLiveCatalog[T](col: Collection[T]): Result[IndexCatalog, CowError] =
+  let rawRes = col.vol.readKeyBytes(col.catalogKey)
+  if rawRes.isErr:
+    return err(rawRes.error)
+  decodeCatalogBytes(rawRes.value)
+
+proc readCatalogAt[T](col: Collection[T], snap: SnapId): Result[IndexCatalog, CowError] =
+  let hRes = col.vol.openAt(snap, col.catalogKey)
+  if hRes.isErr:
+    if hRes.error.kind == cowNotFound:
+      return err(cowErr(cowSchemaMismatch, "collection index catalog missing in snapshot"))
+    return err(hRes.error)
+  let rawRes = col.vol.readBytes(hRes.value)
+  if rawRes.isErr:
+    return err(rawRes.error)
+  decodeCatalogBytes(rawRes.value)
+
+proc resolveActivePrefixesLocked[T](
+    col: Collection[T]
+): Result[seq[string], CowError] =
+  ## Reads the live catalog under `col.writeLock[]`, verifies every declared
+  ## index matches its stored `(name, version)`, and returns their active
+  ## generation-scoped key prefixes.
+  let catRes = col.readLiveCatalog()
+  if catRes.isErr:
+    if catRes.error.kind == cowNotFound:
+      return err(cowErr(cowSchemaMismatch, "collection index catalog missing"))
+    return err(catRes.error)
+  let cat = catRes.value
+  if cat.entries.len != col.indexes.len:
+    return err(
+      cowErr(
+        cowSchemaMismatch,
+        "collection `" & col.namespace & "` schema changed externally; reopen collection",
+      )
+    )
+  var prefs = newSeqOfCap[string](col.indexes.len)
+  for d in col.indexes:
+    let pos = findCatEntry(cat, d.name)
+    if pos < 0 or cat.entries[pos].version != d.version:
+      return err(
+        cowErr(
+          cowSchemaMismatch,
+          "collection `" & col.namespace & "` index `" & d.name & "` schema changed externally; reopen collection",
+        )
+      )
+    prefs.add(indexGenPrefix(col.idxBasePrefix, d.name, cat.entries[pos].gen))
+  ok(prefs)
+
+proc resolveIndexPrefixAt[T](
+    col: Collection[T], snap: SnapId, idxPos: int
+): Result[string, CowError] =
+  ## Resolves the active generation prefix for `col.indexes[idxPos]` inside
+  ## frozen MVCC snapshot `snap` so queries remain atomic across concurrent
+  ## shadow-generation `rebuildIndex` swaps and detect external drops/migrations.
+  let def = col.indexes[idxPos]
+  let catRes = col.readCatalogAt(snap)
+  if catRes.isErr:
+    return err(catRes.error)
+  let cat = catRes.value
+  let pos = findCatEntry(cat, def.name)
+  if pos < 0 or cat.entries[pos].version != def.version:
+    return err(
+      cowErr(
+        cowSchemaMismatch,
+        "index `" & def.name & "` was dropped or migrated by another handle; reopen collection",
+      )
+    )
+  ok(indexGenPrefix(col.idxBasePrefix, def.name, cat.entries[pos].gen))
+
+proc collectIndexKeys[T](
+    col: Collection[T], prefixes: openArray[string], pk: string, val: T
+): HashSet[string] =
   result = sets.initHashSet[string]()
   for i, d in col.indexes:
-    let pref = col.idxPrefixes[i]
+    let pref = prefixes[i]
     for rawVal in d.extract(val):
       sets.incl(result, buildIndexKey(pref, rawVal, pk))
+
+proc encodeRecord[T](col: Collection[T], val: T): Result[seq[byte], CowError] {.inline.} =
+  if col.useDefaultCodec:
+    cowEncodeResult(val, maxBytes = col.maxRecordBytes)
+  else:
+    ok(col.encode(val))
+
+proc decodeRecord[T](col: Collection[T], raw: openArray[byte]): Result[T, CowError] {.inline.} =
+  if col.useDefaultCodec:
+    cowDecode[T](raw, maxBytes = col.maxRecordBytes)
+  else:
+    col.decode(raw)
 
 proc decodeFromHandle[T](col: Collection[T], h: BlockRef): Result[T, CowError] =
   let rawRes = col.vol.readBytes(h)
   if rawRes.isErr:
     return err(rawRes.error)
-  col.decode(rawRes.value)
+  col.decodeRecord(rawRes.value)
 
-proc rebuildIndexLocked[T](
+proc mapRecordReadErr(pk: string, e: CowError): CowError {.inline.} =
+  ## Preserves codec, bit-rot, stale-snapshot, closed, and I/O errors; maps only
+  ## missing primary rows (`cowNotFound`) to `cowCorrupt` dangling index entry.
+  if e.kind == cowNotFound:
+    cowErr(cowCorrupt, "dangling index entry for `" & pk & "`: " & $e)
+  else:
+    e
+
+proc shadowBuildAndSwapIndexLocked[T](
     col: Collection[T],
     idxPos: int,
+    cat: var IndexCatalog,
     flushNow: bool,
     sync: bool,
 ): Result[int, CowError] =
-  ## Internal: rebuilds `col.indexes[idxPos]` in bounded `RebuildBatchSize`
-  ## chunks while the caller holds `col.writeLock[]`.
+  ## Crash-atomic shadow-generation rebuild while holding `col.writeLock[]`:
+  ## 1. Validates `flushNow` against `vol.tracksWal` BEFORE writing anything.
+  ## 2. Allocates a fresh shadow generation `newGen = cat.nextGen + 1` (clearing
+  ##    any leftover keys from a previously crashed build at that same `newGen`,
+  ##    without ever touching the currently active generation!).
+  ## 3. Streams primary records over an O(1) MVCC snapshot into `shadowPrefix`
+  ##    in bounded `RebuildBatchSize` chunks.
+  ## 4. In ONE final atomic `WriteBatch`, commits the final shadow chunk,
+  ##    updates the persisted catalog to `newGen`, and deletes `oldPrefix`!
+  if flushNow and not col.vol.tracksWal():
+    return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
+
   let def = col.indexes[idxPos]
-  let pref = col.idxPrefixes[idxPos]
+  let existingPos = findCatEntry(cat, def.name)
+  let hasOld = existingPos >= 0
+  let oldGen = if hasOld: cat.entries[existingPos].gen else: 0'u64
 
-  # 1. Clear old entries for this index first.
-  var clearBatch: WriteBatch
-  clearBatch.delPrefix(pref)
-  let cr0 = col.vol.commit(clearBatch, flushNow = false, sync = sync)
-  if cr0.isErr:
-    return err(cr0.error)
+  var maxUsedGen = cat.nextGen
+  if oldGen > maxUsedGen:
+    maxUsedGen = oldGen
+  let newGen = maxUsedGen + 1'u64
+  let shadowPref = indexGenPrefix(col.idxBasePrefix, def.name, newGen)
 
-  # 2. Stream primary records over an O(1) MVCC snapshot and write in bounded chunks!
+  # Scrub any orphan keys left at `shadowPref` from a previously crashed rebuild
+  # (never touches the active `oldGen` prefix!).
+  var scrubBatch: WriteBatch
+  scrubBatch.delPrefix(shadowPref)
+  let sr0 = col.vol.commit(scrubBatch, flushNow = false, sync = sync)
+  if sr0.isErr:
+    return err(sr0.error)
+
   var countWritten = 0
   let cRes = col.vol.openPrefixCursor(col.dataPrefix)
   if cRes.isErr:
@@ -140,15 +298,16 @@ proc rebuildIndexLocked[T](
     let pk = cur.key()[col.dataPrefix.len .. ^1]
     let recRes = col.decodeFromHandle(cur.handle())
     if recRes.isErr:
+      let e = recRes.unsafeError
       return err(
         cowErr(
-          recRes.error.kind,
-          "rebuildIndex failed decoding `" & pk & "`: " & $recRes.error,
+          e.kind,
+          "rebuildIndex failed decoding `" & pk & "`: " & $e,
         )
       )
     var seen = initHashSet[string]()
     for rawVal in def.extract(recRes.value):
-      let ik = buildIndexKey(pref, rawVal, pk)
+      let ik = buildIndexKey(shadowPref, rawVal, pk)
       if not sets.contains(seen, ik):
         sets.incl(seen, ik)
         batch.put(ik, newSeq[byte]())
@@ -162,42 +321,83 @@ proc rebuildIndexLocked[T](
       pendingRecs = 0
     discard cur.next()
 
-  if batch.ops.len > 0:
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
-    if cr.isErr:
-      return err(cr.error)
-  elif flushNow:
-    let fr = col.vol.flush(sync = sync)
-    if fr.isErr:
-      return err(fr.error)
+  # Prepare updated catalog and swap atomically in the FINAL WriteBatch!
+  var nextCat = cat
+  nextCat.formatVer = CatalogFormatVersion
+  nextCat.nextGen = newGen
+  if hasOld:
+    nextCat.entries[existingPos].version = def.version
+    nextCat.entries[existingPos].gen = newGen
+  else:
+    nextCat.entries.add(CatalogEntry(name: def.name, version: def.version, gen: newGen))
+    sortCatalogEntries(nextCat.entries)
+
+  batch.put(col.catalogKey, cowEncode(nextCat))
+  if hasOld and oldGen != newGen:
+    batch.delPrefix(indexGenPrefix(col.idxBasePrefix, def.name, oldGen))
+  let finRes = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+  if finRes.isErr:
+    return err(finRes.error)
+  cat = nextCat
   ok(countWritten)
 
-proc declaredIndexNames[T](col: Collection[T]): seq[string] =
-  result = newSeqOfCap[string](col.indexes.len)
-  for d in col.indexes:
-    result.add(d.name)
-  result.sort()
+proc cleanupOrphanGenerationsLocked[T](col: Collection[T], cat: IndexCatalog) =
+  ## Best-effort removal of any stale shadow-generation keys left by a previous
+  ## crashed rebuild that do not match the active generation in `cat`.
+  var activePrefs = newSeqOfCap[string](cat.entries.len)
+  for e in cat.entries:
+    activePrefs.add(indexGenPrefix(col.idxBasePrefix, e.name, e.gen))
+  let cRes = col.vol.openPrefixCursor(col.idxBasePrefix)
+  if cRes.isErr:
+    return
+  let cur = cRes.value
+  defer:
+    cur.close()
+  var orphanPrefixes = sets.initHashSet[string]()
+  while cur.valid():
+    let k = cur.key()
+    var matched = false
+    for p in activePrefs:
+      if k.len >= p.len and k[0 ..< p.len] == p:
+        matched = true
+        break
+    if not matched:
+      var dec = newKeyDecoder(k, offset = col.idxBasePrefix.len)
+      let nameRes = dec.readString()
+      if nameRes.isOk:
+        let genRes = dec.readU64()
+        if genRes.isOk:
+          let pref = indexGenPrefix(col.idxBasePrefix, nameRes.value, genRes.value)
+          sets.incl(orphanPrefixes, pref)
+          let (hasStop, stopKey) = prefixStop(pref)
+          if hasStop:
+            if not cur.seek(stopKey):
+              break
+            continue
+          else:
+            break
+    discard cur.next()
+  if orphanPrefixes.len > 0:
+    var batch: WriteBatch
+    for p in sets.items(orphanPrefixes):
+      batch.delPrefix(p)
+    discard col.vol.commit(batch, flushNow = false, sync = false)
 
-proc openCollection*[T](
+proc openCollectionInternal[T](
     vol: Volume,
     namespace: string,
+    useDefaultCodec: bool,
+    maxRecordBytes: int,
     encode: EncodeProc[T],
     decode: DecodeProc[T],
-    indexes: openArray[IndexDef[T]] = [],
-    autoSyncIndexes = false,
+    indexes: openArray[IndexDef[T]],
+    autoSyncIndexes: bool,
 ): Result[Collection[T], CowError] =
-  ## Opens a typed secondary-indexed collection stored under `namespace` in `vol`.
-  ## Validates declared `indexes` against the persisted index catalog:
-  ## * If the namespace is empty, initializes the catalog automatically.
-  ## * If declared indexes differ from the stored catalog and `autoSyncIndexes`
-  ##   is `false` (default), returns `cowSchemaMismatch`.
-  ## * If `autoSyncIndexes = true`, drops removed indexes, rebuilds newly added
-  ##   indexes in bounded batches, and updates the catalog atomically.
   if vol.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if namespace.len == 0:
     return err(cowErr(cowInvalidArg, "collection namespace must not be empty"))
-  if encode.isNil or decode.isNil:
+  if not useDefaultCodec and (encode.isNil or decode.isNil):
     return err(cowErr(cowInvalidArg, "collection requires non-nil encode and decode procs"))
 
   var seen = sets.initHashSet[string]()
@@ -207,7 +407,7 @@ proc openCollection*[T](
   let catalogKey = nsEnc & "m\x00"
 
   var defs = newSeqOfCap[IndexDef[T]](indexes.len)
-  var prefixes = newSeqOfCap[string](indexes.len)
+  var wantMap = initTable[string, uint32]()
   for d in indexes:
     if d.name.len == 0:
       return err(cowErr(cowInvalidArg, "index name must not be empty"))
@@ -217,7 +417,7 @@ proc openCollection*[T](
       return err(cowErr(cowInvalidArg, "duplicate index name: `" & d.name & "`"))
     sets.incl(seen, d.name)
     defs.add(d)
-    prefixes.add(idxBase & encodeString(d.name))
+    wantMap[d.name] = d.version
 
   let lkRes = vol.getOrCreateNsLock(namespace)
   if lkRes.isErr:
@@ -229,94 +429,157 @@ proc openCollection*[T](
     dataPrefix: dataPrefix,
     idxBasePrefix: idxBase,
     catalogKey: catalogKey,
+    useDefaultCodec: useDefaultCodec,
+    maxRecordBytes: max(0, maxRecordBytes),
     encode: encode,
     decode: decode,
     indexes: defs,
-    idxPrefixes: prefixes,
     writeLock: lkRes.value,
   )
 
-  let wantNames = col.declaredIndexNames()
   withLock col.writeLock[]:
-    let catHandle = vol.open(catalogKey)
-    if catHandle.isErr:
-      if catHandle.error.kind != cowNotFound:
-        return err(catHandle.error)
+    let rawCatRes = vol.readKeyBytes(catalogKey)
+    if rawCatRes.isErr:
+      if rawCatRes.error.kind != cowNotFound:
+        return err(rawCatRes.error)
       let recCountRes = vol.countPrefix(dataPrefix)
       if recCountRes.isErr:
         return err(recCountRes.error)
-      if recCountRes.value > 0 and wantNames.len > 0:
-        if not autoSyncIndexes:
-          return err(
-            cowErr(
-              cowSchemaMismatch,
-              "collection `" & namespace & "` has existing records without an index catalog; " &
-              "pass autoSyncIndexes = true to build declared indexes",
-            )
+      if recCountRes.value > 0 and defs.len > 0 and not autoSyncIndexes:
+        return err(
+          cowErr(
+            cowSchemaMismatch,
+            "collection `" & namespace & "` has existing records without an index catalog; " &
+            "pass autoSyncIndexes = true to build declared indexes",
           )
+        )
+      var cat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: 0'u64)
+      if recCountRes.value == 0:
+        for d in defs:
+          inc cat.nextGen
+          cat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: cat.nextGen))
+        sortCatalogEntries(cat.entries)
+        let pr = vol.put(catalogKey, cowEncode(cat))
+        if pr.isErr:
+          return err(pr.error)
+      else:
+        # Build each index atomically and update catalog per index!
+        let pr0 = vol.put(catalogKey, cowEncode(cat))
+        if pr0.isErr:
+          return err(pr0.error)
         for i in 0 ..< col.indexes.len:
-          let rr = col.rebuildIndexLocked(i, flushNow = false, sync = true)
+          let rr = col.shadowBuildAndSwapIndexLocked(i, cat, flushNow = false, sync = true)
           if rr.isErr:
             return err(rr.error)
-      let pr = vol.put(catalogKey, cowEncode(wantNames))
-      if pr.isErr:
-        return err(pr.error)
     else:
-      let rawCat = vol.readBytes(catHandle.value)
-      if rawCat.isErr:
-        return err(rawCat.error)
-      let storedNamesRes = cowDecode[seq[string]](rawCat.value)
-      if storedNamesRes.isErr:
-        return err(
-          cowErr(cowCorrupt, "corrupted collection index catalog: " & $storedNamesRes.error)
-        )
-      let storedNames = storedNamesRes.value
-      if storedNames != wantNames:
+      let catRes = decodeCatalogBytes(rawCatRes.value)
+      var cat: IndexCatalog
+      var needsFullRebuild = false
+      if catRes.isErr:
+        if not autoSyncIndexes:
+          return err(catRes.error)
+        # Auto-repair corrupted catalog by scrubbing idxBase and rebuilding all declared indexes!
+        needsFullRebuild = true
+        var clearAll: WriteBatch
+        clearAll.delPrefix(idxBase)
+        cat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: 0'u64)
+        clearAll.put(catalogKey, cowEncode(cat))
+        let cr = vol.commit(clearAll, flushNow = false, sync = true)
+        if cr.isErr:
+          return err(cr.error)
+      else:
+        cat = catRes.value
+
+      # Check whether stored catalog matches declared `(name, version)` pairs.
+      var matches = not needsFullRebuild and cat.entries.len == defs.len
+      if matches:
+        for e in cat.entries:
+          if e.name notin wantMap or wantMap.getOrDefault(e.name) != e.version:
+            matches = false
+            break
+      if not matches:
         if not autoSyncIndexes:
           return err(
             cowErr(
               cowSchemaMismatch,
-              "collection `" & namespace & "` declared indexes " & $wantNames &
-              " do not match stored catalog " & $storedNames &
-              " (pass autoSyncIndexes = true to migrate)",
+              "collection `" & namespace & "` declared indexes/versions do not match stored catalog " &
+              "(pass autoSyncIndexes = true to migrate)",
             )
           )
-        var storedSet = initHashSet[string]()
-        for n in storedNames:
-          storedSet.incl(n)
-        var wantSet = initHashSet[string]()
-        for n in wantNames:
-          wantSet.incl(n)
-        # Drop indexes removed from schema
+        # 1. Atomically drop removed indexes AND remove them from the catalog in ONE batch!
+        var keptEntries: seq[CatalogEntry]
         var dropBatch: WriteBatch
-        for oldName in storedNames:
-          if oldName notin wantSet:
-            dropBatch.delPrefix(idxBase & encodeString(oldName))
+        for e in cat.entries:
+          if e.name notin wantMap:
+            dropBatch.delPrefix(idxBase & encodeString(e.name))
+          else:
+            keptEntries.add(e)
         if dropBatch.ops.len > 0:
+          cat.entries = keptEntries
+          sortCatalogEntries(cat.entries)
+          dropBatch.put(catalogKey, cowEncode(cat))
           let dr = vol.commit(dropBatch, flushNow = false, sync = true)
           if dr.isErr:
             return err(dr.error)
-        # Rebuild newly added indexes
+
+        # 2. Build added or version-bumped indexes into shadow generations, swapping
+        #    the catalog atomically at the end of each index!
         for i, d in col.indexes:
-          if d.name notin storedSet:
-            let rr = col.rebuildIndexLocked(i, flushNow = false, sync = true)
+          let pos = findCatEntry(cat, d.name)
+          if pos < 0 or cat.entries[pos].version != d.version:
+            let rr = col.shadowBuildAndSwapIndexLocked(i, cat, flushNow = false, sync = true)
             if rr.isErr:
               return err(rr.error)
-        let pr = vol.put(catalogKey, cowEncode(wantNames))
-        if pr.isErr:
-          return err(pr.error)
+      col.cleanupOrphanGenerationsLocked(cat)
   ok(col)
+
+proc openCollection*[T](
+    vol: Volume,
+    namespace: string,
+    encode: EncodeProc[T],
+    decode: DecodeProc[T],
+    indexes: openArray[IndexDef[T]] = [],
+    autoSyncIndexes = false,
+): Result[Collection[T], CowError] =
+  ## Opens a typed secondary-indexed collection stored under `namespace` in `vol`
+  ## using caller-supplied `encode` and `decode` procs.
+  ## Validates declared `(name, version)` pairs against the persisted catalog:
+  ## * If the namespace is empty, initializes the catalog automatically.
+  ## * If declared indexes or versions differ from the stored catalog and
+  ##   `autoSyncIndexes` is `false` (default), returns `cowSchemaMismatch`.
+  ## * If `autoSyncIndexes = true`, atomically drops removed indexes, shadow-
+  ##   rebuilds added/version-bumped indexes in bounded batches, and updates
+  ##   the catalog per index (recovering safely from corrupt catalogs as well).
+  openCollectionInternal[T](
+    vol,
+    namespace,
+    useDefaultCodec = false,
+    maxRecordBytes = DefaultMaxCodecBytes,
+    encode = encode,
+    decode = decode,
+    indexes = indexes,
+    autoSyncIndexes = autoSyncIndexes,
+  )
 
 proc openCollection*[T](
     vol: Volume,
     namespace: string,
     indexes: openArray[IndexDef[T]] = [],
     autoSyncIndexes = false,
+    maxRecordBytes = DefaultMaxCodecBytes,
 ): Result[Collection[T], CowError] =
   ## Opens a typed secondary-indexed collection using `cow/codec`'s automatic
-  ## portable binary serializer (`cowEncode[T]` / `cowDecode[T]`).
-  openCollection[T](
-    vol, namespace, cowEncode[T], cowDecode[T], indexes, autoSyncIndexes = autoSyncIndexes
+  ## portable binary serializer with symmetric `maxRecordBytes` encode & decode
+  ## budget enforcement (so `put` never writes a record that `get` refuses to decode).
+  openCollectionInternal[T](
+    vol,
+    namespace,
+    useDefaultCodec = true,
+    maxRecordBytes = maxRecordBytes,
+    encode = nil,
+    decode = nil,
+    indexes = indexes,
+    autoSyncIndexes = autoSyncIndexes,
   )
 
 # --- Primary CRUD & Atomic Secondary-Index Maintenance -----------------------
@@ -326,13 +589,14 @@ proc exists*[T](col: Collection[T], pk: string): bool =
   not col.isNil and col.vol.exists(col.primaryKey(pk))
 
 proc get*[T](col: Collection[T], pk: string): Result[T, CowError] =
-  ## Reads and decodes the live record at primary key `pk`.
+  ## Atomically looks up, pins, verifies CRC32, and decodes primary key `pk`
+  ## in one lock acquisition (never returns `cowStaleHandle` under concurrent overwrites).
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
-  let hRes = col.vol.open(col.primaryKey(pk))
-  if hRes.isErr:
-    return err(hRes.error)
-  col.decodeFromHandle(hRes.value)
+  let rawRes = col.vol.readKeyBytes(col.primaryKey(pk))
+  if rawRes.isErr:
+    return err(rawRes.error)
+  col.decodeRecord(rawRes.value)
 
 proc getAt*[T](col: Collection[T], snap: SnapId, pk: string): Result[T, CowError] =
   ## Reads and decodes primary key `pk` from frozen MVCC snapshot `snap`.
@@ -349,6 +613,102 @@ proc count*[T](col: Collection[T]): Result[int, CowError] =
     return err(cowErr(cowInvalidArg, "collection is nil"))
   col.vol.countPrefix(col.dataPrefix)
 
+proc keys*[T](col: Collection[T]): Result[seq[string], CowError] =
+  ## Lists all live primary keys in `col` in sorted binary order over an O(1) snapshot.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let cRes = col.vol.openPrefixCursor(col.dataPrefix)
+  if cRes.isErr:
+    return err(cRes.error)
+  let cur = cRes.value
+  defer:
+    cur.close()
+  var outKeys: seq[string]
+  while cur.valid():
+    outKeys.add(cur.key()[col.dataPrefix.len .. ^1])
+    discard cur.next()
+  ok(outKeys)
+
+proc eachPrimary*[T](
+    col: Collection[T],
+    visitor: RecordVisitProc[T],
+    startPk = Opt.none(string),
+    stopPk = Opt.none(string),
+    reverse = false,
+): Result[int, CowError] =
+  ## Streams primary `(pk, val)` records in `[startPk, stopPk)` over an O(1)
+  ## MVCC snapshot cursor. Return `false` from `visitor` to stop early.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let (prefHasStop, prefStopKey) = prefixStop(col.dataPrefix)
+  let effStart = if startPk.isSome: col.dataPrefix & startPk.get() else: col.dataPrefix
+  let effStop =
+    if stopPk.isSome: Opt.some(col.dataPrefix & stopPk.get())
+    elif prefHasStop: Opt.some(prefStopKey)
+    else: Opt.none(string)
+  let cRes = col.vol.openCursor(startKey = Opt.some(effStart), stopKey = effStop, reverse = reverse)
+  if cRes.isErr:
+    return err(cRes.error)
+  let cur = cRes.value
+  defer:
+    cur.close()
+  var visited = 0
+  while cur.valid():
+    let pk = cur.key()[col.dataPrefix.len .. ^1]
+    let recRes = col.decodeFromHandle(cur.handle())
+    if recRes.isErr:
+      return err(recRes.unsafeError)
+    inc visited
+    if not visitor(pk, recRes.value):
+      break
+    discard cur.next()
+  ok(visited)
+
+proc scanPrimary*[T](
+    col: Collection[T],
+    startPk = Opt.none(string),
+    stopPk = Opt.none(string),
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    reverse = false,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  ## Scans primary `(pk, val)` records in `[startPk, stopPk)` with optional
+  ## `filter` predicate and `limit`.
+  if limit < 0:
+    return err(cowErr(cowInvalidArg, "negative scan limit"))
+  var outItems: seq[tuple[pk: string, val: T]]
+  let r = col.eachPrimary(
+    visitor = proc(pk: string, val: T): bool {.gcsafe, raises: [].} =
+      if filter.isNil or filter(pk, val):
+        outItems.add((pk, val))
+        if limit > 0 and outItems.len >= limit:
+          return false
+      true
+    ,
+    startPk = startPk,
+    stopPk = stopPk,
+    reverse = reverse,
+  )
+  if r.isErr:
+    return err(r.error)
+  ok(outItems)
+
+proc scanPrimary*[T](
+    col: Collection[T],
+    startPk, stopPk: string,
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    reverse = false,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  ## Scans primary `(pk, val)` records in bounded `[startPk, stopPk)`.
+  col.scanPrimary(
+    startPk = Opt.some(startPk),
+    stopPk = Opt.some(stopPk),
+    filter = filter,
+    limit = limit,
+    reverse = reverse,
+  )
+
 proc put*[T](
     col: Collection[T],
     pk: string,
@@ -358,25 +718,36 @@ proc put*[T](
 ): Result[void, CowError] =
   ## Atomically stores `pk -> val` and diffs all derived secondary index keys
   ## inside a single `WriteBatch`, serialized by the shared namespace lock.
+  ## Note: `extract` / `decode` callbacks MUST NOT re-enter mutating operations
+  ## on the same `(Volume, namespace)`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
-  let encoded = col.encode(val)
-  let newIdxKeys = col.collectIndexKeys(pk, val)
+  let encRes = col.encodeRecord(val)
+  if encRes.isErr:
+    return err(encRes.error)
+  let encoded = encRes.value
   let pKey = col.primaryKey(pk)
 
   withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
+    let activePrefs = prefRes.value
+    let newIdxKeys = col.collectIndexKeys(activePrefs, pk, val)
+
     var oldIdxKeys = initHashSet[string]()
-    let existing = col.vol.open(pKey)
+    let existing = col.vol.readKeyBytes(pKey)
     if existing.isOk:
-      let oldRec = col.decodeFromHandle(existing.value)
+      let oldRec = col.decodeRecord(existing.value)
       if oldRec.isErr:
+        let e = oldRec.unsafeError
         return err(
           cowErr(
-            oldRec.error.kind,
-            "failed to decode previous record for index diff: " & $oldRec.error,
+            e.kind,
+            "failed to decode previous record for index diff: " & $e,
           )
         )
-      oldIdxKeys = col.collectIndexKeys(pk, oldRec.value)
+      oldIdxKeys = col.collectIndexKeys(activePrefs, pk, oldRec.value)
     elif existing.error.kind != cowNotFound:
       return err(existing.error)
 
@@ -401,20 +772,26 @@ proc del*[T](
     return err(cowErr(cowInvalidArg, "collection is nil"))
   let pKey = col.primaryKey(pk)
   withLock col.writeLock[]:
-    let existing = col.vol.open(pKey)
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
+    let activePrefs = prefRes.value
+
+    let existing = col.vol.readKeyBytes(pKey)
     if existing.isErr:
       if existing.error.kind == cowNotFound:
         return ok(false)
       return err(existing.error)
-    let oldRec = col.decodeFromHandle(existing.value)
+    let oldRec = col.decodeRecord(existing.value)
     if oldRec.isErr:
+      let e = oldRec.unsafeError
       return err(
         cowErr(
-          oldRec.error.kind,
-          "failed to decode record for index cleanup: " & $oldRec.error,
+          e.kind,
+          "failed to decode record for index cleanup: " & $e,
         )
       )
-    let oldIdxKeys = col.collectIndexKeys(pk, oldRec.value)
+    let oldIdxKeys = col.collectIndexKeys(activePrefs, pk, oldRec.value)
     var batch: WriteBatch
     batch.del(pKey)
     for k in sets.items(oldIdxKeys):
@@ -431,8 +808,8 @@ proc forceDelete*[T](
     sync = true,
 ): Result[bool, CowError] =
   ## Force-deletes `pk` AND removes every secondary index entry pointing to `pk`
-  ## by scanning index prefixes — works even when the stored primary record is
-  ## undecodable (e.g. after an incompatible schema change).
+  ## across all declared indexes (and any active generation) — works even when
+  ## the stored primary record is undecodable (e.g. after an incompatible schema change).
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   let pKey = col.primaryKey(pk)
@@ -441,17 +818,24 @@ proc forceDelete*[T](
     var batch: WriteBatch
     if hadPrimary:
       batch.del(pKey)
-    for pref in col.idxPrefixes:
-      let cRes = col.vol.openPrefixCursor(pref)
-      if cRes.isErr:
-        return err(cRes.error)
-      let cur = cRes.value
-      defer: cur.close()
-      while cur.valid():
-        let pkRes = extractPkFromIndexKey(pref, cur.key())
-        if pkRes.isOk and pkRes.value == pk:
-          batch.del(cur.key())
-        discard cur.next()
+    # Scan all index entries under this collection's idxBasePrefix to remove
+    # every entry pointing to `pk` (even if catalog generation changed).
+    let cRes = col.vol.openPrefixCursor(col.idxBasePrefix)
+    if cRes.isErr:
+      return err(cRes.error)
+    let cur = cRes.value
+    defer: cur.close()
+    while cur.valid():
+      let fullKey = cur.key()
+      var dec = newKeyDecoder(fullKey, offset = col.idxBasePrefix.len)
+      let nameRes = dec.readString()
+      if nameRes.isOk:
+        let genRes = dec.readU64()
+        if genRes.isOk:
+          let valRes = dec.readString()
+          if valRes.isOk and dec.readRemaining() == pk:
+            batch.del(fullKey)
+      discard cur.next()
     if batch.ops.len == 0:
       return ok(false)
     let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
@@ -465,8 +849,9 @@ proc dropIndex*[T](
     flushNow = false,
     sync = true,
 ): Result[int, CowError] =
-  ## Deletes all stored index entries for an undeclared/orphaned index name
-  ## under this collection's namespace, returning how many entries were removed.
+  ## Deletes all stored index entries (across all generations) for an undeclared /
+  ## orphaned index name under this collection's namespace, returning how many
+  ## entries were removed.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   if idxName.len == 0:
@@ -478,6 +863,8 @@ proc dropIndex*[T](
         "cannot drop active declared index `" & idxName & "`; reopen without it first",
       )
     )
+  if flushNow and not col.vol.tracksWal():
+    return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
   let pref = col.idxBasePrefix & encodeString(idxName)
   withLock col.writeLock[]:
     let nRes = col.vol.delPrefix(pref)
@@ -495,38 +882,44 @@ proc rebuildIndex*[T](
     flushNow = false,
     sync = true,
 ): Result[int, CowError] =
-  ## Rebuilds index `idxName` in bounded batches (`RebuildBatchSize` records
-  ## per batch) from primary records. Returns number of index entries written.
+  ## Crash-atomically rebuilds index `idxName` into a fresh shadow generation
+  ## in bounded `RebuildBatchSize` chunks, swapping the catalog and removing
+  ## the previous generation in the final atomic `WriteBatch`.
+  ## On error or power loss mid-rebuild, the previous index stays 100% intact.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
     return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
   withLock col.writeLock[]:
-    return col.rebuildIndexLocked(idxPos, flushNow = flushNow, sync = sync)
+    let catRes = col.readLiveCatalog()
+    if catRes.isErr:
+      return err(catRes.error)
+    var cat = catRes.value
+    return col.shadowBuildAndSwapIndexLocked(idxPos, cat, flushNow = flushNow, sync = sync)
 
 proc rebuildAllIndexes*[T](
     col: Collection[T],
     flushNow = false,
     sync = true,
 ): Result[int, CowError] =
-  ## Rebuilds every declared secondary index from primary records.
+  ## Crash-atomically rebuilds every declared secondary index via shadow generations.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  if flushNow and not col.vol.tracksWal():
+    return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
   var total = 0
   withLock col.writeLock[]:
+    let catRes = col.readLiveCatalog()
+    if catRes.isErr:
+      return err(catRes.error)
+    var cat = catRes.value
     for i in 0 ..< col.indexes.len:
-      let r = col.rebuildIndexLocked(i, flushNow = flushNow, sync = sync)
+      let r = col.shadowBuildAndSwapIndexLocked(i, cat, flushNow = flushNow, sync = sync)
       if r.isErr:
         return err(r.error)
       total += r.value
-    let pr = col.vol.put(col.catalogKey, cowEncode(col.declaredIndexNames()))
-    if pr.isErr:
-      return err(pr.error)
-    if flushNow:
-      let fr = col.vol.flush(sync = sync)
-      if fr.isErr:
-        return err(fr.error)
+    col.cleanupOrphanGenerationsLocked(cat)
   ok(total)
 
 # --- Snapshot-Consistent Secondary Index Queries -----------------------------
@@ -548,7 +941,6 @@ proc eachByIndex*[T](
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
     return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
-  let pref = col.idxPrefixes[idxPos]
 
   let snapRes = col.vol.snapshot()
   if snapRes.isErr:
@@ -556,6 +948,11 @@ proc eachByIndex*[T](
   let snap = snapRes.value
   defer:
     discard col.vol.releaseSnapshot(snap)
+
+  let prefRes = col.resolveIndexPrefixAt(snap, idxPos)
+  if prefRes.isErr:
+    return err(prefRes.error)
+  let pref = prefRes.value
 
   let (prefHasStop, prefStopKey) = prefixStop(pref)
   let effStart = if startVal.isSome: pref & encodeString(startVal.get()) else: pref
@@ -588,9 +985,7 @@ proc eachByIndex*[T](
         sets.incl(seenPks, pk)
       let recRes = col.getAt(snap, pk)
       if recRes.isErr:
-        return err(
-          cowErr(cowCorrupt, "dangling index entry for `" & pk & "`: " & $recRes.error)
-        )
+        return err(mapRecordReadErr(pk, recRes.unsafeError))
       inc visited
       if not visitor(pk, recRes.value):
         break
@@ -684,7 +1079,6 @@ proc queryExact*[T](
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
     return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
-  let exactPrefix = col.idxPrefixes[idxPos] & encodeString(val)
 
   let snapRes = col.vol.snapshot()
   if snapRes.isErr:
@@ -692,6 +1086,11 @@ proc queryExact*[T](
   let snap = snapRes.value
   defer:
     discard col.vol.releaseSnapshot(snap)
+
+  let prefRes = col.resolveIndexPrefixAt(snap, idxPos)
+  if prefRes.isErr:
+    return err(prefRes.error)
+  let exactPrefix = prefRes.value & encodeString(val)
 
   let cRes = col.vol.openPrefixCursorAt(snap, exactPrefix, reverse = reverse)
   if cRes.isErr:
@@ -705,9 +1104,7 @@ proc queryExact*[T](
     let pk = cur.key()[exactPrefix.len .. ^1]
     let recRes = col.getAt(snap, pk)
     if recRes.isErr:
-      return err(
-        cowErr(cowCorrupt, "dangling index entry for `" & pk & "`: " & $recRes.error)
-      )
+      return err(mapRecordReadErr(pk, recRes.unsafeError))
     if filter.isNil or filter(pk, recRes.value):
       outItems.add((pk, recRes.value))
       if limit > 0 and outItems.len >= limit:
@@ -752,12 +1149,12 @@ proc eachIntersect*[T](
   if terms.len == 0:
     return err(cowErr(cowInvalidArg, "intersect requires at least one IndexTerm"))
 
-  var prefixes = newSeqOfCap[string](terms.len)
+  var idxPositions = newSeqOfCap[int](terms.len)
   for t in terms:
     let pos = col.findIndex(t.index)
     if pos < 0:
       return err(cowErr(cowNotFound, "unknown index: `" & t.index & "`"))
-    prefixes.add(col.idxPrefixes[pos] & encodeString(t.value))
+    idxPositions.add(pos)
 
   let snapRes = col.vol.snapshot()
   if snapRes.isErr:
@@ -765,6 +1162,13 @@ proc eachIntersect*[T](
   let snap = snapRes.value
   defer:
     discard col.vol.releaseSnapshot(snap)
+
+  var prefixes = newSeqOfCap[string](terms.len)
+  for i, t in terms:
+    let prefRes = col.resolveIndexPrefixAt(snap, idxPositions[i])
+    if prefRes.isErr:
+      return err(prefRes.error)
+    prefixes.add(prefRes.value & encodeString(t.value))
 
   var cursors = newSeqOfCap[VolumeCursor](terms.len)
   defer:
@@ -796,21 +1200,21 @@ proc eachIntersect*[T](
       inc stats.matches
       let recRes = col.getAt(snap, maxPk)
       if recRes.isErr:
-        return err(
-          cowErr(cowCorrupt, "dangling index entry for `" & maxPk & "`: " & $recRes.error)
-        )
+        return err(mapRecordReadErr(maxPk, recRes.unsafeError))
       inc stats.returned
       if not visitor(maxPk, recRes.value):
         return ok(stats)
       for i in 0 ..< cursors.len:
         inc stats.steps
-        discard cursors[i].next()
+        if not cursors[i].next():
+          return ok(stats)
     else:
       for i in 0 ..< cursors.len:
         let pk = cursors[i].key()[prefixes[i].len .. ^1]
         if pk < maxPk:
           inc stats.seeks
-          discard cursors[i].seek(prefixes[i] & maxPk)
+          if not cursors[i].seek(prefixes[i] & maxPk):
+            return ok(stats)
 
 proc intersect*[T](
     col: Collection[T],
@@ -818,26 +1222,23 @@ proc intersect*[T](
     filter: RecordFilterProc[T] = nil,
     limit = 0,
 ): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], CowError] =
-  ## Runs a multi-index ZigZag intersection (`AND` across all `terms`) with an
-  ## optional Nim `filter` predicate and `limit`, returning matched records and
-  ## leapfrog cursor statistics (`seeks`, `steps`, `matches`, `returned`).
+  ## Intersects `terms` via ZigZag leapfrog cursor seeking, returning matching
+  ## `(pk, val)` pairs and `IntersectStats` (seeks, steps, matches, returned).
   if limit < 0:
     return err(cowErr(cowInvalidArg, "negative intersect limit"))
   var outItems: seq[tuple[pk: string, val: T]]
-  var emitted = 0
-  let sRes = col.eachIntersect(
+  let stRes = col.eachIntersect(
     terms,
     proc(pk: string, val: T): bool {.gcsafe, raises: [].} =
       if filter.isNil or filter(pk, val):
         outItems.add((pk, val))
-        inc emitted
-        if limit > 0 and emitted >= limit:
+        if limit > 0 and outItems.len >= limit:
           return false
       true
     ,
   )
-  if sRes.isErr:
-    return err(sRes.error)
-  var st = sRes.value
-  st.returned = emitted
+  if stRes.isErr:
+    return err(stRes.error)
+  var st = stRes.value
+  st.returned = outItems.len
   ok((outItems, st))
