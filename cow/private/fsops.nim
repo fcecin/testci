@@ -15,6 +15,9 @@ import ../types
 
 export results
 
+when defined(linux) and sizeof(int) == 4:
+  {.passC: "-D_FILE_OFFSET_BITS=64".}
+
 when defined(posix):
   import std/posix
 elif defined(windows):
@@ -27,6 +30,9 @@ when defined(posix):
     LockUn = 8.cint
 
   var cOCloexec {.importc: "O_CLOEXEC", header: "<fcntl.h>".}: cint
+  when defined(macosx):
+    var cFFullFsync {.importc: "F_FULLFSYNC", header: "<fcntl.h>".}: cint
+    proc cFcntl(fd: cint, cmd: cint): cint {.importc: "fcntl", header: "<fcntl.h>", varargs.}
   proc cFlock(fd: cint, operation: cint): cint {.importc: "flock", header: "<sys/file.h>".}
   proc cRename(oldname, newname: cstring): cint {.importc: "rename", header: "<stdio.h>".}
   proc cFtruncate(fd: cint, length: Off): cint {.importc: "ftruncate", header: "<unistd.h>".}
@@ -110,13 +116,14 @@ elif defined(windows):
   proc winMoveFileExW(
       lpExistingFileName, lpNewFileName: WideCString, dwFlags: uint32
   ): int32 {.importc: "MoveFileExW", stdcall, dynlib: "kernel32".}
+  proc winSleep(dwMilliseconds: uint32) {.importc: "Sleep", stdcall, dynlib: "kernel32".}
 
-  func winErrToKind(e: uint32): CowErrorKind {.inline.} =
+  func winErrToKind(e: uint32, isLockOp = false): CowErrorKind {.inline.} =
     if e == ErrDiskFull or e == ErrHandleDiskFull:
       cowFull
     elif e == ErrFileNotFound or e == ErrPathNotFound:
       cowNotFound
-    elif e == ErrSharingViolation or e == ErrLockViolation:
+    elif isLockOp and (e == ErrSharingViolation or e == ErrLockViolation):
       cowAlreadyLocked
     else:
       cowIo
@@ -145,6 +152,17 @@ type
 
 proc fsyncFd*(fd: cint): Result[void, CowError] =
   when defined(posix):
+    when defined(macosx):
+      while true:
+        let rc = cFcntl(fd, cFFullFsync)
+        if rc == 0:
+          return ok()
+        let e = errno
+        if e == EINTR:
+          continue
+        if e == ENOTSUP or e == EINVAL:
+          break
+        return err(cowErr(errnoToKind(e), "fcntl(F_FULLFSYNC) failed (errno=" & $e & ")"))
     while true:
       let rc = posix.fsync(fd)
       if rc == 0:
@@ -207,10 +225,18 @@ proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
       of omReadWriteCreate, omAppendCreate: OpenAlways
       of omWriteTruncCreate: CreateAlways
     let share = FileShareRead or FileShareWrite or FileShareDelete
-    let h = winCreateFileW(wPath, access, share, nil, disp, FileAttributeNormal, nil)
+    var h = InvalidHandleValue
+    var lastErr = 0'u32
+    for attempt in 0 ..< 5:
+      h = winCreateFileW(wPath, access, share, nil, disp, FileAttributeNormal, nil)
+      if h != InvalidHandleValue:
+        break
+      lastErr = winGetLastError()
+      if lastErr != ErrSharingViolation:
+        break
+      winSleep(uint32(5 * (attempt + 1)))
     if h == InvalidHandleValue:
-      let e = winGetLastError()
-      return err(cowErr(winErrToKind(e), "cannot open `" & path & "` (winerr=" & $e & ")"))
+      return err(cowErr(winErrToKind(lastErr), "cannot open `" & path & "` (winerr=" & $lastErr & ")"))
     if mode == omAppendCreate:
       var newPos = 0'i64
       if winSetFilePointerEx(h, 0'i64, addr newPos, FileEnd) == 0:
@@ -448,6 +474,21 @@ proc fsyncDir*(dir: string): Result[void, CowError] =
       )
     defer:
       discard posix.close(fd)
+    when defined(macosx):
+      while true:
+        let rc = cFcntl(fd, cFFullFsync)
+        if rc == 0:
+          return ok()
+        let e = errno
+        if e == EINTR:
+          continue
+        if e == ENOTSUP or e == EINVAL:
+          break
+        if e == EROFS or e == EBADF:
+          return ok()
+        return err(
+          cowErr(errnoToKind(e), "fcntl(F_FULLFSYNC) on directory `" & dir & "` failed (errno=" & $e & ")")
+        )
     while true:
       let rc = posix.fsync(fd)
       if rc == 0:
@@ -508,7 +549,7 @@ proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
           cowErr(cowAlreadyLocked, "directory is already locked by another handle/process: `" & dir & "`")
         )
       return err(
-        cowErr(winErrToKind(e), "cannot acquire lock on `" & lockPath & "` (winerr=" & $e & ")")
+        cowErr(winErrToKind(e, isLockOp = true), "cannot acquire lock on `" & lockPath & "` (winerr=" & $e & ")")
       )
     ok(DirLock(active: true, handle: h))
   else:
@@ -591,23 +632,29 @@ proc unlinkFileSafe*(path: string, syncDir = false): Result[void, CowError] =
   except CatchableError as e:
     err(cowErr(cowIo, "cannot remove `" & path & "`: " & e.msg))
 
-proc atomicWriteFile*(
-    tmpPath, finalPath: string, data: openArray[byte], sync: bool
-): Result[void, CowError] =
-  let w = writeAllBytes(tmpPath, data, sync = sync)
-  if w.isErr:
-    discard unlinkFileSafe(tmpPath, syncDir = false)
-    return w
+proc renameFileAtomic*(tmpPath, finalPath: string): Result[void, CowError] =
+  ## Atomically replaces `finalPath` with `tmpPath` without syncing the parent
+  ## directory yet (callers may advance durable RAM metadata on success before
+  ## invoking `fsyncDir`). Unlinks `tmpPath` on failure.
   when defined(windows):
     let wTmp = newWideCString(tmpPath)
     let wDst = newWideCString(finalPath)
-    if winMoveFileExW(wTmp, wDst, MoveFileReplaceExisting or MoveFileWriteThrough) == 0:
-      let e = winGetLastError()
+    var okMove = false
+    var lastErr = 0'u32
+    for attempt in 0 ..< 5:
+      if winMoveFileExW(wTmp, wDst, MoveFileReplaceExisting or MoveFileWriteThrough) != 0:
+        okMove = true
+        break
+      lastErr = winGetLastError()
+      if lastErr != ErrSharingViolation:
+        break
+      winSleep(uint32(5 * (attempt + 1)))
+    if not okMove:
       discard unlinkFileSafe(tmpPath, syncDir = false)
       return err(
         cowErr(
-          winErrToKind(e),
-          "cannot atomically replace `" & finalPath & "` from `" & tmpPath & "` (winerr=" & $e & ")",
+          winErrToKind(lastErr),
+          "cannot atomically replace `" & finalPath & "` from `" & tmpPath & "` (winerr=" & $lastErr & ")",
         )
       )
     ok()
@@ -621,9 +668,24 @@ proc atomicWriteFile*(
           "cannot atomically rename `" & tmpPath & "` to `" & finalPath & "` (errno=" & $e & ")",
         )
       )
-    if sync:
-      return fsyncDir(parentDir(finalPath))
     ok()
+
+proc atomicWriteFile*(
+    tmpPath, finalPath: string, data: openArray[byte], sync: bool
+): Result[void, CowError] =
+  ## Always fsyncs `tmpPath` BEFORE renaming over `finalPath` so a power loss
+  ## after rename can never expose a 0-byte target file; when `sync = true`,
+  ## also fsyncs the parent directory.
+  let w = writeAllBytes(tmpPath, data, sync = true)
+  if w.isErr:
+    discard unlinkFileSafe(tmpPath, syncDir = false)
+    return w
+  let r = renameFileAtomic(tmpPath, finalPath)
+  if r.isErr:
+    return r
+  if sync:
+    return fsyncDir(parentDir(finalPath))
+  ok()
 
 proc truncateFileInPlace*(
     path: string, validBytes: int64, sync = true
