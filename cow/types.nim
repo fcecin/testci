@@ -56,7 +56,7 @@ type
     ## (`supportsCopyMem == true`). All blocks referenced by `SnapId` remain
     ## pinned and immutable until `releaseSnapshot(snap)` is called.
     volId*: uint32
-    pad: uint32
+    slot*: uint32
     snap*: uint64
 
   EntryMeta* = object
@@ -75,8 +75,8 @@ type
     pinnedScratch*: int
     pendingOps*: int
     durableFrameSeq*: uint64
-    walBytes*: int
-    snapshotBytes*: int
+    walBytes*: int64
+    snapshotBytes*: int64
     cowCopies*: uint64
     inPlacePatches*: uint64
     reclaimedBlocks*: uint64
@@ -249,6 +249,15 @@ proc delRange*(b: var WriteBatch, startKey, stopKey: string, hasStop = true) =
       data: if hasStop: cowBytes(stopKey) else: @[],
     )
   )
+
+proc delRange*(
+    b: var WriteBatch,
+    startKey = Opt.none(string),
+    stopKey = Opt.none(string),
+) =
+  ## Atomically deletes all keys in half-open byte range `[startKey, stopKey)`
+  ## with optional open-ended bounds.
+  b.delRange(startKey.get(""), stopKey.get(""), hasStop = stopKey.isSome)
 
 proc delPrefix*(b: var WriteBatch, prefix: string) =
   ## Atomically deletes all keys starting with binary `prefix`.
