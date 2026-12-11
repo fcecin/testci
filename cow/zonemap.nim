@@ -8,12 +8,16 @@
 ## * Evaluates `ZoneQuery` predicates (range overlap + multi-field `AND` / `IN`
 ##   Bloom probes) in O(1) RAM per segment to skip 95–99%+ of cold segments
 ##   before touching disk.
+## * Records BOTH `.dat` byte length (`segByteLen`) AND content fingerprint
+##   (`segFingerprint`) so appending to a segment OR dropping and rewriting a
+##   segment at the identical byte length is detected as stale (`stale = true`)
+##   and conservatively scanned (zero false negatives).
 ## * Serializes compactly and persists atomically via `SegmentStore.writeMeta` /
 ##   `readMeta` (CRC32-framed, crash-atomic rename + `fsyncDir`).
 
 {.push raises: [].}
 
-import std/math
+import std/[math, sets]
 import results
 import ./[segments, types]
 
@@ -22,23 +26,30 @@ export results
 const
   ZoneMapMagic = [byte('C'), byte('Z'), byte('M'), byte('1')]
   ZoneMapVersion = 1'u32
-  MaxBloomBits* = 1 shl 28 ## Upper bound (256 Mbit = 32 MiB) preventing integer wrap/OOM.
-  MinZoneMapRecordBytes = 25
+  MaxBloomBits* = 1 shl 28
+    ## Upper bound (256 Mbit = 32 MiB) preventing integer wrap/OOM.
+  MaxBloomHashes* = 16'u8
+    ## Maximum probe hash functions permitted in a `BloomFilter`.
+  MinZoneMapRecordBytes = 33
   MinFieldBloomBytes = 13
 
 type
   BloomFilter* = object
+    ## Deterministic double-hashed Bloom filter (`64 .. MaxBloomBits` bits, `1..16` hashes).
     numBits*: uint32
     hashCount*: uint8
     bits*: seq[byte]
 
   FieldBloom* = object
+    ## Named per-field Bloom filter attached to a `SegmentZoneMap`.
     field*: string
     filter*: BloomFilter
 
   SegmentZoneMap* = object
+    ## Compact per-segment min/max statistics and Bloom filters for segment pruning.
     segId*: uint64
-    segByteLen*: uint64 ## `.dat` byte size when this zone map was built/saved (0 = untracked).
+    segByteLen*: uint64     ## `.dat` byte size when this zone map was built/saved (`0` = untracked).
+    segFingerprint*: uint64 ## Content fingerprint from `SegmentStore.segmentFingerprint` (`0` = untracked).
     recordCount*: uint32
     hasIntRange*: bool
     minInt*: int64
@@ -47,13 +58,15 @@ type
     minKey*: string
     maxKey*: string
     blooms*: seq[FieldBloom]
-    stale*: bool ## Set by `loadZoneMaps` if the segment's `.dat` size diverged; forces scan.
+    stale*: bool ## Set by `loadZoneMaps` if the segment's `.dat` size or fingerprint diverged; forces scan.
 
   ZoneFieldClause* = object
+    ## Single `field IN values` Bloom predicate (matches if ANY value may exist).
     field*: string
-    values*: seq[string] ## Matches if ANY value in `values` might exist in `field`.
+    values*: seq[string]
 
   ZoneQuery* = object
+    ## Query predicate evaluated against `SegmentZoneMap`s (ranges + ANDed field clauses).
     hasMinInt*: bool
     minInt*: int64
     hasMaxInt*: bool
@@ -87,10 +100,10 @@ func hashPair(data: openArray[byte]): tuple[h1, h2: uint64] {.inline.} =
 func initBloom*(numBits = 1024, hashCount = 4): BloomFilter =
   ## Initializes an empty Bloom filter with `numBits` bits (clamped to
   ## `64 .. MaxBloomBits`, rounded up to a multiple of 8) and `hashCount`
-  ## probes (clamped to `1..16`).
+  ## probes (clamped to `1 .. MaxBloomHashes`).
   let clampedBits = max(64, min(MaxBloomBits, numBits))
   let byteLen = (clampedBits + 7) div 8
-  let k = uint8(max(1, min(16, hashCount)))
+  let k = uint8(max(1, min(int(MaxBloomHashes), hashCount)))
   BloomFilter(
     numBits: uint32(byteLen * 8),
     hashCount: k,
@@ -101,7 +114,8 @@ func initBloomFor*(expectedItems: int, fpRate = 0.01): BloomFilter =
   ## Sizes a Bloom filter automatically for `expectedItems` at target false-positive
   ## probability `fpRate` (default 1%; capped at `1 shl 24` bits = 2 MiB).
   let n = float64(max(1, expectedItems))
-  let p = max(1e-6, min(0.5, fpRate))
+  let safeFp = if classify(fpRate) in {fcNan, fcInf, fcNegInf}: 0.01 else: fpRate
+  let p = max(1e-6, min(0.5, safeFp))
   let ln2 = ln(2.0)
   let rawBits = ceil(-n * ln(p) / (ln2 * ln2))
   let clampedBits = int(max(64.0, min(float64(1 shl 24), rawBits)))
@@ -109,7 +123,8 @@ func initBloomFor*(expectedItems: int, fpRate = 0.01): BloomFilter =
   initBloom(numBits = clampedBits, hashCount = k)
 
 proc add*(bf: var BloomFilter, data: openArray[byte]) =
-  if bf.numBits == 0'u32 or bf.bits.len == 0 or
+  ## Inserts raw byte slice `data` into Bloom filter `bf`.
+  if bf.numBits == 0'u32 or bf.hashCount == 0'u8 or bf.bits.len == 0 or
       uint64(bf.bits.len) * 8'u64 < uint64(bf.numBits):
     return
   let (h1, h2) = hashPair(data)
@@ -121,6 +136,7 @@ proc add*(bf: var BloomFilter, data: openArray[byte]) =
     bf.bits[byteIdx] = bf.bits[byteIdx] or mask
 
 proc add*(bf: var BloomFilter, s: string) {.inline.} =
+  ## Inserts raw string bytes `s` into Bloom filter `bf`.
   if s.len == 0:
     var empty: array[0, byte]
     bf.add(empty)
@@ -130,7 +146,7 @@ proc add*(bf: var BloomFilter, s: string) {.inline.} =
 func mightContain*(bf: BloomFilter, data: openArray[byte]): bool =
   ## Returns `false` if `data` is guaranteed absent, or `true` if it may be present.
   ## Conservatively returns `true` for uninitialized or malformed filters.
-  if bf.numBits == 0'u32 or bf.bits.len == 0 or
+  if bf.numBits == 0'u32 or bf.hashCount == 0'u8 or bf.bits.len == 0 or
       uint64(bf.bits.len) * 8'u64 < uint64(bf.numBits):
     return true
   let (h1, h2) = hashPair(data)
@@ -144,6 +160,7 @@ func mightContain*(bf: BloomFilter, data: openArray[byte]): bool =
   true
 
 func mightContain*(bf: BloomFilter, s: string): bool {.inline.} =
+  ## Returns `false` if `s` is guaranteed absent, or `true` if it may be present.
   if s.len == 0:
     var empty: array[0, byte]
     return bf.mightContain(empty)
@@ -172,6 +189,7 @@ proc initZoneMap*(
     segId: uint64,
     bloomSpecs: openArray[tuple[field: string, expectedItems: int, fpRate: float64]] = [],
 ): SegmentZoneMap =
+  ## Initializes an empty `SegmentZoneMap` for `segId` with optional named Bloom filters.
   result = SegmentZoneMap(segId: segId)
   for spec in bloomSpecs:
     result.blooms.add(
@@ -182,6 +200,7 @@ proc initZoneMap*(
     )
 
 proc addBloomField*(zm: var SegmentZoneMap, field: string, filter: BloomFilter) =
+  ## Attaches or replaces the Bloom filter for `field` on `zm`.
   for i in 0 ..< zm.blooms.len:
     if zm.blooms[i].field == field:
       zm.blooms[i].filter = filter
@@ -189,6 +208,7 @@ proc addBloomField*(zm: var SegmentZoneMap, field: string, filter: BloomFilter) 
   zm.blooms.add(FieldBloom(field: field, filter: filter))
 
 proc observeRecord*(zm: var SegmentZoneMap) {.inline.} =
+  ## Increments `zm.recordCount` by 1.
   inc zm.recordCount
 
 proc observeLoc*(zm: var SegmentZoneMap, loc: SegmentLoc) {.inline.} =
@@ -197,11 +217,17 @@ proc observeLoc*(zm: var SegmentZoneMap, loc: SegmentLoc) {.inline.} =
   if endByte > zm.segByteLen:
     zm.segByteLen = endByte
 
-proc stampByteLen*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
-  ## Records the current `.dat` byte size of `zm.segId` from `s`.
+proc stamp*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
+  ## Records the current `.dat` byte size AND content fingerprint of `zm.segId` from `s`.
   zm.segByteLen = s.segmentDataBytes(zm.segId)
+  zm.segFingerprint = s.segmentFingerprint(zm.segId)
+
+proc stampByteLen*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
+  ## Alias for `stamp(zm, s)`: records both `.dat` byte size and content fingerprint.
+  zm.stamp(s)
 
 proc observeInt*(zm: var SegmentZoneMap, v: int64) {.inline.} =
+  ## Updates `zm`'s `[minInt, maxInt]` range to include `v`.
   if not zm.hasIntRange:
     zm.hasIntRange = true
     zm.minInt = v
@@ -211,6 +237,7 @@ proc observeInt*(zm: var SegmentZoneMap, v: int64) {.inline.} =
     if v > zm.maxInt: zm.maxInt = v
 
 proc observeKey*(zm: var SegmentZoneMap, k: string) =
+  ## Updates `zm`'s lexicographic `[minKey, maxKey]` range to include `k`.
   if not zm.hasKeyRange:
     zm.hasKeyRange = true
     zm.minKey = k
@@ -220,12 +247,14 @@ proc observeKey*(zm: var SegmentZoneMap, k: string) =
     if k > zm.maxKey: zm.maxKey = k
 
 proc observeField*(zm: var SegmentZoneMap, field: string, value: string) =
+  ## Adds string `value` to the Bloom filter registered under `field` (no-op if unregistered).
   for i in 0 ..< zm.blooms.len:
     if zm.blooms[i].field == field:
       zm.blooms[i].filter.add(value)
       return
 
 proc observeField*(zm: var SegmentZoneMap, field: string, value: openArray[byte]) =
+  ## Adds binary `value` to the Bloom filter registered under `field` (no-op if unregistered).
   for i in 0 ..< zm.blooms.len:
     if zm.blooms[i].field == field:
       zm.blooms[i].filter.add(value)
@@ -247,6 +276,8 @@ func overlapsIntRange*(
     hasMax = true,
     maxExclusive = false,
 ): bool =
+  ## Returns `true` if `zm`'s observed integer range overlaps `[minInt, maxInt]`
+  ## (or `[minInt, maxInt)` when `maxExclusive = true`), or if `zm` has no int range.
   if not zm.hasIntRange:
     return true
   if hasMin and zm.maxInt < minInt:
@@ -268,6 +299,8 @@ func overlapsKeyRange*(
     hasMax = true,
     maxExclusive = false,
 ): bool =
+  ## Returns `true` if `zm`'s observed key range overlaps `[minKey, maxKey]`
+  ## (or `[minKey, maxKey)` when `maxExclusive = true`), or if `zm` has no key range.
   if not zm.hasKeyRange:
     return true
   if hasMin and zm.maxKey < minKey:
@@ -282,6 +315,8 @@ func overlapsKeyRange*(
   true
 
 func mightHaveField*(zm: SegmentZoneMap, field, value: string): bool =
+  ## Returns `false` if `field`'s Bloom filter proves `value` is absent, or `true`
+  ## if it may exist (or if `field` has no Bloom filter registered).
   for fb in zm.blooms:
     if fb.field == field:
       return fb.filter.mightContain(value)
@@ -326,18 +361,31 @@ func pruneSegments*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[uint64] 
     if zm.matches(q):
       result.add(zm.segId)
 
+proc isMapStale(s: SegmentStore, zm: SegmentZoneMap): bool {.inline.} =
+  if zm.stale:
+    return true
+  let liveSize = s.segmentDataBytes(zm.segId)
+  if zm.segByteLen != liveSize:
+    return true
+  if zm.segFingerprint != 0'u64:
+    let liveFp = s.segmentFingerprint(zm.segId)
+    if zm.segFingerprint != liveFp:
+      return true
+  false
+
 proc pruneSegments*(
     s: SegmentStore, maps: openArray[SegmentZoneMap], q: ZoneQuery
 ): seq[uint64] =
-  ## Store-aware pruning: compares each map's `segByteLen` against the store's
-  ## live `.dat` size so any segment appended to after the map was built is
-  ## conservatively included ("must scan"), guaranteeing zero false negatives.
+  ## Store-aware pruning: compares each map's `segByteLen` and `segFingerprint`
+  ## against `s` so any segment appended to OR dropped-and-rewritten at the same
+  ## byte length is conservatively included ("must scan"), guaranteeing zero
+  ## false negatives.
   for zm in maps:
-    let liveSize = s.segmentDataBytes(zm.segId)
-    if zm.stale or zm.segByteLen != liveSize or zm.matches(q):
+    if isMapStale(s, zm) or zm.matches(q):
       result.add(zm.segId)
 
 func pruneZoneMaps*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[SegmentZoneMap] =
+  ## Returns the subset of `maps` that cannot be ruled out by `q`.
   for zm in maps:
     if zm.matches(q):
       result.add(zm)
@@ -399,6 +447,7 @@ proc readStr(src: openArray[byte], pos: var int): Result[string, CowError] =
   ok(s)
 
 proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
+  ## Encodes `maps` into a compact little-endian binary payload.
   for b in ZoneMapMagic:
     result.add(b)
   result.appendU32LE(ZoneMapVersion)
@@ -406,6 +455,7 @@ proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
   for zm in maps:
     result.appendU64LE(zm.segId)
     result.appendU64LE(zm.segByteLen)
+    result.appendU64LE(zm.segFingerprint)
     result.appendU32LE(zm.recordCount)
     var flags = 0'u8
     if zm.hasIntRange: flags = flags or 1'u8
@@ -427,6 +477,9 @@ proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
         result.add(b)
 
 proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowError] =
+  ## Decodes and strictly validates a zone map payload produced by `encodeZoneMaps`,
+  ## rejecting hostile counts, unknown flags, inverted ranges, invalid Bloom
+  ## dimensions, duplicate `segId`s, duplicate Bloom field names, and trailing bytes.
   if data.len < 12:
     return err(cowErr(cowCorrupt, "zone map payload too short"))
   for i in 0 ..< 4:
@@ -446,11 +499,17 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
     return err(cowErr(cowCorrupt, "zone map count exceeds payload size"))
   let mapCount = int(countRes.value)
   var outMaps = newSeqOfCap[SegmentZoneMap](mapCount)
+  var seenSegIds = initHashSet[uint64]()
   for _ in 0 ..< mapCount:
     let segIdRes = readU64LE(data, pos)
     if segIdRes.isErr: return err(segIdRes.error)
+    if segIdRes.value in seenSegIds:
+      return err(cowErr(cowCorrupt, "duplicate segment ID in zone map payload"))
+    seenSegIds.incl(segIdRes.value)
     let segLenRes = readU64LE(data, pos)
     if segLenRes.isErr: return err(segLenRes.error)
+    let segFpRes = readU64LE(data, pos)
+    if segFpRes.isErr: return err(segFpRes.error)
     let recCountRes = readU32LE(data, pos)
     if recCountRes.isErr: return err(recCountRes.error)
     let flagsRes = readU8(data, pos)
@@ -460,6 +519,7 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
     var zm = SegmentZoneMap(
       segId: segIdRes.value,
       segByteLen: segLenRes.value,
+      segFingerprint: segFpRes.value,
       recordCount: recCountRes.value,
       hasIntRange: (flagsRes.value and 1'u8) != 0'u8,
       hasKeyRange: (flagsRes.value and 2'u8) != 0'u8,
@@ -488,19 +548,27 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
     if uint64(bCountRes.value) > uint64(maxBlooms):
       return err(cowErr(cowCorrupt, "bloom filter count exceeds payload size"))
     let bloomCount = int(bCountRes.value)
+    var seenFields = initHashSet[string]()
     for _ in 0 ..< bloomCount:
       let fname = readStr(data, pos)
       if fname.isErr: return err(fname.error)
+      if fname.value in seenFields:
+        return err(cowErr(cowCorrupt, "duplicate bloom field name in zone map"))
+      seenFields.incl(fname.value)
       let nBits = readU32LE(data, pos)
       if nBits.isErr: return err(nBits.error)
+      if nBits.value < 64'u32 or nBits.value > uint32(MaxBloomBits) or (nBits.value and 7'u32) != 0'u32:
+        return err(cowErr(cowCorrupt, "bloom filter bit count out of valid range"))
       let k = readU8(data, pos)
       if k.isErr: return err(k.error)
+      if k.value < 1'u8 or k.value > MaxBloomHashes:
+        return err(cowErr(cowCorrupt, "bloom filter hashCount out of valid range (1..16)"))
       let bLenRes = readU32LE(data, pos)
       if bLenRes.isErr: return err(bLenRes.error)
       if uint64(bLenRes.value) > uint64(data.len - pos):
         return err(cowErr(cowCorrupt, "truncated bloom filter bytes in zone map"))
       let bLen = int(bLenRes.value)
-      if uint64(bLen) * 8'u64 < uint64(nBits.value):
+      if uint64(bLen) * 8'u64 != uint64(nBits.value):
         return err(cowErr(cowCorrupt, "bloom filter bit length mismatch"))
       var bits = newSeq[byte](bLen)
       if bLen > 0:
@@ -523,29 +591,35 @@ proc saveZoneMaps*(
     name = "zonemaps",
     sync = true,
 ): Result[void, CowError] =
-  ## Atomically persists segment zone maps into `<name>.meta` on `s`,
-  ## recording each segment's current `.dat` byte length so subsequent appends
-  ## invalidate stale maps automatically on reload.
+  ## Atomically persists segment zone maps into `meta_<name>.meta` on `s`.
+  ## For any map whose `segByteLen` and `segFingerprint` were not yet stamped,
+  ## stamps the segment's current `.dat` byte length and content fingerprint;
+  ## for maps that called `observeLoc`, preserves their observed `segByteLen`
+  ## and stamps `segFingerprint` only when `segByteLen` matches the live size.
   var stamped = newSeqOfCap[SegmentZoneMap](maps.len)
   for zm in maps:
     var copyZm = zm
-    if copyZm.segByteLen == 0'u64:
-      copyZm.segByteLen = s.segmentDataBytes(copyZm.segId)
+    let liveLen = s.segmentDataBytes(copyZm.segId)
+    if copyZm.segByteLen == 0'u64 and copyZm.segFingerprint == 0'u64:
+      copyZm.segByteLen = liveLen
+      copyZm.segFingerprint = s.segmentFingerprint(copyZm.segId)
+    elif copyZm.segFingerprint == 0'u64 and copyZm.segByteLen == liveLen:
+      copyZm.segFingerprint = s.segmentFingerprint(copyZm.segId)
     stamped.add(copyZm)
   s.writeMeta(name, encodeZoneMaps(stamped), sync = sync)
 
 proc loadZoneMaps*(
     s: SegmentStore, name = "zonemaps"
 ): Result[seq[SegmentZoneMap], CowError] =
-  ## Loads and CRC32-verifies segment zone maps from `<name>.meta` on `s`,
-  ## marking any map whose segment `.dat` byte length has changed as `stale = true`
-  ## (forcing `matches` / `pruneSegments` to conservatively scan it).
+  ## Loads and CRC32-verifies segment zone maps from `meta_<name>.meta` on `s`,
+  ## marking any map whose segment `.dat` byte length or content fingerprint
+  ## has changed as `stale = true` (forcing `matches` / `pruneSegments` to
+  ## conservatively scan it).
   let raw = s.readMeta(name)
   if raw.isErr:
     return err(raw.error)
   var maps = decodeZoneMaps(raw.value).valueOr: return err(error)
   for i in 0 ..< maps.len:
-    let liveLen = s.segmentDataBytes(maps[i].segId)
-    if maps[i].segByteLen != liveLen:
+    if isMapStale(s, maps[i]):
       maps[i].stale = true
   ok(maps)
