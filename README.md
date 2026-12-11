@@ -13,18 +13,18 @@
 Instead of fighting move semantics or sharing raw mutable `ref` pointers across subsystems and OS threads, `nim-cow` provides one OS-style storage primitive — a **Copy-on-Write persistent `Volume`** inspired by ZFS/APFS, `/dev/shm`, and [logkv](https://github.com/fcecin/logkv):
 
 - **Binary by construction:** keys are raw byte sequences (`string`, `openArray[byte]`, fixed `[N, byte]` hashes, or order-preserving big-endian `cowKey(uint64)` / `cowKey(int64)`). Handles are fixed-size copyable POD structs (`BlockRef` = 24 bytes with 64-bit monotonic `gen`, `SnapId` = 16 bytes — `supportsCopyMem == true`).
-- **Zero-copy shared memory across subsystems & OS threads — zero GC heap ownership:** physical blocks, persistent B-tree nodes & byte keys, WAL/snapshot buffers, and locks allocate directly through libc `malloc`/`calloc`/`realloc`/`free`. Ephemeral OS writer threads can allocate, write, and exit safely **even without `-d:useMalloc`**, while unlocked `readView` pins blocks for concurrent memory-speed reads and stale/reclaimed handles fail cleanly with `cowStaleHandle`.
+- **Zero-copy shared memory across subsystems & OS threads — zero GC heap ownership:** physical blocks, persistent B-tree nodes & byte keys, WAL/snapshot buffers, `SegmentStore` state, and locks allocate directly through libc `malloc`/`calloc`/`realloc`/`free`. Ephemeral OS writer threads can allocate, write, and exit safely **even without `-d:useMalloc`**, while unlocked `readView` pins blocks for concurrent memory-speed reads and stale/reclaimed handles fail cleanly with `cowStaleHandle`.
 - **True O(1) Copy-on-Write snapshots & MVCC:**
-  - `snapshot()` increments a persistent path-copying B-tree root refcount in **O(1)** (~61 ns on 100k keys in release builds).
+  - `snapshot()` increments a persistent path-copying B-tree root refcount in **O(1)** (~61 ns on 100k keys in release builds) using an O(1) free-list snapshot table.
   - `clone(src, dst)` is **O(1)** in RAM (`reflink`) and logs a compact O(1) `Clone` op in the WAL; `save()` deduplicates shared physical blocks on disk.
   - `patch(key, offset, delta)` mutates in place (zero allocation) when unshared — advancing `gen` so older `BlockRef` handles stay strictly immutable — or clones on write automatically when any snapshot, clone, or concurrent reader pins the block.
-- **Crash-durable raw-FD persistence & replication:** checked OS-descriptor I/O (`open`/`write`/`pread`/`fsync`/`ftruncate` with `O_CLOEXEC` and `EINTR` loops on POSIX; `CreateFileW`/`WriteFile`/`FlushFileBuffers`/`SetEndOfFile`/`MoveFileExW` on Windows), atomic IEEE CRC32-framed WAL (`flush`) with automatic rollback on `ENOSPC`/`EIO`, deduplicated atomic compacted snapshots (`save`), exclusive directory locking (`<dir>/.lock`), mid-WAL corruption refusal, and sequence-checked replication (`exportFrames` / `applyFrames` / `exportSnapshot` / `applySnapshot`).
+- **Crash-durable raw-FD persistence & replication:** checked OS-descriptor I/O (`open`/`write`/`pread`/`fsync`/`ftruncate` with `O_CLOEXEC`, `EINTR` retry loops, `_FILE_OFFSET_BITS=64` on 32-bit POSIX, and `F_FULLFSYNC` on macOS; `CreateFileW`/`WriteFile`/`FlushFileBuffers`/`SetEndOfFile`/`MoveFileExW` with sharing retries on Windows), atomic per-header-CRC + IEEE CRC32-framed WAL (`flush`) with automatic rollback and poison guards on `ENOSPC`/`EIO`, deduplicated atomic compacted snapshots (`save`), exclusive directory locking (`<dir>/.lock`), mid-WAL corruption refusal, and WAL-before-rename sequence-checked replication (`exportFrames` / `applyFrames` / `exportSnapshot` / `applySnapshot`).
 - **Zero-SQL querying, indexing & cold segment pruning:**
-  - `cow/keyenc`: order-preserving binary tuple encoding (`bool`, `int8..int64`, `uint8..uint64`, canonical `float32`/`float64` with canonical `NaN`, ascending/descending escaped byte strings).
-  - `VolumeCursor` & `BTreeCursor`: O(log N) seekable, bidirectional, lock-free-during-iteration MVCC snapshot cursors.
-  - `cow/codec`: zero-dependency portable little-endian binary serializer (`cowEncode[T]` / `cowDecode[T]`) with range checks, recursion depth limits, holey enum checks, portable `Table`/`HashSet`/`Option`/`Opt`, and a decoded memory budget.
-  - `cow/index`: atomic secondary-indexed `Collection[T]` with per-namespace shared write locking, persisted index schema catalog validation, chunked `rebuildIndex`, `forceDelete`, and O(min * log max) ZigZag / leapfrog multi-index `intersect`.
-  - `cow/segments` + `cow/zonemap`: append-only CRC32 cold blob segments with O(1) drop, bounded read-FD LRU, sealed-segment immutability, atomic `.idx`/`.meta` files, and staleness-checked per-segment min/max zone maps + Bloom filters.
+  - `cow/keyenc`: order-preserving binary tuple encoding (`bool`, `int8..int64`, `uint8..uint64`, canonical `float32`/`float64` with canonical `NaN`, ascending/descending escaped byte strings & numeric types).
+  - `VolumeCursor` & `BTreeCursor`: O(log N) seekable (`seek`, forward or `reverse = true`), lock-free-during-iteration MVCC snapshot cursors.
+  - `cow/codec`: zero-dependency portable little-endian binary serializer (`cowEncode[T]` / `cowEncodeResult[T]` / `cowDecode[T]`) with integer & float range checks, recursion depth limits, holey enum checks, duplicate-key-checked portable `Table`/`HashSet`/`Option`/`Opt`, and symmetric encode/decode memory budgets.
+  - `cow/index`: atomic secondary-indexed `Collection[T]` with per-namespace shared write locking, atomic `get`, versioned persisted index catalog (`IndexDef.version`), all-or-nothing crash-atomic shadow-generation `rebuildIndex` / `autoSyncIndexes`, `scanPrimary`/`keys`, `forceDelete`, and O(min * log max) ZigZag / leapfrog multi-index `intersect`.
+  - `cow/segments` + `cow/zonemap`: libc-backed append-only `CREC` header-CRC + payload-CRC32 cold blob segments with O(1) drop, bounded read-FD LRU, sealed-segment immutability, `.idx` integrity checks, `meta_`-prefixed atomic `.meta` files, and content-fingerprinted per-segment min/max zone maps + Bloom filters.
 - **Built-in deterministic fault simulation:** `crash(corruptTail = true)`, `injectBitRot(h)` caught by per-block IEEE CRC32 (`cowBitRot`), `maxBytes` (`cowFull` / `ENOSPC`) quotas, and exact `CowStats` leak accounting.
 
 ---
@@ -67,7 +67,7 @@ main()
 
 ## Installation
 
-Requires **Nim `>= 2.2.0`** (`--mm:orc`, `--mm:arc`, or `--mm:atomicArc`; `--mm:refc` is unsupported) and [`results >= 0.5.1`](https://github.com/status-im/nim-results):
+Requires **Nim `>= 2.2.0`** (`--mm:orc`, `--mm:arc`, or `--mm:atomicArc`; `--mm:refc` is unsupported) and [`results >= 0.5.1`](https://github.com/arnetheduck/nim-results):
 
 ```bash
 nimble install https://github.com/fcecin/nim-cow
@@ -93,8 +93,8 @@ Importing `cow` re-exports all public user-facing modules while keeping internal
 | `cow/volume` | Single-level CoW persistent shared memory & MVCC cursors | `Volume`, `openVolume`, `put`, `patch`, `clone`, `alloc`, `link`, `snapshot`, `openCursor`, `readView`, `flush`, `save`, `exportFrames`, `applyFrames`, `applySnapshot`, `crash` |
 | `cow/btree` | Standalone libc-backed persistent path-copying CoW B-tree | `BTree`, `BTreeCursor`, `initBTree`, `initCursor`, `cloneShallow`, `scanRange`, `prefixStop` |
 | `cow/keyenc` | Lexicographically sortable binary tuple key encoder/decoder | `KeyEncoder`, `KeyDecoder`, `encodeI64`, `encodeF64`, `encodeString`, `encodeDescU64` |
-| `cow/codec` | Zero-dep portable binary serializer with safety budgets | `cowEncode`, `cowDecode`, `encodeInto`, `decodeFrom`, `MaxCodecDepth`, `DefaultMaxCodecBytes` |
-| `cow/index` | Atomic secondary-indexed collections & ZigZag intersection | `Collection`, `openCollection`, `indexDef`, `put`, `del`, `forceDelete`, `rebuildIndex`, `queryExact`, `queryRange`, `queryPrefix`, `intersect` |
+| `cow/codec` | Zero-dep portable binary serializer with safety budgets | `cowEncode`, `cowEncodeResult`, `cowDecode`, `encodeInto`, `decodeFrom`, `MaxCodecDepth`, `DefaultMaxCodecBytes` |
+| `cow/index` | Atomic secondary-indexed collections & ZigZag intersection | `Collection`, `openCollection`, `indexDef`, `put`, `get`, `del`, `forceDelete`, `rebuildIndex`, `keys`, `scanPrimary`, `queryExact`, `queryRange`, `queryPrefix`, `intersect` |
 | `cow/segments` | Append-only CRC32 cold blob segments, sidecar `.idx`, atomic `.meta` | `SegmentStore`, `SegmentLoc`, `openSegmentStore`, `append`, `read`, `sealIndex`, `preadIndexBody`, `iterRecords`, `dropSegment`, `writeMeta`, `readMeta` |
 | `cow/zonemap` | Per-segment min/max range & Bloom pruning with staleness checks | `SegmentZoneMap`, `BloomFilter`, `ZoneQuery`, `initZoneMap`, `observeLoc`, `saveZoneMaps`, `loadZoneMaps`, `pruneSegments` |
 | `cow/crc32` | Pure-Nim table-driven IEEE 802.3 CRC32 | `crc32`, `crc32Update` |
@@ -116,7 +116,8 @@ Importing `cow` re-exports all public user-facing modules while keeping internal
 ### Memory Model & Cross-Thread Safety
 
 - Works identically under `--mm:orc`, `--mm:arc`, and `--mm:atomicArc` (with `--threads:on` or `--threads:off` for single-threaded builds).
-- All internal shared state (`VolumeState`, `BlockArena`, `BTree` nodes/keys, pending WAL buffers, snapshot tables, and per-namespace `Collection` locks) lives in **libc memory** (`malloc`/`calloc`/`realloc`/`free`), never on a thread-local Nim GC heap. Ephemeral worker threads may open handles via `volumeById(volId)` or copied `Volume` handles, mutate keys, and exit without requiring `-d:useMalloc`.
+- All internal shared state (`VolumeState`, `BlockArena`, `BTree` nodes/keys, pending WAL buffers, snapshot tables, `SegmentStoreState`, and per-namespace `Collection` locks) lives in **libc memory** (`malloc`/`calloc`/`realloc`/`free`), never on a thread-local Nim GC heap. Ephemeral worker threads may open handles via `volumeById(volId)` or copied `Volume` / `SegmentStore` handles, mutate keys/segments, and exit without requiring `-d:useMalloc`.
+- **Note on Nim thread-local heap RSS:** While `nim-cow`'s shared memory is safely allocated and freed via libc even without `-d:useMalloc`, Nim's default thread-local allocator (`tlsf`/allocator pools) may retain per-thread heap pages when a process spawns and destroys thousands of short-lived OS threads that construct temporary Nim `string`/`seq` objects. Long-running servers that continuously spawn ephemeral threads (instead of using a thread pool) should compile with `-d:useMalloc` so the OS allocator reclaims those thread-local pages cleanly.
 - `BlockRef` is strictly immutable: an in-place `patch` advances the slot's 64-bit `gen`, causing reads via any pre-patch `BlockRef` to return `cowStaleHandle` rather than silently observing mutated bytes.
 
 ---
@@ -127,10 +128,10 @@ Importing `cow` re-exports all public user-facing modules while keeping internal
 2. **Why `close()` defaults to `flushFirst = false`:** `defer: vol.close()` intentionally drops unflushed pending writes unless you pass `close(flushFirst = true)`. This ensures an early error return inside a function never silently commits half-finished work to disk. When `flushFirst = true` is passed, any flush error is returned in `Result[void, CowError]` while still releasing the directory lock and memory.
 3. **Directory lock & `deleteData`:** Directory-backed volumes and segment stores acquire an exclusive non-blocking lock on `<dir>/.lock` (`flock(LOCK_EX | LOCK_NB)` with `O_CLOEXEC` on POSIX; exclusive `CreateFileW` on Windows). Passing `deleteData = true` acquires the lock **first** and deletes only `nim-cow`'s own files, never bypassing a live lock or removing unrelated files.
 4. **Crash & corruption policy:**
-   - Checked raw-FD writes roll back (`ftruncate`) on any `ENOSPC`/`EIO`/sync error so retries never append behind torn bytes or duplicate sequence numbers.
-   - `save()` writes `snapshot.cow.tmp` → `fsync` → atomic rename → `fsyncDir` **before** clearing `pendingOps`, advancing `durableFrameSeq`, or truncating `wal.cow`.
-   - On reopen, genuine torn tails at EOF are truncated in place via `ftruncate` + `fsync`. Mid-WAL corruption followed by intact later frames is **refused** with `cowCorrupt` unless `allowTruncateCorruptMidWal = true` is explicitly passed.
-   - Sealed `SegmentStore` segments (those with an `.idx`) are immutable and never truncated on corruption.
+   - Checked raw-FD writes roll back (`ftruncate`) on any `ENOSPC`/`EIO`/sync error and poison the writer handle if rollback itself fails, so retries never append behind torn bytes or duplicate sequence numbers.
+   - `save()` writes `snapshot.cow.tmp` → `fsync` → atomic rename → `fsyncDir` **before** clearing `pendingOps` or truncating `wal.cow` (advancing `durableFrameSeq` immediately once the rename completes so sequence numbers never collide even if `fsyncDir` fails). `applySnapshot()` truncates `wal.cow` before installing the new `snapshot.cow` so a mid-install crash can never mix a new snapshot with an older WAL.
+   - On reopen, genuine torn tails at EOF are truncated in place via `ftruncate` + `fsync`. Every WAL frame and `SegmentStore` record carries an independent header CRC32 (`headerCrc`) in addition to its payload CRC32, so mid-file bit-flips (even on all-zero or multi-megabyte records) are deterministically distinguished from torn tails and **refused** with `cowCorrupt` unless `allowTruncateCorruptMidWal = true` is explicitly passed.
+   - Sealed `SegmentStore` segments (those with an `.idx`) are immutable and never truncated on corruption; `.idx` checksums are verified on `openSegmentStore`.
 5. **Bounding WAL & RAM growth:**
    - For disk volumes, configure `autoCompactWalBytes` (and `autoCompactWalRatio`, default `2`) so `flush()` automatically compacts once `walBytes >= max(autoCompactWalBytes, liveBytes * autoCompactWalRatio)`.
    - For pure-RAM shared-memory volumes that never need WAL replay or replication, pass `openVolume(dir = "", trackWal = false)` to disable `pendingOps` accumulation completely.
@@ -161,15 +162,16 @@ Every fallible API returns `Result[T, CowError]` where `$err` formats the human-
 
 ## Zero-SQL Querying & Cold Archives
 
-See [examples/peer_and_archive_query.nim](examples/peer_and_archive_query.nim) for a complete runnable program (`nim c -r examples/peer_and_archive_query.nim`) demonstrating:
+See [examples/peer_and_archive_query.nim](examples/peer_and_archive_query.nim) for a complete runnable program (`nim c -r --outdir:build examples/peer_and_archive_query.nim`) demonstrating:
 
 1. **Composite sortable keys (`cow/keyenc`)** — `(region ASC, latencyMs ASC)` prefix scans.
-2. **Atomic secondary-indexed `Collection[T]` (`cow/index`)** — single, sparse, and multi-value tag indexes committed in one `WriteBatch`, persisted index catalog checking, chunked `rebuildIndex`, `forceDelete`, and ZigZag `intersect`.
-3. **Cold `SegmentStore` + `ZoneMap` pruning (`cow/segments`, `cow/zonemap`)** — min/max range + per-field Bloom filter pruning that skips >95% of cold segments while automatically forcing scans on stale/appended segments (`observeLoc` / `loadZoneMaps` / store-aware `pruneSegments(store, maps, q)`).
+2. **Atomic secondary-indexed `Collection[T]` (`cow/index`)** — single, sparse, and multi-value tag indexes committed in one `WriteBatch`, versioned index catalog migration (`IndexDef.version` + `autoSyncIndexes`), crash-atomic shadow-generation `rebuildIndex`, `forceDelete`, `VolumeCursor` streaming, and ZigZag `intersect`.
+3. **Cold `SegmentStore` + `ZoneMap` pruning (`cow/segments`, `cow/zonemap`)** — min/max range + per-field Bloom filter pruning that skips >95% of cold segments while automatically forcing scans on stale, appended, or same-size rewritten segments (`observeLoc` / `loadZoneMaps` / store-aware `pruneSegments(store, maps, q)`).
 
-### `cow/codec` Schema Evolution Note
+### `cow/codec` & `Collection` Contracts
 
-`cow/codec` encodes positional fields with no wire schema header or field tags. It is ideal for zero-boilerplate prototyping, caches, and stable value structs. If you need forward/backward schema evolution (adding, removing, or reordering fields on persisted records), supply a versioned custom `encode`/`decode` pair to `openCollection` or migrate records under a new namespace.
+- **Plain data objects & schema evolution (`cow/codec`):** `cow/codec` encodes positional fields with no wire schema header or field tags, supporting primitives, strings, sequences, arrays, tuples, enums, `Option`/`Opt`, `Table`/`HashSet`, and plain non-variant `object`s (rejecting `case` objects, `{.union.}`, bitfields, and stateful stdlib containers like `CountTable`/`Deque`/`HeapQueue`/`Atomic`/`Lock` at compile time). `Table` and `HashSet` entries serialize in hash-table iteration order (not canonical byte order). Use `cowEncodeResult[T]` when encoding untrusted or deeply nested values (`MaxCodecDepth = 32` recursive object levels, symmetric byte budget). For forward/backward schema evolution, supply a versioned custom `encode`/`decode` pair to `openCollection` or migrate records under a new namespace.
+- **Index versions & callback re-entrancy (`cow/index`):** Bump `IndexDef.version` whenever you change an existing index's extractor logic so `openCollection` detects the change (`cowSchemaMismatch`) and migrates atomically under `autoSyncIndexes = true`. Index `extract`, `encode`, and `decode` callbacks must be pure and must not re-enter mutating operations on the same `(Volume, namespace)`.
 
 ---
 
@@ -190,16 +192,16 @@ See [examples/peer_and_archive_query.nim](examples/peer_and_archive_query.nim) f
 nimble test
 
 # True ARC run
-nim c -r --mm:arc tests/test_cow_regressions.nim
+nim c -r --mm:arc --outdir:build tests/test_cow_regressions.nim
 
-# AddressSanitizer + LeakSanitizer (ORC or ARC)
-nim c -r --mm:orc --passC:-fsanitize=address --passL:-fsanitize=address tests/test_cow_query.nim
+# AddressSanitizer + LeakSanitizer (ORC or ARC; add -d:useMalloc to verify Nim-heap leaks too)
+nim c -r --mm:orc -d:useMalloc --passC:-fsanitize=address --passL:-fsanitize=address --outdir:build tests/test_cow_query.nim
 
 # ThreadSanitizer (Linux; disable ASLR if required by your kernel)
-setarch x86_64 -R nim c -r --threads:on --mm:orc --passC:-fsanitize=thread --passL:-fsanitize=thread tests/test_cow_mt.nim
+setarch x86_64 -R nim c -r --threads:on --mm:orc --passC:-fsanitize=thread --passL:-fsanitize=thread --outdir:build tests/test_cow_mt.nim
 
 # Run the full peer + cold-archive example
-nim c -r examples/peer_and_archive_query.nim
+nim c -r --outdir:build examples/peer_and_archive_query.nim
 ```
 
 ## License

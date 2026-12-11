@@ -21,6 +21,22 @@ jobs:
         mm: [orc, arc]
         mode: [debug, release]
         include:
+          - os: ubuntu-latest
+            nim: "2.4.2"
+            mm: orc
+            mode: release
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: atomicArc
+            mode: release
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: danger
+          - os: ubuntu-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: threads-off
           - os: macos-latest
             nim: "2.2.6"
             mm: orc
@@ -35,6 +51,7 @@ jobs:
         with:
           nim-version: ${{ matrix.nim }}
       - name: Install results dependency
+        shell: bash
         run: nimble install -y "results@>=0.5.1"
       - name: Run all tests and example
         shell: bash
@@ -43,6 +60,10 @@ jobs:
           FLAGS="--mm:${{ matrix.mm }} --hints:off --outdir:build"
           if [ "${{ matrix.mode }}" = "release" ]; then
             FLAGS="$FLAGS -d:release"
+          elif [ "${{ matrix.mode }}" = "danger" ]; then
+            FLAGS="$FLAGS -d:danger"
+          elif [ "${{ matrix.mode }}" = "threads-off" ]; then
+            FLAGS="$FLAGS --threads:off"
           fi
           for t in tests/test_cow_*.nim; do
             echo "=== $t (${{ matrix.mm }} ${{ matrix.mode }}) ==="
@@ -64,21 +85,34 @@ jobs:
         with:
           nim-version: "2.2.6"
       - name: Install results dependency
+        shell: bash
         run: nimble install -y "results@>=0.5.1"
-      - name: ASan + LeakSanitizer across all tests and example
+      - name: ASan + LeakSanitizer (default Nim allocator — verifies off-GC ephemeral threads)
+        shell: bash
         run: |
           mkdir -p build
           ASAN="--mm:${{ matrix.mm }} --passC:-fsanitize=address --passL:-fsanitize=address --hints:off --outdir:build"
           for t in tests/test_cow_*.nim; do
-            echo "=== ASan+LSan: $t (${{ matrix.mm }}) ==="
+            echo "=== ASan+LSan default: $t (${{ matrix.mm }}) ==="
+            nim c -r $ASAN "$t"
+          done
+          nim c -r $ASAN examples/peer_and_archive_query.nim
+      - name: ASan + LeakSanitizer (-d:useMalloc — full Nim-heap + libc leak verification)
+        shell: bash
+        run: |
+          mkdir -p build
+          ASAN="--mm:${{ matrix.mm }} -d:useMalloc --passC:-fsanitize=address --passL:-fsanitize=address --hints:off --outdir:build"
+          for t in tests/test_cow_*.nim; do
+            echo "=== ASan+LSan useMalloc: $t (${{ matrix.mm }}) ==="
             nim c -r $ASAN "$t"
           done
           nim c -r $ASAN examples/peer_and_archive_query.nim
       - name: ThreadSanitizer on multi-threaded suites
+        shell: bash
         run: |
           mkdir -p build
           TSAN="--mm:${{ matrix.mm }} --threads:on --passC:-fsanitize=thread --passL:-fsanitize=thread --hints:off --outdir:build"
-          for t in tests/test_cow_mt.nim tests/test_cow_query_mt.nim tests/test_cow_regressions.nim; do
+          for t in tests/test_cow_mt.nim tests/test_cow_query_mt.nim tests/test_cow_hardening.nim tests/test_cow_regressions.nim; do
             echo "=== TSan: $t (${{ matrix.mm }}) ==="
             nim c $TSAN "$t"
             bin="build/$(basename "$t" .nim)"
@@ -94,8 +128,10 @@ jobs:
         with:
           nim-version: "2.2.6"
       - name: Install results dependency
+        shell: bash
         run: nimble install -y "results@>=0.5.1"
       - name: Verify nim doc generates cleanly with zero warnings
+        shell: bash
         run: |
           mkdir -p build/docs
           for m in cow.nim cow/types.nim cow/volume.nim cow/btree.nim cow/keyenc.nim cow/codec.nim cow/index.nim cow/segments.nim cow/zonemap.nim cow/crc32.nim; do
@@ -103,6 +139,7 @@ jobs:
             nim doc --hints:off --warningAsError:BrokenLink --outdir:build/docs "$m"
           done
       - name: Compile and execute README Quickstart verbatim
+        shell: bash
         run: |
           python3 - <<'PY'
           import re
@@ -111,9 +148,23 @@ jobs:
           assert m, "Quickstart snippet not found in README.md"
           open("build/quickstart.nim", "w").write(m.group(1) + "\n")
           PY
-          nim c -r --hints:off -o:build/quickstart build/quickstart.nim
-      - name: Clean-room Nimble install check
+          nim c -r --path:. --hints:off -o:build/quickstart build/quickstart.nim
+      - name: Clean-room Nimble install & external consumer check
+        shell: bash
         run: |
-          mkdir -p /tmp/nimble_clean
-          nimble --nimbleDir:/tmp/nimble_clean install -y .
+          rm -rf /tmp/nimble_clean /tmp/cow_consumer
+          mkdir -p /tmp/nimble_clean /tmp/cow_consumer
+          nimble --nimbleDir:/tmp/nimble_clean install -y
           nimble check
+          cat <<'EOF' > /tmp/cow_consumer/app.nim
+          import cow
+          proc main() =
+            let v = openVolume().get()
+            defer: v.close()
+            discard v.put("hello", "world").get()
+            doAssert v.readString(v.open("hello").get()).get() == "world"
+          main()
+          EOF
+          PKG_DIR="/tmp/nimble_clean/pkgs2"
+          if [ ! -d "$PKG_DIR" ]; then PKG_DIR="/tmp/nimble_clean/pkgs"; fi
+          nim c -r --clearNimblePath --nimblePath:"$PKG_DIR" --hints:off -o:/tmp/cow_consumer/app /tmp/cow_consumer/app.nim
