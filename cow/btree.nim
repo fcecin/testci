@@ -84,12 +84,13 @@ proc freeStoredKey[K](sk: var auto) {.inline, gcsafe.} =
       `=destroy`(sk)
     wasMoved(sk)
 
-proc clearMovedKey[K](sk: var auto) {.inline, gcsafe.} =
+proc moveStoredKey[K](sk: var auto): auto {.inline, gcsafe.} =
   when K is string:
+    result = sk
     sk.data = nil
     sk.len = 0
   else:
-    wasMoved(sk)
+    move(sk)
 
 proc readStoredKey[K](sk: auto): K {.inline, gcsafe.} =
   when K is string:
@@ -328,15 +329,13 @@ proc splitChild[K, V](
   let mid = BTreeOrder - 1
   let fullN = int(full.nKeys)
 
-  let midKey = full.keys[mid]
-  clearMovedKey[K](full.keys[mid])
+  let midKey = moveStoredKey[K](full.keys[mid])
   let midVal = move(full.vals[mid])
 
   let rightN = fullN - (mid + 1)
   for j in 0 ..< rightN:
     let srcIdx = mid + 1 + j
-    right.keys[j] = full.keys[srcIdx]
-    clearMovedKey[K](full.keys[srcIdx])
+    right.keys[j] = moveStoredKey[K](full.keys[srcIdx])
     right.vals[j] = move(full.vals[srcIdx])
   right.nKeys = uint8(rightN)
   full.nKeys = uint8(mid)
@@ -350,8 +349,7 @@ proc splitChild[K, V](
   let pN = int(parent.nKeys)
   var j = pN
   while j > idx:
-    parent.keys[j] = parent.keys[j - 1]
-    clearMovedKey[K](parent.keys[j - 1])
+    parent.keys[j] = moveStoredKey[K](parent.keys[j - 1])
     parent.vals[j] = move(parent.vals[j - 1])
     dec j
   parent.keys[idx] = midKey
@@ -386,8 +384,7 @@ proc insertNonFullCow[K, V](
     if cur.leaf:
       var j = nk
       while j > i:
-        cur.keys[j] = cur.keys[j - 1]
-        clearMovedKey[K](cur.keys[j - 1])
+        cur.keys[j] = moveStoredKey[K](cur.keys[j - 1])
         cur.vals[j] = move(cur.vals[j - 1])
         dec j
       cur.keys[i] = storeKey[K](key)
@@ -460,13 +457,11 @@ proc mergeChildren[K, V](
   let lN = int(left.nKeys)
   let rN = int(right.nKeys)
 
-  left.keys[lN] = node.keys[idx]
-  clearMovedKey[K](node.keys[idx])
+  left.keys[lN] = moveStoredKey[K](node.keys[idx])
   left.vals[lN] = move(node.vals[idx])
 
   for j in 0 ..< rN:
-    left.keys[lN + 1 + j] = right.keys[j]
-    clearMovedKey[K](right.keys[j])
+    left.keys[lN + 1 + j] = moveStoredKey[K](right.keys[j])
     left.vals[lN + 1 + j] = move(right.vals[j])
 
   if not left.leaf:
@@ -478,8 +473,7 @@ proc mergeChildren[K, V](
 
   let pN = int(node.nKeys)
   for j in idx ..< pN - 1:
-    node.keys[j] = node.keys[j + 1]
-    clearMovedKey[K](node.keys[j + 1])
+    node.keys[j] = moveStoredKey[K](node.keys[j + 1])
     node.vals[j] = move(node.vals[j + 1])
   for j in (idx + 1) ..< pN:
     node.children[j] = node.children[j + 1]
@@ -503,12 +497,10 @@ proc borrowFromPrev[K, V](
 
   var j = cN
   while j > 0:
-    child.keys[j] = child.keys[j - 1]
-    clearMovedKey[K](child.keys[j - 1])
+    child.keys[j] = moveStoredKey[K](child.keys[j - 1])
     child.vals[j] = move(child.vals[j - 1])
     dec j
-  child.keys[0] = node.keys[idx - 1]
-  clearMovedKey[K](node.keys[idx - 1])
+  child.keys[0] = moveStoredKey[K](node.keys[idx - 1])
   child.vals[0] = move(node.vals[idx - 1])
 
   if not child.leaf:
@@ -519,8 +511,7 @@ proc borrowFromPrev[K, V](
     child.children[0] = sibling.children[sN]
     sibling.children[sN] = nil
 
-  node.keys[idx - 1] = sibling.keys[sN - 1]
-  clearMovedKey[K](sibling.keys[sN - 1])
+  node.keys[idx - 1] = moveStoredKey[K](sibling.keys[sN - 1])
   node.vals[idx - 1] = move(sibling.vals[sN - 1])
   child.nKeys = uint8(cN + 1)
   sibling.nKeys = uint8(sN - 1)
@@ -539,19 +530,16 @@ proc borrowFromNext[K, V](
   let cN = int(child.nKeys)
   let sN = int(sibling.nKeys)
 
-  child.keys[cN] = node.keys[idx]
-  clearMovedKey[K](node.keys[idx])
+  child.keys[cN] = moveStoredKey[K](node.keys[idx])
   child.vals[cN] = move(node.vals[idx])
   if not child.leaf:
     child.children[cN + 1] = sibling.children[0]
 
-  node.keys[idx] = sibling.keys[0]
-  clearMovedKey[K](sibling.keys[0])
+  node.keys[idx] = moveStoredKey[K](sibling.keys[0])
   node.vals[idx] = move(sibling.vals[0])
 
   for j in 0 ..< sN - 1:
-    sibling.keys[j] = sibling.keys[j + 1]
-    clearMovedKey[K](sibling.keys[j + 1])
+    sibling.keys[j] = moveStoredKey[K](sibling.keys[j + 1])
     sibling.vals[j] = move(sibling.vals[j + 1])
   if not sibling.leaf:
     for j in 0 ..< sN:
@@ -609,8 +597,7 @@ proc deleteFromNodeCow[K, V](
     if node.leaf:
       freeStoredKey[K](node.keys[idx])
       for j in idx ..< nk - 1:
-        node.keys[j] = node.keys[j + 1]
-        clearMovedKey[K](node.keys[j + 1])
+        node.keys[j] = moveStoredKey[K](node.keys[j + 1])
         node.vals[j] = move(node.vals[j + 1])
       node.nKeys = uint8(nk - 1)
       return true
@@ -965,15 +952,11 @@ proc `=destroy`*[K, V](c: BTreeCursor[K, V]) =
     releaseNode(c.root)
   `=destroy`(c.stack)
 
-proc `=sink`*[K, V](dest: var BTreeCursor[K, V], src: BTreeCursor[K, V]) =
-  if dest.ownsRoot and not dest.root.isNil:
-    releaseNode(dest.root)
-  dest.root = src.root
-  dest.stack = src.stack
-  dest.valid = src.valid
-  dest.ownsRoot = src.ownsRoot
-
 proc `=copy`*[K, V](dest: var BTreeCursor[K, V], src: BTreeCursor[K, V]) =
+  if dest.root == src.root and dest.ownsRoot == src.ownsRoot:
+    dest.stack = src.stack
+    dest.valid = src.valid
+    return
   if src.ownsRoot and not src.root.isNil:
     retainNode(src.root)
   if dest.ownsRoot and not dest.root.isNil:
@@ -982,6 +965,16 @@ proc `=copy`*[K, V](dest: var BTreeCursor[K, V], src: BTreeCursor[K, V]) =
   dest.stack = src.stack
   dest.valid = src.valid
   dest.ownsRoot = src.ownsRoot
+
+proc `=dup`*[K, V](src: BTreeCursor[K, V]): BTreeCursor[K, V] =
+  if src.ownsRoot and not src.root.isNil:
+    retainNode(src.root)
+  BTreeCursor[K, V](
+    root: src.root,
+    stack: src.stack,
+    valid: src.valid,
+    ownsRoot: src.ownsRoot,
+  )
 
 proc initCursor*[K, V](t: BTree[K, V]): BTreeCursor[K, V] {.gcsafe.} =
   ## Creates an unpositioned cursor holding an O(1) CoW snapshot of `t`.
