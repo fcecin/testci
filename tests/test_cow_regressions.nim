@@ -253,17 +253,19 @@ suite "nim-cow adversarial regression suite":
     check rv.exists("good") and not rv.exists("backup")
 
   test "hostile CRC-valid counts in WAL, snapshot, and ZoneMap fail cleanly without OOM":
-    # 28-byte crafted WAL frame claiming opCount = 0xFFFFFFFF
-    var badWal = newSeq[byte](28)
+    # 32-byte crafted WAL frame claiming opCount = 0xFFFFFFFF (with valid headerCrc & frameCrc)
+    var badWal = newSeq[byte](32)
     for i in 0 ..< 4: badWal[i] = WalMagic[i]
     badWal[4] = 1'u8 # version 1
     badWal[8] = 1'u8 # seq 1
     badWal[16] = 4'u8 # payloadLen 4
-    for i in 24 ..< 28: badWal[i] = 0xFF'u8 # opCount = 0xFFFFFFFF
-    var c = crc32Update(0xFFFFFFFF'u32, badWal.toOpenArray(0, 19))
-    c = crc32Update(c, badWal.toOpenArray(24, 27))
+    let hc = crc32(badWal.toOpenArray(0, 19))
+    for i in 0 ..< 4: badWal[20 + i] = byte((hc shr (i * 8)) and 0xFF'u32)
+    for i in 28 ..< 32: badWal[i] = 0xFF'u8 # opCount = 0xFFFFFFFF
+    var c = crc32Update(0xFFFFFFFF'u32, badWal.toOpenArray(0, 23))
+    c = crc32Update(c, badWal.toOpenArray(28, 31))
     let fc = not c
-    for i in 0 ..< 4: badWal[20 + i] = byte((fc shr (i * 8)) and 0xFF'u32)
+    for i in 0 ..< 4: badWal[24 + i] = byte((fc shr (i * 8)) and 0xFF'u32)
     let decW = decodeWalFrames(badWal)
     check decW.truncatedTail and decW.frames.len == 0
 

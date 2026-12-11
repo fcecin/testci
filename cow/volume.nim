@@ -282,48 +282,7 @@ proc appendRawDelRangeOp(b: var CBuf, startKey: string, hasStop: bool, stopKey: 
   else:
     b.bufPutU32(0'u32)
 
-proc buildWalFrameFromRawOps(
-    seqNo: uint64,
-    opCount: int,
-    part1: ptr UncheckedArray[byte],
-    part1Len: int,
-    part2: openArray[byte] = [],
-): Result[seq[byte], CowError] {.gcsafe.} =
-  ## Builds a CRC32-framed WAL frame directly from raw encoded op bytes.
-  if uint64(opCount) > uint64(high(uint32)):
-    return err(cowErr(cowFull, "WAL frame op count exceeds uint32 limit"))
-  let payloadLen64 = 4'u64 + uint64(part1Len) + uint64(part2.len)
-  if payloadLen64 > WalMaxPayloadBytes:
-    return err(cowErr(cowFull, "WAL frame payload exceeds maximum 4GB limit"))
-  let payloadLen = int(payloadLen64)
-  let totalLen = WalHeaderSize + payloadLen
-  var frame = newSeq[byte](totalLen)
-  # Header [0..19]: magic(4) + version(4) + seqNo(8) + payloadLen(4)
-  for i in 0 ..< 4:
-    frame[i] = WalMagic[i]
-  var v = FormatVersion
-  for i in 0 ..< 4:
-    frame[4 + i] = byte((v shr (i * 8)) and 0xFF'u32)
-  for i in 0 ..< 8:
-    frame[8 + i] = byte((seqNo shr (i * 8)) and 0xFF'u64)
-  let plU32 = uint32(payloadLen64)
-  for i in 0 ..< 4:
-    frame[16 + i] = byte((plU32 shr (i * 8)) and 0xFF'u32)
-  # Payload starts at WalHeaderSize (24): opCount(4) + part1 + part2
-  let ocU32 = uint32(opCount)
-  for i in 0 ..< 4:
-    frame[WalHeaderSize + i] = byte((ocU32 shr (i * 8)) and 0xFF'u32)
-  if part1Len > 0:
-    copyMem(addr frame[WalHeaderSize + 4], part1, part1Len)
-  if part2.len > 0:
-    copyMem(addr frame[WalHeaderSize + 4 + part1Len], unsafeAddr part2[0], part2.len)
-  # CRC32 over header[0..19] + payload[24 ..< totalLen]
-  var crc = crc32Update(0xFFFFFFFF'u32, frame.toOpenArray(0, 19))
-  crc = crc32Update(crc, frame.toOpenArray(WalHeaderSize, totalLen - 1))
-  let finalCrc = not crc
-  for i in 0 ..< 4:
-    frame[20 + i] = byte((finalCrc shr (i * 8)) and 0xFF'u32)
-  ok(frame)
+# (WAL frame framing uses shared `wal.buildWalFrameFromRawOps`.)
 
 # --- Lifecycle & handle refcounting ------------------------------------------
 
