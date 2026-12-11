@@ -2,29 +2,33 @@
 ##
 ## Used automatically as the default record serializer by `cow/index.openCollection[T]`
 ## so callers do not have to hand-write `encode`/`decode` procs for plain Nim
-## objects, tuples, enums, sets, strings, arrays, sequences, `Option`/`Opt`,
+## data objects, tuples, enums, sets, strings, arrays, sequences, `Option`/`Opt`,
 ## `Table`/`OrderedTable`, and `HashSet`/`OrderedSet`.
 ##
 ## Wire & safety guarantees:
+## * Plain value data objects only: rejects `ref`, `ptr`, `pointer`, `cstring`,
+##   `proc`, `{.union.}`, bitfields, direct/inherited `case` object variants,
+##   and internal stateful stdlib containers (`CountTable`, `Deque`, `HeapQueue`,
+##   `Atomic`, `Lock`, `Cond`, etc.) at compile time on both encode and decode.
 ## * Little-endian and portable across 32-bit and 64-bit targets (`int`, `uint`,
 ##   and `enum` use fixed 64-bit widths).
-## * Enforces strict scalar subrange bounds (`Natural`, `range[a..b]`, `Time`),
-##   exact member checks for holey enums, canonical `set` ordering, recursion
-##   depth limits (`MaxCodecDepth = 64`), and a decoded memory budget
-##   (`DefaultMaxCodecBytes = 64 MiB`) to prevent allocation amplification and
-##   stack overflow on untrusted inputs.
-## * Rejects `ref`, `ptr`, `pointer`, `cstring`, `proc`, and `case` object
-##   variants at compile time (both encode and decode) to uphold share-nothing
-##   value semantics.
-##
-## Schema evolution note: `cow/codec` writes positional fields with no field
-## tags or schema header. If you add, remove, or reorder fields on a persisted
-## record type, either wrap it in a versioned custom `encode`/`decode` pair or
-## migrate records under a new collection namespace.
+## * Enforces strict scalar subrange bounds (integers, `char`, `enum`, AND
+##   `float32`/`float64` ranges including `NaN` rejection under debug, release,
+##   and `-d:danger`), exact member checks for holey enums, canonical `set`
+##   ordering, duplicate-key rejection in `Table`/`HashSet`, recursion depth
+##   limits (`MaxCodecDepth = 64`, ~32 object-in-seq nesting levels), and a
+##   strict decoded memory budget (`DefaultMaxCodecBytes = 64 MiB`).
+## * Note on `Table`/`HashSet` wire bytes: Nim's unordered hash tables iterate
+##   in bucket order, so two equal `Table`/`HashSet` values may encode to
+##   different byte orders (`OrderedTable`/`OrderedSet` preserve insertion order).
+## * Schema evolution note: `cow/codec` writes positional fields with no field
+##   tags or schema header. If you add, remove, or reorder fields on a persisted
+##   record type, either wrap it in a versioned custom `encode`/`decode` pair or
+##   migrate records under a new collection namespace.
 
 {.push raises: [].}
 
-import std/[macros, options, sets, tables, typetraits]
+import std/[macros, options, sets, strutils, tables, typetraits]
 import results
 import ./types
 
@@ -32,25 +36,105 @@ export results
 
 const
   MaxCodecDepth* = 64
-    ## Maximum nested container/object recursion depth permitted by `cowDecode`.
+    ## Maximum nested container/object recursion depth permitted by `cowEncodeResult`
+    ## and `cowDecode` (note: an object stored inside a `seq` consumes 2 depth levels,
+    ## so recursive `object -> seq[object]` chains support up to 32 object levels).
   DefaultMaxCodecBytes* = 64 * 1024 * 1024
     ## Default decoded memory budget (64 MiB) guarding against amplification attacks.
 
-macro isCaseObject(T: typedesc): untyped =
-  ## Compile-time check detecting `case` variant branches in an `object` type.
-  proc hasRecCase(n: NimNode): bool =
-    if n.kind == nnkRecCase:
+macro codecObjectError(T: typedesc): untyped =
+  ## Compile-time validator returning `""` for plain supported value objects or
+  ## a descriptive error message for `case` objects (including inherited ones),
+  ## `{.union.}` / bitfield objects, or unsupported stateful stdlib containers.
+  proc hasPragmaIdent(n: NimNode, target: string): bool =
+    if n.kind == nnkIdent and $n == target:
       return true
+    if n.kind == nnkSym and $n == target:
+      return true
+    if n.kind == nnkExprColonExpr and n.len >= 1:
+      return hasPragmaIdent(n[0], target)
     for ch in n:
-      if hasRecCase(ch):
+      if hasPragmaIdent(ch, target):
         return true
     false
+
+  proc inspectNode(n: NimNode, typeName: string, seen: var seq[string]): string =
+    if n.isNil:
+      return ""
+    case n.kind
+    of nnkRecCase:
+      return "cow/codec does not support case object variants (`" & typeName & "`); provide custom encode/decode procs"
+    of nnkPragmaExpr:
+      if n.len >= 2 and (hasPragmaIdent(n[1], "union") or hasPragmaIdent(n[1], "bitsize")):
+        return "cow/codec does not support union or bitfield objects (`" & typeName & "`)"
+      for ch in n:
+        let r = inspectNode(ch, typeName, seen)
+        if r.len > 0: return r
+    of nnkPragma:
+      if hasPragmaIdent(n, "union") or hasPragmaIdent(n, "bitsize"):
+        return "cow/codec does not support union or bitfield objects (`" & typeName & "`)"
+    of nnkOfInherit:
+      if n.len >= 1:
+        var base = n[0]
+        if base.kind == nnkBracketExpr and base.len >= 1:
+          base = base[0]
+        if base.kind == nnkSym:
+          let key = $base & ":" & $base.lineInfoObj().line
+          if key notin seen:
+            seen.add(key)
+            let bImpl = getTypeImpl(base)
+            let r = inspectNode(bImpl, typeName, seen)
+            if r.len > 0: return r
+    of nnkObjectTy:
+      for ch in n:
+        let r = inspectNode(ch, typeName, seen)
+        if r.len > 0: return r
+    else:
+      for ch in n:
+        let r = inspectNode(ch, typeName, seen)
+        if r.len > 0: return r
+    ""
+
+  var tSym = getTypeImpl(T)
+  if tSym.kind == nnkBracketExpr and tSym.len >= 2:
+    tSym = tSym[1]
+  while tSym.kind == nnkDistinctTy:
+    tSym = getTypeImpl(tSym)
+
+  var baseSym = tSym
+  if baseSym.kind == nnkBracketExpr and baseSym.len >= 1:
+    baseSym = baseSym[0]
+  let typeName = repr(T)
+
+  if baseSym.kind == nnkSym:
+    let nm = $baseSym
+    let def = baseSym.getImpl()
+    let defFile = def.lineInfoObj().filename
+    if nm in ["CountTable", "Deque", "HeapQueue", "Atomic", "Lock", "RLock", "Cond", "Channel", "Thread", "File"] and
+        ("tables.nim" in defFile or "deques.nim" in defFile or "heapqueue.nim" in defFile or
+         "atomics.nim" in defFile or "locks.nim" in defFile or "rlocks.nim" in defFile or
+         "channels.nim" in defFile or "typedthreads.nim" in defFile or "syncio.nim" in defFile or
+         "system.nim" in defFile or "syslocks.nim" in defFile):
+      return newLit(
+        "cow/codec does not support stateful container/synchronization type `" & typeName &
+        "`; use plain data objects or provide custom encode/decode procs"
+      )
+    # Check declaration pragmas (e.g. `{.union.}`) on the type symbol's TypeDef!
+    if def.kind == nnkTypeDef and def.len >= 1:
+      if hasPragmaIdent(def[0], "union"):
+        return newLit("cow/codec does not support union objects (`" & typeName & "`)")
+      var seenDef: seq[string]
+      let rDef = inspectNode(def, typeName, seenDef)
+      if rDef.len > 0:
+        return newLit(rDef)
+
   var impl = getTypeImpl(T)
   if impl.kind == nnkBracketExpr and impl.len >= 2:
     impl = getTypeImpl(impl[1])
   while impl.kind in {nnkSym, nnkDistinctTy}:
     impl = getTypeImpl(impl)
-  newLit(hasRecCase(impl))
+  var seen: seq[string]
+  newLit(inspectNode(impl, typeName, seen))
 
 macro assignHoleyEnum(T: typedesc, ordVal: int64, outVal: untyped): untyped =
   ## Generates an O(1) `case` checking `ordVal` against every declared member
@@ -76,11 +160,74 @@ macro assignHoleyEnum(T: typedesc, ordVal: int64, outVal: untyped): untyped =
     )
   result.add(nnkElse.newTree(newLit(false)))
 
+{.push warning[UnsafeDefault]: off.}
 proc initCodecVal[T](): T {.inline, gcsafe.} =
   when T is range:
     low(T)
   else:
     default(T)
+{.pop.}
+
+proc minWireBytes[T](): int {.compileTime.} =
+  ## Guaranteed minimum serialized byte length of any valid value of type `T`.
+  ## Terminates for recursive `object -> seq[object]` types because variable-
+  ## length containers stop recursion at their 4-byte length prefix (or 1-byte tag).
+  when T is bool or T is char or T is uint8 or T is int8:
+    1
+  elif T is uint16 or T is int16:
+    2
+  elif T is uint32 or T is int32 or T is float32:
+    4
+  elif T is uint64 or T is int64 or T is int or T is uint or T is float64 or T is enum:
+    8
+  elif T is string or T is seq or T is set or T is Table or T is OrderedTable or
+      T is HashSet or T is OrderedSet:
+    4
+  elif T is Option or T is Opt:
+    1
+  elif T is array:
+    when len(T) == 0:
+      0
+    else:
+      len(T) * minWireBytes[typeof(default(T)[low(T)])]()
+  elif T is distinct:
+    minWireBytes[distinctBase(T)]()
+  elif T is object or T is tuple:
+    var sum = 0
+    var dummy: T
+    for f in fields(dummy):
+      sum += minWireBytes[typeof(f)]()
+    sum
+  else:
+    1
+
+proc nextPow2U64(n: uint64): uint64 {.inline.} =
+  var p = 8'u64
+  while p < n and p <= (high(uint64) shr 1):
+    p = p shl 1
+  p
+
+proc hashTableBudgetBytes(n: uint64, slotBytes: uint64): uint64 {.inline.} =
+  ## Realistic memory footprint of Nim's open-addressed `Table`/`HashSet`
+  ## (bucket array sized to `nextPow2(n * 3 / 2)` times `slotBytes`).
+  if n == 0'u64:
+    return 0'u64
+  if n > high(uint64) div 4'u64:
+    return high(uint64)
+  let cap = nextPow2U64((n * 3'u64) div 2'u64 + 1'u64)
+  if cap > high(uint64) div slotBytes:
+    return high(uint64)
+  cap * slotBytes
+
+proc seqBudgetCharge(n: uint64, elemSize: int, elemMinWire: int): uint64 {.inline.} =
+  let perElem =
+    if elemSize == 0 or elemMinWire == 0:
+      64'u64
+    else:
+      uint64(max(1, elemSize))
+  if n > high(uint64) div perElem:
+    return high(uint64)
+  n * perElem
 
 proc putLE16(dst: var seq[byte], v: uint16) {.inline.} =
   dst.add(byte(v and 0xFF'u16))
@@ -141,100 +288,171 @@ proc u32ToBoundedLen(v: uint32, maxAllowed: int, outLen: var int): bool {.inline
   outLen = int(v)
   true
 
-proc encodeIntoImpl[T](dst: var seq[byte], val: T, depth: int) {.gcsafe, raises: [].} =
-  doAssert depth <= MaxCodecDepth, "cow/codec: maximum encoding nesting depth exceeded"
+proc encodeIntoResultImpl[T](
+    dst: var seq[byte], val: T, depth: int, budget: var int, enforceBudget: bool
+): Result[void, CowError] {.gcsafe, raises: [].} =
+  if depth > MaxCodecDepth:
+    return err(cowErr(cowCodec, "codec: maximum encoding nesting depth exceeded"))
   when T is bool:
     dst.add(if val: 1'u8 else: 0'u8)
+    ok()
   elif T is char:
     dst.add(byte(val))
+    ok()
   elif T is uint8:
     dst.add(uint8(val))
+    ok()
   elif T is int8:
     dst.add(cast[uint8](int8(val)))
+    ok()
   elif T is uint16:
     dst.putLE16(uint16(val))
+    ok()
   elif T is int16:
     dst.putLE16(cast[uint16](int16(val)))
+    ok()
   elif T is uint32:
     dst.putLE32(uint32(val))
+    ok()
   elif T is int32:
     dst.putLE32(cast[uint32](int32(val)))
+    ok()
   elif T is uint64:
     dst.putLE64(uint64(val))
+    ok()
   elif T is int64:
     dst.putLE64(cast[uint64](int64(val)))
+    ok()
   elif T is int:
     dst.putLE64(cast[uint64](int64(val)))
+    ok()
   elif T is uint:
     dst.putLE64(uint64(val))
+    ok()
   elif T is float32:
     dst.putLE32(cast[uint32](val))
+    ok()
   elif T is float64:
     dst.putLE64(cast[uint64](val))
+    ok()
   elif T is enum:
     dst.putLE64(cast[uint64](int64(ord(val))))
+    ok()
   elif T is string:
-    doAssert uint64(val.len) <= uint64(high(uint32)), "cow/codec: string length exceeds uint32"
+    if uint64(val.len) > uint64(high(uint32)):
+      return err(cowErr(cowCodec, "codec: string length exceeds uint32"))
+    if enforceBudget:
+      let cr = chargeBudget(budget, uint64(max(1, val.len)))
+      if cr.isErr: return err(cr.error)
     dst.putLE32(uint32(val.len))
     if val.len > 0:
       let oldLen = dst.len
       dst.setLen(oldLen + val.len)
       copyMem(addr dst[oldLen], unsafeAddr val[0], val.len)
+    ok()
   elif T is seq:
-    doAssert uint64(val.len) <= uint64(high(uint32)), "cow/codec: seq length exceeds uint32"
-    dst.putLE32(uint32(val.len))
-    when typeof(val[0]) is byte:
+    if uint64(val.len) > uint64(high(uint32)):
+      return err(cowErr(cowCodec, "codec: seq length exceeds uint32"))
+    type ElemT = typeof(val[0])
+    when ElemT is array and sizeof(ElemT) == 0:
+      {.error: "cow/codec does not support seq of zero-length arrays (`" & $T & "`)".}
+    elif ElemT is byte and ElemT isnot range:
+      if enforceBudget:
+        let cr = chargeBudget(budget, uint64(max(1, val.len)))
+        if cr.isErr: return err(cr.error)
+      dst.putLE32(uint32(val.len))
       if val.len > 0:
         let oldLen = dst.len
         dst.setLen(oldLen + val.len)
         copyMem(addr dst[oldLen], unsafeAddr val[0], val.len)
+      ok()
     else:
+      if enforceBudget and val.len > 0:
+        const minW = minWireBytes[ElemT]()
+        let cr = chargeBudget(budget, seqBudgetCharge(uint64(val.len), sizeof(ElemT), minW))
+        if cr.isErr: return err(cr.error)
+      dst.putLE32(uint32(val.len))
       for item in val:
-        encodeIntoImpl(dst, item, depth + 1)
+        let r = encodeIntoResultImpl(dst, item, depth + 1, budget, enforceBudget)
+        if r.isErr: return err(r.error)
+      ok()
   elif T is array:
     for item in val:
-      encodeIntoImpl(dst, item, depth + 1)
+      let r = encodeIntoResultImpl(dst, item, depth + 1, budget, enforceBudget)
+      if r.isErr: return err(r.error)
+    ok()
   elif T is set:
+    if enforceBudget:
+      let cr = chargeBudget(budget, uint64(max(1, sizeof(T))))
+      if cr.isErr: return err(cr.error)
     var cnt = 0'u32
     for _ in val:
       inc cnt
     dst.putLE32(cnt)
     for item in val:
-      encodeIntoImpl(dst, item, depth + 1)
+      let r = encodeIntoResultImpl(dst, item, depth + 1, budget, enforceBudget)
+      if r.isErr: return err(r.error)
+    ok()
   elif T is Option:
     if val.isSome:
       dst.add(1'u8)
-      encodeIntoImpl(dst, val.get(), depth + 1)
+      encodeIntoResultImpl(dst, val.get(), depth + 1, budget, enforceBudget)
     else:
       dst.add(0'u8)
+      ok()
   elif T is Opt:
     if val.isSome:
       dst.add(1'u8)
-      encodeIntoImpl(dst, val.get(), depth + 1)
+      encodeIntoResultImpl(dst, val.get(), depth + 1, budget, enforceBudget)
     else:
       dst.add(0'u8)
+      ok()
   elif T is Table or T is OrderedTable:
-    doAssert uint64(val.len) <= uint64(high(uint32)), "cow/codec: table length exceeds uint32"
+    if uint64(val.len) > uint64(high(uint32)):
+      return err(cowErr(cowCodec, "codec: table length exceeds uint32"))
+    if enforceBudget and val.len > 0:
+      for k, v in val.pairs:
+        const slotSz = uint64(max(16, sizeof(k) + sizeof(v) + 16))
+        let cr = chargeBudget(budget, hashTableBudgetBytes(uint64(val.len), slotSz))
+        if cr.isErr: return err(cr.error)
+        break
     dst.putLE32(uint32(val.len))
     for k, v in val.pairs:
-      encodeIntoImpl(dst, k, depth + 1)
-      encodeIntoImpl(dst, v, depth + 1)
+      let rk = encodeIntoResultImpl(dst, k, depth + 1, budget, enforceBudget)
+      if rk.isErr: return err(rk.error)
+      let rv = encodeIntoResultImpl(dst, v, depth + 1, budget, enforceBudget)
+      if rv.isErr: return err(rv.error)
+    ok()
   elif T is HashSet or T is OrderedSet:
-    doAssert uint64(val.len) <= uint64(high(uint32)), "cow/codec: hashset length exceeds uint32"
+    if uint64(val.len) > uint64(high(uint32)):
+      return err(cowErr(cowCodec, "codec: hashset length exceeds uint32"))
+    if enforceBudget and val.len > 0:
+      for item in val.items:
+        const slotSz = uint64(max(16, sizeof(item) + 16))
+        let cr = chargeBudget(budget, hashTableBudgetBytes(uint64(val.len), slotSz))
+        if cr.isErr: return err(cr.error)
+        break
     dst.putLE32(uint32(val.len))
     for item in val.items:
-      encodeIntoImpl(dst, item, depth + 1)
+      let r = encodeIntoResultImpl(dst, item, depth + 1, budget, enforceBudget)
+      if r.isErr: return err(r.error)
+    ok()
   elif T is distinct:
-    encodeIntoImpl(dst, distinctBase(val), depth)
+    encodeIntoResultImpl(dst, distinctBase(val), depth, budget, enforceBudget)
   elif T is object:
-    when isCaseObject(T):
-      {.error: "cow/codec does not support case object variants (`" & $T & "`); provide custom encode/decode procs".}
+    const objErr = codecObjectError(T)
+    when objErr.len > 0:
+      {.error: objErr.}
     else:
       for f in fields(val):
-        encodeIntoImpl(dst, f, depth + 1)
+        let r = encodeIntoResultImpl(dst, f, depth + 1, budget, enforceBudget)
+        if r.isErr: return err(r.error)
+      ok()
   elif T is tuple:
     for f in fields(val):
-      encodeIntoImpl(dst, f, depth + 1)
+      let r = encodeIntoResultImpl(dst, f, depth + 1, budget, enforceBudget)
+      if r.isErr: return err(r.error)
+    ok()
   else:
     {.error: "cow/codec does not support type `" & $T & "` (use share-nothing value types or provide custom encode/decode)".}
 
@@ -358,11 +576,23 @@ proc decodeFromImpl[T](
     ok()
   elif T is float32:
     let u = getLE32(src, pos).valueOr: return err(error)
-    val = cast[float32](u)
+    let f = cast[float32](u)
+    when T is range:
+      if not (f >= float32(low(T)) and f <= float32(high(T))):
+        return err(cowErr(cowCodec, "codec: float32 value out of range"))
+      val = T(f)
+    else:
+      val = f
     ok()
   elif T is float64:
     let u = getLE64(src, pos).valueOr: return err(error)
-    val = cast[float64](u)
+    let f = cast[float64](u)
+    when T is range:
+      if not (f >= float64(low(T)) and f <= float64(high(T))):
+        return err(cowErr(cowCodec, "codec: float64 value out of range"))
+      val = T(f)
+    else:
+      val = f
     ok()
   elif T is enum:
     let u = getLE64(src, pos).valueOr: return err(error)
@@ -392,7 +622,9 @@ proc decodeFromImpl[T](
   elif T is seq:
     let nU32 = getLE32(src, pos).valueOr: return err(error)
     type ElemT = typeof(val[0])
-    when ElemT is byte:
+    when ElemT is array and sizeof(ElemT) == 0:
+      {.error: "cow/codec does not support seq of zero-length arrays (`" & $T & "`)".}
+    elif ElemT is byte and ElemT isnot range:
       var n: int
       if not u32ToBoundedLen(nU32, src.len - pos, n):
         return err(cowErr(cowCodec, "codec: truncated byte seq"))
@@ -405,16 +637,20 @@ proc decodeFromImpl[T](
       pos += n
       ok()
     else:
-      const elemCharge = uint64(max(1, sizeof(ElemT)))
-      let maxByBudget = uint64(budget) div elemCharge
-      if uint64(nU32) > maxByBudget or uint64(nU32) > uint64(high(int)):
+      const minW = minWireBytes[ElemT]()
+      when minW > 0:
+        let maxByWire = (src.len - pos) div minW
+        if uint64(nU32) > uint64(maxByWire):
+          return err(cowErr(cowCodec, "codec: truncated seq payload"))
+      let charge = seqBudgetCharge(uint64(nU32), sizeof(ElemT), minW)
+      if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
         return err(cowErr(cowCodec, "codec: seq length exceeds memory budget"))
       let n = int(nU32)
       if n > 0:
-        let cr = chargeBudget(budget, uint64(n) * elemCharge)
+        let cr = chargeBudget(budget, charge)
         if cr.isErr:
           return err(cr.error)
-      val = newSeqOfCap[ElemT](min(n, 1024))
+      val = newSeqOfCap[ElemT](n)
       for _ in 0 ..< n:
         var elem = initCodecVal[ElemT]()
         let r = decodeFromImpl(src, pos, elem, depth + 1, budget)
@@ -496,8 +732,9 @@ proc decodeFromImpl[T](
     val = T(baseVal)
     ok()
   elif T is object:
-    when isCaseObject(T):
-      {.error: "cow/codec does not support case object variants (`" & $T & "`); provide custom encode/decode procs".}
+    const objErr = codecObjectError(T)
+    when objErr.len > 0:
+      {.error: objErr.}
     else:
       for f in fields(val):
         let r = decodeFromImpl(src, pos, f, depth + 1, budget)
@@ -521,15 +758,20 @@ proc decodeTableHelper[K, V](
     budget: var int,
 ): Result[void, CowError] {.gcsafe, raises: [].} =
   let nU32 = getLE32(src, pos).valueOr: return err(error)
-  const entryCharge = uint64(max(16, sizeof(K) + sizeof(V) + 8))
-  if uint64(nU32) > uint64(budget) div entryCharge or uint64(nU32) > uint64(high(int)):
+  const minW = minWireBytes[K]() + minWireBytes[V]()
+  when minW > 0:
+    if uint64(nU32) > uint64((src.len - pos) div minW):
+      return err(cowErr(cowCodec, "codec: truncated table payload"))
+  const slotSz = uint64(max(16, sizeof(K) + sizeof(V) + 16))
+  let charge = hashTableBudgetBytes(uint64(nU32), slotSz)
+  if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
     return err(cowErr(cowCodec, "codec: table length exceeds memory budget"))
   let n = int(nU32)
   if n > 0:
-    let cr = chargeBudget(budget, uint64(n) * entryCharge)
+    let cr = chargeBudget(budget, charge)
     if cr.isErr:
       return err(cr.error)
-  val = initTable[K, V](min(n, 1024))
+  val = initTable[K, V](n)
   for _ in 0 ..< n:
     var k = initCodecVal[K]()
     let rk = decodeFromImpl(src, pos, k, depth + 1, budget)
@@ -539,6 +781,8 @@ proc decodeTableHelper[K, V](
     let rv = decodeFromImpl(src, pos, v, depth + 1, budget)
     if rv.isErr:
       return err(rv.error)
+    if k in val:
+      return err(cowErr(cowCodec, "codec: duplicate key in table"))
     val[k] = v
   ok()
 
@@ -550,15 +794,20 @@ proc decodeOrderedTableHelper[K, V](
     budget: var int,
 ): Result[void, CowError] {.gcsafe, raises: [].} =
   let nU32 = getLE32(src, pos).valueOr: return err(error)
-  const entryCharge = uint64(max(16, sizeof(K) + sizeof(V) + 8))
-  if uint64(nU32) > uint64(budget) div entryCharge or uint64(nU32) > uint64(high(int)):
+  const minW = minWireBytes[K]() + minWireBytes[V]()
+  when minW > 0:
+    if uint64(nU32) > uint64((src.len - pos) div minW):
+      return err(cowErr(cowCodec, "codec: truncated ordered table payload"))
+  const slotSz = uint64(max(16, sizeof(K) + sizeof(V) + 16))
+  let charge = hashTableBudgetBytes(uint64(nU32), slotSz)
+  if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
     return err(cowErr(cowCodec, "codec: table length exceeds memory budget"))
   let n = int(nU32)
   if n > 0:
-    let cr = chargeBudget(budget, uint64(n) * entryCharge)
+    let cr = chargeBudget(budget, charge)
     if cr.isErr:
       return err(cr.error)
-  val = initOrderedTable[K, V](min(n, 1024))
+  val = initOrderedTable[K, V](n)
   for _ in 0 ..< n:
     var k = initCodecVal[K]()
     let rk = decodeFromImpl(src, pos, k, depth + 1, budget)
@@ -568,6 +817,8 @@ proc decodeOrderedTableHelper[K, V](
     let rv = decodeFromImpl(src, pos, v, depth + 1, budget)
     if rv.isErr:
       return err(rv.error)
+    if k in val:
+      return err(cowErr(cowCodec, "codec: duplicate key in ordered table"))
     val[k] = v
   ok()
 
@@ -579,20 +830,27 @@ proc decodeHashSetHelper[A](
     budget: var int,
 ): Result[void, CowError] {.gcsafe, raises: [].} =
   let nU32 = getLE32(src, pos).valueOr: return err(error)
-  const elemCharge = uint64(max(16, sizeof(A) + 8))
-  if uint64(nU32) > uint64(budget) div elemCharge or uint64(nU32) > uint64(high(int)):
+  const minW = minWireBytes[A]()
+  when minW > 0:
+    if uint64(nU32) > uint64((src.len - pos) div minW):
+      return err(cowErr(cowCodec, "codec: truncated hashset payload"))
+  const slotSz = uint64(max(16, sizeof(A) + 16))
+  let charge = hashTableBudgetBytes(uint64(nU32), slotSz)
+  if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
     return err(cowErr(cowCodec, "codec: hashset length exceeds memory budget"))
   let n = int(nU32)
   if n > 0:
-    let cr = chargeBudget(budget, uint64(n) * elemCharge)
+    let cr = chargeBudget(budget, charge)
     if cr.isErr:
       return err(cr.error)
-  val = initHashSet[A](min(n, 1024))
+  val = initHashSet[A](n)
   for _ in 0 ..< n:
     var elem = initCodecVal[A]()
     let r = decodeFromImpl(src, pos, elem, depth + 1, budget)
     if r.isErr:
       return err(r.error)
+    if elem in val:
+      return err(cowErr(cowCodec, "codec: duplicate element in hashset"))
     val.incl(elem)
   ok()
 
@@ -604,26 +862,64 @@ proc decodeOrderedSetHelper[A](
     budget: var int,
 ): Result[void, CowError] {.gcsafe, raises: [].} =
   let nU32 = getLE32(src, pos).valueOr: return err(error)
-  const elemCharge = uint64(max(16, sizeof(A) + 8))
-  if uint64(nU32) > uint64(budget) div elemCharge or uint64(nU32) > uint64(high(int)):
+  const minW = minWireBytes[A]()
+  when minW > 0:
+    if uint64(nU32) > uint64((src.len - pos) div minW):
+      return err(cowErr(cowCodec, "codec: truncated ordered set payload"))
+  const slotSz = uint64(max(16, sizeof(A) + 16))
+  let charge = hashTableBudgetBytes(uint64(nU32), slotSz)
+  if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
     return err(cowErr(cowCodec, "codec: hashset length exceeds memory budget"))
   let n = int(nU32)
   if n > 0:
-    let cr = chargeBudget(budget, uint64(n) * elemCharge)
+    let cr = chargeBudget(budget, charge)
     if cr.isErr:
       return err(cr.error)
-  val = initOrderedSet[A](min(n, 1024))
+  val = initOrderedSet[A](n)
   for _ in 0 ..< n:
     var elem = initCodecVal[A]()
     let r = decodeFromImpl(src, pos, elem, depth + 1, budget)
     if r.isErr:
       return err(r.error)
+    if elem in val:
+      return err(cowErr(cowCodec, "codec: duplicate element in ordered set"))
     val.incl(elem)
   ok()
 
+proc encodeIntoResult*[T](
+    dst: var seq[byte], val: T, maxBytes = DefaultMaxCodecBytes
+): Result[void, CowError] {.gcsafe, raises: [].} =
+  ## Appends the portable little-endian encoding of `val` into `dst`, returning
+  ## `err(cowCodec)` instead of aborting if `val` exceeds `MaxCodecDepth` or
+  ## `maxBytes` (matching `cowDecode`'s budget accounting). Preserves `dst.len`
+  ## on error.
+  let startLen = dst.len
+  var budget = max(0, maxBytes)
+  let r = encodeIntoResultImpl(dst, val, 0, budget, enforceBudget = true)
+  if r.isErr:
+    dst.setLen(startLen)
+    return err(r.error)
+  ok()
+
+proc cowEncodeResult*[T](
+    val: T, maxBytes = DefaultMaxCodecBytes
+): Result[seq[byte], CowError] {.gcsafe, raises: [].} =
+  ## Fallible encoder returning `Result[seq[byte], CowError]` under
+  ## `MaxCodecDepth` and `maxBytes` decode-equivalent memory budget.
+  var outBuf = newSeqOfCap[byte](64)
+  let r = encodeIntoResult(outBuf, val, maxBytes = maxBytes)
+  if r.isErr:
+    return err(r.error)
+  ok(outBuf)
+
 proc encodeInto*[T](dst: var seq[byte], val: T) {.gcsafe, raises: [].} =
   ## Appends the portable little-endian encoding of `val` into `dst`.
-  encodeIntoImpl(dst, val, 0)
+  ## Raises `AssertionDefect` if `val` exceeds `MaxCodecDepth` (64 levels;
+  ## 32 recursive object-in-seq levels) or the 4 GiB wire count limit — prefer
+  ## `encodeIntoResult` / `cowEncodeResult` for untrusted or deeply nested values.
+  var dummyBudget = high(int)
+  let r = encodeIntoResultImpl(dst, val, 0, dummyBudget, enforceBudget = false)
+  doAssert r.isOk, $r.error
 
 proc decodeFrom*[T](
     src: openArray[byte],
@@ -632,13 +928,20 @@ proc decodeFrom*[T](
     maxBytes = DefaultMaxCodecBytes,
 ): Result[void, CowError] {.gcsafe, raises: [].} =
   ## Decodes a value of type `T` from `src[pos .. ^1]` within `maxBytes` budget.
+  ## On error, `pos` is restored to its value at entry (`val` is unspecified).
+  let startPos = pos
   var budget = max(0, maxBytes)
-  decodeFromImpl(src, pos, val, 0, budget)
+  let r = decodeFromImpl(src, pos, val, 0, budget)
+  if r.isErr:
+    pos = startPos
+    return err(r.error)
+  ok()
 
 proc cowEncode*[T](val: T): seq[byte] {.gcsafe, raises: [].} =
   ## Encodes a share-nothing Nim value `val` into portable little-endian bytes.
+  ## Prefer `cowEncodeResult` when encoding deeply nested or budget-checked values.
   result = newSeqOfCap[byte](64)
-  encodeIntoImpl(result, val, 0)
+  encodeInto(result, val)
 
 proc cowDecode*[T](
     data: openArray[byte], maxBytes: int

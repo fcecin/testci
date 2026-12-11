@@ -457,7 +457,7 @@ suite "nim-cow adversarial regression suite":
     check cowDecode[HoleyKind](cowEncode(3'i64)).isErr
     check cowDecode[HoleyKind](cowEncode(hkB)).get() == hkB
     check cowDecode[seq[EmptyObj]](cowEncode(newSeq[EmptyObj](5))).get().len == 5
-    check cowDecode[seq[array[0, int]]]([0xFF'u8, 0xFF, 0xFF, 0xFF]).isErr
+    check cowDecode[seq[tuple[]]](@[0xFF'u8, 0xFF, 0xFF, 0xFF]).isErr
     check not compiles(cowEncode(BadVariant(flag: true, a: 1)))
     check not compiles(cowDecode[BadVariant](@[]))
     var deep: seq[byte]
