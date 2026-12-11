@@ -6,7 +6,9 @@
 ## * `SegmentStore` atomic `writeMeta`/`readMeta`, `preadIndexBody`, and O(1) `totalBytes`.
 ## * Multithreaded `volumeById` vs concurrent `=destroy` stress test.
 
-import std/[atomics, os, strutils, unittest]
+import std/[os, strutils, unittest]
+when compileOption("threads"):
+  import std/atomics
 import ../cow
 
 when compileOption("threads"):

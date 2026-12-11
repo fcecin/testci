@@ -1,4 +1,11 @@
 build/
+data/
 local/
 *.cow
 *.tmp
+seg_*.dat
+*.idx
+*.meta
+.lock
+nimble.develop
+nimble.paths

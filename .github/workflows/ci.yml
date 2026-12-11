@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-matrix:
+    name: Tests (${{ matrix.os }}, Nim ${{ matrix.nim }}, ${{ matrix.mm }}, ${{ matrix.mode }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        nim: ["2.2.0", "2.2.6"]
+        mm: [orc, arc]
+        mode: [debug, release]
+        include:
+          - os: macos-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: release
+          - os: windows-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: ${{ matrix.nim }}
+      - name: Install results dependency
+        run: nimble install -y "results@>=0.5.1"
+      - name: Run all tests and example
+        shell: bash
+        run: |
+          mkdir -p build
+          FLAGS="--mm:${{ matrix.mm }} --hints:off --outdir:build"
+          if [ "${{ matrix.mode }}" = "release" ]; then
+            FLAGS="$FLAGS -d:release"
+          fi
+          for t in tests/test_cow_*.nim; do
+            echo "=== $t (${{ matrix.mm }} ${{ matrix.mode }}) ==="
+            nim c -r $FLAGS "$t"
+          done
+          echo "=== example ==="
+          nim c -r $FLAGS examples/peer_and_archive_query.nim
+
+  sanitizers:
+    name: Sanitizers (ASan+LSan & TSan, ${{ matrix.mm }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mm: [orc, arc]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Install results dependency
+        run: nimble install -y "results@>=0.5.1"
+      - name: ASan + LeakSanitizer across all tests and example
+        run: |
+          mkdir -p build
+          ASAN="--mm:${{ matrix.mm }} --passC:-fsanitize=address --passL:-fsanitize=address --hints:off --outdir:build"
+          for t in tests/test_cow_*.nim; do
+            echo "=== ASan+LSan: $t (${{ matrix.mm }}) ==="
+            nim c -r $ASAN "$t"
+          done
+          nim c -r $ASAN examples/peer_and_archive_query.nim
+      - name: ThreadSanitizer on multi-threaded suites
+        run: |
+          mkdir -p build
+          TSAN="--mm:${{ matrix.mm }} --threads:on --passC:-fsanitize=thread --passL:-fsanitize=thread --hints:off --outdir:build"
+          for t in tests/test_cow_mt.nim tests/test_cow_query_mt.nim tests/test_cow_regressions.nim; do
+            echo "=== TSan: $t (${{ matrix.mm }}) ==="
+            nim c $TSAN "$t"
+            bin="build/$(basename "$t" .nim)"
+            setarch x86_64 -R "$bin"
+          done
+
+  docs-and-quickstart:
+    name: Docs, Quickstart & Clean-Room Nimble Install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.6"
+      - name: Install results dependency
+        run: nimble install -y "results@>=0.5.1"
+      - name: Verify nim doc generates cleanly with zero warnings
+        run: |
+          mkdir -p build/docs
+          for m in cow.nim cow/types.nim cow/volume.nim cow/btree.nim cow/keyenc.nim cow/codec.nim cow/index.nim cow/segments.nim cow/zonemap.nim cow/crc32.nim; do
+            echo "=== nim doc $m ==="
+            nim doc --hints:off --warningAsError:BrokenLink --outdir:build/docs "$m"
+          done
+      - name: Compile and execute README Quickstart verbatim
+        run: |
+          python3 - <<'PY'
+          import re
+          src = open("README.md").read()
+          m = re.search(r"## Quickstart\s+```nim\n(.*?)\n```", src, re.S)
+          assert m, "Quickstart snippet not found in README.md"
+          open("build/quickstart.nim", "w").write(m.group(1) + "\n")
+          PY
+          nim c -r --hints:off -o:build/quickstart build/quickstart.nim
+      - name: Clean-room Nimble install check
+        run: |
+          mkdir -p /tmp/nimble_clean
+          nimble --nimbleDir:/tmp/nimble_clean install -y .
+          nimble check
