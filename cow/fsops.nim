@@ -1,22 +1,19 @@
 ## Low-level OS durability & locking primitives shared by `cow/volume` and
 ## `cow/segments` (`cow/fsops.nim`).
 ##
-## Closes all classic POSIX/Windows crash-physics holes:
-## * Exclusive non-blocking directory locking (`flock(LOCK_EX | LOCK_NB)` on
-##   POSIX; exclusive `CreateFileW` on Windows) prevents accidental dual-writer
-##   corruption across processes (and within a process via distinct open FDs).
-## * `syncFileHandle` propagates `fsync`/`_commit` errors (retrying `EINTR`)
-##   instead of silently discarding `EIO` / `ENOSPC`.
-## * `fsyncDir` persists directory metadata (`rename`, `unlink`, file creation)
-##   so ext4/XFS/APFS cannot roll back an atomic rename after power loss.
-## * `truncateFileInPlace` shrinks torn tails via `ftruncate` without zeroing
-##   the intact prefix.
+## Uses direct checked OS file descriptors (`open`/`write`/`pread`/`fsync`/
+## `ftruncate`/`flock` on POSIX with `O_CLOEXEC` and `EINTR` retry loops;
+## `CreateFileW`/`WriteFile`/`ReadFile`/`FlushFileBuffers`/`SetEndOfFile`/
+## `MoveFileExW` on Windows) — never Nim's stdio `flushFile` (which discards
+## `fflush` errors on `ENOSPC`).
 
 {.push raises: [].}
 
 import std/os
 import results
 import ./types
+
+export results
 
 when defined(posix):
   import std/posix
@@ -29,21 +26,54 @@ when defined(posix):
     LockNb = 4.cint
     LockUn = 8.cint
 
+  var cOCloexec {.importc: "O_CLOEXEC", header: "<fcntl.h>".}: cint
   proc cFlock(fd: cint, operation: cint): cint {.importc: "flock", header: "<sys/file.h>".}
   proc cRename(oldname, newname: cstring): cint {.importc: "rename", header: "<stdio.h>".}
   proc cFtruncate(fd: cint, length: Off): cint {.importc: "ftruncate", header: "<unistd.h>".}
+  proc cFflush(f: File): cint {.importc: "fflush", header: "<stdio.h>".}
+
+  proc errnoToKind(e: cint): CowErrorKind {.inline.} =
+    if e == ENOSPC or e == EDQUOT:
+      cowFull
+    elif e == ENOENT:
+      cowNotFound
+    else:
+      cowIo
 elif defined(windows):
-  type WinHandle = pointer
+  type
+    WinHandle = pointer
+    WinOverlapped = object
+      internal: uint
+      internalHigh: uint
+      offsetLow: uint32
+      offsetHigh: uint32
+      hEvent: WinHandle
+
   const
     InvalidHandleValue = cast[WinHandle](-1)
     GenericRead = 0x80000000'u32
     GenericWrite = 0x40000000'u32
+    FileShareRead = 0x1'u32
+    FileShareWrite = 0x2'u32
+    FileShareDelete = 0x4'u32
+    CreateAlways = 2'u32
+    OpenExisting = 3'u32
     OpenAlways = 4'u32
     FileAttributeNormal = 0x80'u32
     MoveFileReplaceExisting = 0x1'u32
     MoveFileWriteThrough = 0x8'u32
+    FileBegin = 0'u32
+    FileEnd = 2'u32
+    ErrFileNotFound = 2'u32
+    ErrPathNotFound = 3'u32
+    ErrSharingViolation = 32'u32
+    ErrLockViolation = 33'u32
+    ErrHandleDiskFull = 39'u32
+    ErrDiskFull = 112'u32
 
   proc cCommit(fd: cint): cint {.importc: "_commit", header: "<io.h>".}
+  proc cFflush(f: File): cint {.importc: "fflush", header: "<stdio.h>".}
+  proc winGetLastError(): uint32 {.importc: "GetLastError", stdcall, dynlib: "kernel32".}
   proc winCreateFileW(
       lpFileName: WideCString,
       dwDesiredAccess: uint32,
@@ -54,9 +84,42 @@ elif defined(windows):
       hTemplateFile: WinHandle,
   ): WinHandle {.importc: "CreateFileW", stdcall, dynlib: "kernel32".}
   proc winCloseHandle(h: WinHandle): int32 {.importc: "CloseHandle", stdcall, dynlib: "kernel32".}
+  proc winReadFile(
+      hFile: WinHandle,
+      lpBuffer: pointer,
+      nNumberOfBytesToRead: uint32,
+      lpNumberOfBytesRead: ptr uint32,
+      lpOverlapped: ptr WinOverlapped,
+  ): int32 {.importc: "ReadFile", stdcall, dynlib: "kernel32".}
+  proc winWriteFile(
+      hFile: WinHandle,
+      lpBuffer: pointer,
+      nNumberOfBytesToWrite: uint32,
+      lpNumberOfBytesWritten: ptr uint32,
+      lpOverlapped: ptr WinOverlapped,
+  ): int32 {.importc: "WriteFile", stdcall, dynlib: "kernel32".}
+  proc winFlushFileBuffers(hFile: WinHandle): int32 {.importc: "FlushFileBuffers", stdcall, dynlib: "kernel32".}
+  proc winSetFilePointerEx(
+      hFile: WinHandle,
+      liDistanceToMove: int64,
+      lpNewFilePointer: ptr int64,
+      dwMoveMethod: uint32,
+  ): int32 {.importc: "SetFilePointerEx", stdcall, dynlib: "kernel32".}
+  proc winSetEndOfFile(hFile: WinHandle): int32 {.importc: "SetEndOfFile", stdcall, dynlib: "kernel32".}
+  proc winGetFileSizeEx(hFile: WinHandle, lpFileSize: ptr int64): int32 {.importc: "GetFileSizeEx", stdcall, dynlib: "kernel32".}
   proc winMoveFileExW(
       lpExistingFileName, lpNewFileName: WideCString, dwFlags: uint32
   ): int32 {.importc: "MoveFileExW", stdcall, dynlib: "kernel32".}
+
+  func winErrToKind(e: uint32): CowErrorKind {.inline.} =
+    if e == ErrDiskFull or e == ErrHandleDiskFull:
+      cowFull
+    elif e == ErrFileNotFound or e == ErrPathNotFound:
+      cowNotFound
+    elif e == ErrSharingViolation or e == ErrLockViolation:
+      cowAlreadyLocked
+    else:
+      cowIo
 
 type
   DirLock* = object
@@ -65,6 +128,20 @@ type
       fd: cint
     elif defined(windows):
       handle: WinHandle
+
+  OsOpenMode* = enum
+    omRead             ## Existing file, read-only.
+    omReadWrite        ## Existing file, read+write.
+    omReadWriteCreate  ## Create if missing, read+write (do not truncate).
+    omAppendCreate     ## Create if missing, write/append (seek to end).
+    omWriteTruncCreate ## Create or truncate to 0, write-only.
+
+  OsFile* = object
+    open*: bool
+    when defined(posix):
+      fd*: cint
+    elif defined(windows):
+      handle*: WinHandle
 
 proc fsyncFd*(fd: cint): Result[void, CowError] =
   when defined(posix):
@@ -75,7 +152,7 @@ proc fsyncFd*(fd: cint): Result[void, CowError] =
       let e = errno
       if e == EINTR:
         continue
-      return err(cowErr(cowIo, "fsync failed (errno=" & $e & ")"))
+      return err(cowErr(errnoToKind(e), "fsync failed (errno=" & $e & ")"))
   elif defined(windows):
     if cCommit(fd) != 0:
       return err(cowErr(cowIo, "_commit failed"))
@@ -84,23 +161,291 @@ proc fsyncFd*(fd: cint): Result[void, CowError] =
     ok()
 
 proc syncFileHandle*(f: File): Result[void, CowError] =
-  try:
-    f.flushFile()
-  except CatchableError as e:
-    return err(cowErr(cowIo, "flushFile failed: " & e.msg))
+  ## Flushes a stdio `File` (checking `fflush` errors!) and syncs its descriptor.
+  when defined(posix):
+    if cFflush(f) != 0:
+      let e = errno
+      return err(cowErr(errnoToKind(e), "fflush failed (errno=" & $e & ")"))
+  elif defined(windows):
+    if cFflush(f) != 0:
+      return err(cowErr(cowIo, "fflush failed"))
+  else:
+    try:
+      f.flushFile()
+    except CatchableError as e:
+      return err(cowErr(cowIo, "flushFile failed: " & e.msg))
   fsyncFd(cint(f.getFileHandle()))
+
+proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
+  ## Opens a raw OS file descriptor (`O_CLOEXEC` on POSIX, shared read/write on Windows).
+  when defined(posix):
+    let flags =
+      case mode
+      of omRead: O_RDONLY or cOCloexec
+      of omReadWrite: O_RDWR or cOCloexec
+      of omReadWriteCreate: O_RDWR or O_CREAT or cOCloexec
+      of omAppendCreate: O_RDWR or O_CREAT or O_APPEND or cOCloexec
+      of omWriteTruncCreate: O_WRONLY or O_CREAT or O_TRUNC or cOCloexec
+    while true:
+      let fd = posix.open(path.cstring, flags, Mode(0o644))
+      if fd >= 0:
+        return ok(OsFile(open: true, fd: fd))
+      let e = errno
+      if e == EINTR:
+        continue
+      return err(cowErr(errnoToKind(e), "cannot open `" & path & "` (errno=" & $e & ")"))
+  elif defined(windows):
+    let wPath = newWideCString(path)
+    let access =
+      case mode
+      of omRead: GenericRead
+      of omWriteTruncCreate: GenericWrite
+      of omReadWrite, omReadWriteCreate, omAppendCreate: GenericRead or GenericWrite
+    let disp =
+      case mode
+      of omRead, omReadWrite: OpenExisting
+      of omReadWriteCreate, omAppendCreate: OpenAlways
+      of omWriteTruncCreate: CreateAlways
+    let share = FileShareRead or FileShareWrite or FileShareDelete
+    let h = winCreateFileW(wPath, access, share, nil, disp, FileAttributeNormal, nil)
+    if h == InvalidHandleValue:
+      let e = winGetLastError()
+      return err(cowErr(winErrToKind(e), "cannot open `" & path & "` (winerr=" & $e & ")"))
+    if mode == omAppendCreate:
+      var newPos = 0'i64
+      if winSetFilePointerEx(h, 0'i64, addr newPos, FileEnd) == 0:
+        let e = winGetLastError()
+        discard winCloseHandle(h)
+        return err(cowErr(winErrToKind(e), "cannot seek to end of `" & path & "` (winerr=" & $e & ")"))
+    ok(OsFile(open: true, handle: h))
+  else:
+    err(cowErr(cowIo, "unsupported platform"))
+
+proc closeOsFile*(f: var OsFile) =
+  if not f.open:
+    return
+  f.open = false
+  when defined(posix):
+    if f.fd >= 0:
+      discard posix.close(f.fd)
+      f.fd = -1
+  elif defined(windows):
+    if f.handle != nil and f.handle != InvalidHandleValue:
+      discard winCloseHandle(f.handle)
+      f.handle = nil
+
+proc osFileSize*(f: OsFile): Result[int64, CowError] =
+  if not f.open:
+    return err(cowErr(cowClosed, "file handle is closed"))
+  when defined(posix):
+    var st: Stat
+    if fstat(f.fd, st) != 0:
+      let e = errno
+      return err(cowErr(errnoToKind(e), "fstat failed (errno=" & $e & ")"))
+    ok(int64(st.st_size))
+  elif defined(windows):
+    var sz = 0'i64
+    if winGetFileSizeEx(f.handle, addr sz) == 0:
+      let e = winGetLastError()
+      return err(cowErr(winErrToKind(e), "GetFileSizeEx failed (winerr=" & $e & ")"))
+    ok(sz)
+  else:
+    err(cowErr(cowIo, "unsupported platform"))
+
+proc osWriteAll*(f: OsFile, data: openArray[byte]): Result[void, CowError] =
+  ## Writes every byte in `data` to `f` via checked OS write loops (retrying
+  ## `EINTR` and short writes; returns `cowFull` on `ENOSPC`/`EDQUOT`).
+  if not f.open:
+    return err(cowErr(cowClosed, "file handle is closed"))
+  if data.len == 0:
+    return ok()
+  when defined(posix):
+    var written = 0
+    while written < data.len:
+      let n = posix.write(f.fd, unsafeAddr data[written], data.len - written)
+      if n > 0:
+        written += int(n)
+      elif n < 0:
+        let e = errno
+        if e == EINTR:
+          continue
+        return err(cowErr(errnoToKind(e), "write failed (errno=" & $e & ")"))
+      else:
+        return err(cowErr(cowIo, "short write returned 0 bytes"))
+    ok()
+  elif defined(windows):
+    var written = 0
+    while written < data.len:
+      let chunk = uint32(min(data.len - written, 0x4000_0000))
+      var didWrite = 0'u32
+      if winWriteFile(f.handle, unsafeAddr data[written], chunk, addr didWrite, nil) == 0:
+        let e = winGetLastError()
+        return err(cowErr(winErrToKind(e), "WriteFile failed (winerr=" & $e & ")"))
+      if didWrite == 0'u32:
+        return err(cowErr(cowIo, "WriteFile wrote 0 bytes"))
+      written += int(didWrite)
+    ok()
+  else:
+    err(cowErr(cowIo, "unsupported platform"))
+
+proc osPreadExact*(
+    f: OsFile, dst: ptr byte, length: int, offset: int64
+): Result[void, CowError] =
+  ## Reads exactly `length` bytes starting at `offset` (retrying `EINTR` and
+  ## short reads; returns `cowIo` on unexpected EOF or error).
+  if not f.open:
+    return err(cowErr(cowClosed, "file handle is closed"))
+  if length < 0 or offset < 0:
+    return err(cowErr(cowInvalidArg, "invalid pread range"))
+  if length == 0:
+    return ok()
+  when defined(posix):
+    let dstArr = cast[ptr UncheckedArray[byte]](dst)
+    var got = 0
+    while got < length:
+      let n = posix.pread(f.fd, addr dstArr[got], length - got, Off(offset + int64(got)))
+      if n > 0:
+        got += int(n)
+      elif n == 0:
+        return err(cowErr(cowIo, "unexpected EOF during pread"))
+      else:
+        let e = errno
+        if e == EINTR:
+          continue
+        return err(cowErr(errnoToKind(e), "pread failed (errno=" & $e & ")"))
+    ok()
+  elif defined(windows):
+    let dstArr = cast[ptr UncheckedArray[byte]](dst)
+    var got = 0
+    while got < length:
+      let chunk = uint32(min(length - got, 0x4000_0000))
+      let curOff = uint64(offset + int64(got))
+      var ov = WinOverlapped(
+        offsetLow: uint32(curOff and 0xFFFF_FFFF'u64),
+        offsetHigh: uint32(curOff shr 32),
+      )
+      var didRead = 0'u32
+      if winReadFile(f.handle, addr dstArr[got], chunk, addr didRead, addr ov) == 0:
+        let e = winGetLastError()
+        return err(cowErr(winErrToKind(e), "ReadFile failed (winerr=" & $e & ")"))
+      if didRead == 0'u32:
+        return err(cowErr(cowIo, "unexpected EOF during ReadFile"))
+      got += int(didRead)
+    ok()
+  else:
+    err(cowErr(cowIo, "unsupported platform"))
+
+proc osReadExact*(f: OsFile, dst: ptr byte, length: int): Result[void, CowError] =
+  ## Sequentially reads exactly `length` bytes from `f`'s current offset.
+  if not f.open:
+    return err(cowErr(cowClosed, "file handle is closed"))
+  if length < 0:
+    return err(cowErr(cowInvalidArg, "invalid read length"))
+  if length == 0:
+    return ok()
+  when defined(posix):
+    let dstArr = cast[ptr UncheckedArray[byte]](dst)
+    var got = 0
+    while got < length:
+      let n = posix.read(f.fd, addr dstArr[got], length - got)
+      if n > 0:
+        got += int(n)
+      elif n == 0:
+        return err(cowErr(cowIo, "unexpected EOF during read"))
+      else:
+        let e = errno
+        if e == EINTR:
+          continue
+        return err(cowErr(errnoToKind(e), "read failed (errno=" & $e & ")"))
+    ok()
+  elif defined(windows):
+    let dstArr = cast[ptr UncheckedArray[byte]](dst)
+    var got = 0
+    while got < length:
+      let chunk = uint32(min(length - got, 0x4000_0000))
+      var didRead = 0'u32
+      if winReadFile(f.handle, addr dstArr[got], chunk, addr didRead, nil) == 0:
+        let e = winGetLastError()
+        return err(cowErr(winErrToKind(e), "ReadFile failed (winerr=" & $e & ")"))
+      if didRead == 0'u32:
+        return err(cowErr(cowIo, "unexpected EOF during ReadFile"))
+      got += int(didRead)
+    ok()
+  else:
+    err(cowErr(cowIo, "unsupported platform"))
+
+proc osSync*(f: OsFile): Result[void, CowError] =
+  if not f.open:
+    return err(cowErr(cowClosed, "file handle is closed"))
+  when defined(posix):
+    fsyncFd(f.fd)
+  elif defined(windows):
+    if winFlushFileBuffers(f.handle) == 0:
+      let e = winGetLastError()
+      return err(cowErr(winErrToKind(e), "FlushFileBuffers failed (winerr=" & $e & ")"))
+    ok()
+  else:
+    ok()
+
+proc osTruncate*(f: OsFile, validBytes: int64): Result[void, CowError] =
+  ## Truncates `f` in place to `validBytes` and seeks to end.
+  if not f.open:
+    return err(cowErr(cowClosed, "file handle is closed"))
+  if validBytes < 0:
+    return err(cowErr(cowInvalidArg, "negative truncate length"))
+  when defined(posix):
+    while true:
+      let rc = cFtruncate(f.fd, Off(validBytes))
+      if rc == 0:
+        break
+      let e = errno
+      if e == EINTR:
+        continue
+      return err(cowErr(errnoToKind(e), "ftruncate failed (errno=" & $e & ")"))
+    discard posix.lseek(f.fd, Off(validBytes), SEEK_SET)
+    ok()
+  elif defined(windows):
+    var newPos = 0'i64
+    if winSetFilePointerEx(f.handle, validBytes, addr newPos, FileBegin) == 0:
+      let e = winGetLastError()
+      return err(cowErr(winErrToKind(e), "SetFilePointerEx failed (winerr=" & $e & ")"))
+    if winSetEndOfFile(f.handle) == 0:
+      let e = winGetLastError()
+      return err(cowErr(winErrToKind(e), "SetEndOfFile failed (winerr=" & $e & ")"))
+    ok()
+  else:
+    err(cowErr(cowIo, "unsupported platform"))
+
+proc syncPath*(path: string): Result[void, CowError] =
+  ## Opens an existing file at `path` and flushes its buffers to durable storage.
+  when defined(posix):
+    var fRes = openOsFile(path, omRead)
+    if fRes.isErr:
+      return err(fRes.error)
+    var f = fRes.value
+    defer: closeOsFile(f)
+    osSync(f)
+  elif defined(windows):
+    var fRes = openOsFile(path, omReadWrite)
+    if fRes.isErr:
+      return err(fRes.error)
+    var f = fRes.value
+    defer: closeOsFile(f)
+    osSync(f)
+  else:
+    ok()
 
 proc fsyncDir*(dir: string): Result[void, CowError] =
   ## Persists directory entry mutations (`rename`, `unlink`, new files) on POSIX.
   if dir.len == 0:
     return ok()
   when defined(posix):
-    let fd = posix.open(dir.cstring, O_RDONLY)
+    let fd = posix.open(dir.cstring, O_RDONLY or cOCloexec)
     if fd < 0:
       let e = errno
-      if e == EINVAL or e == EACCES:
-        return ok()
-      return err(cowErr(cowIo, "cannot open directory `" & dir & "` for fsync (errno=" & $e & ")"))
+      return err(
+        cowErr(errnoToKind(e), "cannot open directory `" & dir & "` for fsync (errno=" & $e & ")")
+      )
     defer:
       discard posix.close(fd)
     while true:
@@ -113,19 +458,25 @@ proc fsyncDir*(dir: string): Result[void, CowError] =
       # Some virtual filesystems (e.g. tmpfs/FUSE/some NFS) return EINVAL/EROFS/EBADF for dir fsync.
       if e == EINVAL or e == EROFS or e == EBADF:
         return ok()
-      return err(cowErr(cowIo, "fsync on directory `" & dir & "` failed (errno=" & $e & ")"))
+      return err(
+        cowErr(errnoToKind(e), "fsync on directory `" & dir & "` failed (errno=" & $e & ")")
+      )
   else:
     ok()
 
 proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
-  ## Acquires an exclusive non-blocking OS lock on `<dir>/.lock`.
+  ## Acquires an exclusive non-blocking OS lock on `<dir>/.lock` (`O_CLOEXEC`
+  ## on POSIX so child processes never inherit the lock).
   if dir.len == 0:
     return ok(DirLock(active: false))
   let lockPath = dir / ".lock"
   when defined(posix):
-    let fd = posix.open(lockPath.cstring, O_CREAT or O_RDWR, Mode(0o644))
+    let fd = posix.open(lockPath.cstring, O_CREAT or O_RDWR or cOCloexec, Mode(0o644))
     if fd < 0:
-      return err(cowErr(cowIo, "cannot open lock file `" & lockPath & "` (errno=" & $errno & ")"))
+      let e = errno
+      return err(
+        cowErr(errnoToKind(e), "cannot open lock file `" & lockPath & "` (errno=" & $e & ")")
+      )
     while true:
       let rc = cFlock(fd, LockEx or LockNb)
       if rc == 0:
@@ -135,8 +486,10 @@ proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
         continue
       discard posix.close(fd)
       if e == EWOULDBLOCK or e == EAGAIN:
-        return err(cowErr(cowAlreadyLocked, "directory is already locked by another handle/process: `" & dir & "`"))
-      return err(cowErr(cowIo, "flock failed on `" & lockPath & "` (errno=" & $e & ")"))
+        return err(
+          cowErr(cowAlreadyLocked, "directory is already locked by another handle/process: `" & dir & "`")
+        )
+      return err(cowErr(errnoToKind(e), "flock failed on `" & lockPath & "` (errno=" & $e & ")"))
   elif defined(windows):
     let wPath = newWideCString(lockPath)
     let h = winCreateFileW(
@@ -149,7 +502,14 @@ proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
       nil,
     )
     if h == InvalidHandleValue:
-      return err(cowErr(cowAlreadyLocked, "directory is already locked by another handle/process: `" & dir & "`"))
+      let e = winGetLastError()
+      if e == ErrSharingViolation or e == ErrLockViolation:
+        return err(
+          cowErr(cowAlreadyLocked, "directory is already locked by another handle/process: `" & dir & "`")
+        )
+      return err(
+        cowErr(winErrToKind(e), "cannot acquire lock on `" & lockPath & "` (winerr=" & $e & ")")
+      )
     ok(DirLock(active: true, handle: h))
   else:
     ok(DirLock(active: false))
@@ -168,91 +528,58 @@ proc releaseDirLock*(dl: var DirLock) =
       discard winCloseHandle(dl.handle)
       dl.handle = nil
 
+proc readAllBytesEx*(
+    path: string
+): Result[tuple[exists: bool, data: seq[byte]], CowError] =
+  ## Reads all bytes from `path` via checked raw OS I/O, distinguishing a
+  ## missing file (`exists = false`) from a present 0-byte file (`exists = true`).
+  if not fileExists(path):
+    return ok((false, newSeq[byte]()))
+  var fRes = openOsFile(path, omRead)
+  if fRes.isErr:
+    if fRes.error.kind == cowNotFound:
+      return ok((false, newSeq[byte]()))
+    return err(fRes.error)
+  var f = fRes.value
+  defer: closeOsFile(f)
+  let szRes = osFileSize(f)
+  if szRes.isErr:
+    return err(szRes.error)
+  let sz64 = szRes.value
+  if sz64 < 0'i64 or sz64 > int64(high(int)):
+    return err(cowErr(cowFull, "file `" & path & "` exceeds addressable memory"))
+  let sz = int(sz64)
+  var buf = newSeq[byte](sz)
+  if sz > 0:
+    let r = osReadExact(f, addr buf[0], sz)
+    if r.isErr:
+      return err(r.error)
+  ok((true, buf))
+
 proc readAllBytes*(path: string): Result[seq[byte], CowError] =
-  try:
-    if not fileExists(path):
-      return ok(newSeq[byte]())
-    let f = open(path, fmRead)
-    defer: f.close()
-    let sz = int(f.getFileSize())
-    var buf = newSeq[byte](sz)
-    if sz > 0:
-      let got = f.readBuffer(addr buf[0], sz)
-      buf.setLen(got)
-    ok(buf)
-  except CatchableError as e:
-    err(cowErr(cowIo, "cannot read `" & path & "`: " & e.msg))
+  let r = readAllBytesEx(path)
+  if r.isErr:
+    return err(r.error)
+  ok(r.value.data)
 
-proc writeAllBytes*(path: string, data: openArray[byte], sync: bool): Result[void, CowError] =
-  try:
-    let f = open(path, fmWrite)
-    defer: f.close()
-    if data.len > 0:
-      let written = f.writeBuffer(unsafeAddr data[0], data.len)
-      if written != data.len:
-        return err(cowErr(cowIo, "short write to `" & path & "`"))
-    if sync:
-      let sr = syncFileHandle(f)
-      if sr.isErr:
-        return err(cowErr(cowIo, "sync failed on `" & path & "`: " & $sr.error))
-    else:
-      f.flushFile()
-    ok()
-  except CatchableError as e:
-    err(cowErr(cowIo, "cannot write `" & path & "`: " & e.msg))
-
-proc atomicWriteFile*(
-    tmpPath, finalPath: string, data: openArray[byte], sync: bool
+proc writeAllBytes*(
+    path: string, data: openArray[byte], sync: bool
 ): Result[void, CowError] =
-  let w = writeAllBytes(tmpPath, data, sync = sync)
+  var fRes = openOsFile(path, omWriteTruncCreate)
+  if fRes.isErr:
+    return err(fRes.error)
+  var f = fRes.value
+  let w = osWriteAll(f, data)
   if w.isErr:
-    return w
-  when defined(windows):
-    let wTmp = newWideCString(tmpPath)
-    let wDst = newWideCString(finalPath)
-    if winMoveFileExW(wTmp, wDst, MoveFileReplaceExisting or MoveFileWriteThrough) == 0:
-      return err(cowErr(cowIo, "cannot atomically replace `" & finalPath & "` from `" & tmpPath & "`"))
-    ok()
-  else:
-    if cRename(tmpPath.cstring, finalPath.cstring) != 0:
-      return err(cowErr(cowIo, "cannot atomically rename `" & tmpPath & "` to `" & finalPath & "` (errno=" & $errno & ")"))
-    if sync:
-      return fsyncDir(parentDir(finalPath))
-    ok()
-
-proc truncateFileInPlace*(
-    path: string, validBytes: int64, sync = true
-): Result[void, CowError] =
-  ## Shrinks `path` to `validBytes` in place via `ftruncate` (never zeroes the
-  ## intact prefix `0 ..< validBytes`).
-  when defined(posix):
-    let fd = posix.open(path.cstring, O_RDWR)
-    if fd < 0:
-      return err(cowErr(cowCorrupt, "cannot open `" & path & "` for truncate (errno=" & $errno & ")"))
-    defer:
-      discard posix.close(fd)
-    while true:
-      let rc = cFtruncate(fd, Off(validBytes))
-      if rc == 0:
-        break
-      let e = errno
-      if e == EINTR:
-        continue
-      return err(cowErr(cowCorrupt, "ftruncate failed on `" & path & "` (errno=" & $e & ")"))
-    if sync:
-      let sr = fsyncFd(fd)
-      if sr.isErr:
-        return err(cowErr(cowCorrupt, "fsync after ftruncate failed on `" & path & "`: " & $sr.error))
-    ok()
-  else:
-    # Non-POSIX fallback: atomic write of intact prefix to `.tmp` + replace.
-    let allRes = readAllBytes(path)
-    if allRes.isErr:
-      return err(allRes.error)
-    var buf = allRes.value
-    if validBytes < int64(buf.len):
-      buf.setLen(int(validBytes))
-    atomicWriteFile(path & ".trunc.tmp", path, buf, sync = sync)
+    closeOsFile(f)
+    return err(w.error)
+  if sync:
+    let sr = osSync(f)
+    if sr.isErr:
+      closeOsFile(f)
+      return err(sr.error)
+  closeOsFile(f)
+  ok()
 
 proc unlinkFileSafe*(path: string, syncDir = false): Result[void, CowError] =
   try:
@@ -263,3 +590,56 @@ proc unlinkFileSafe*(path: string, syncDir = false): Result[void, CowError] =
     ok()
   except CatchableError as e:
     err(cowErr(cowIo, "cannot remove `" & path & "`: " & e.msg))
+
+proc atomicWriteFile*(
+    tmpPath, finalPath: string, data: openArray[byte], sync: bool
+): Result[void, CowError] =
+  let w = writeAllBytes(tmpPath, data, sync = sync)
+  if w.isErr:
+    discard unlinkFileSafe(tmpPath, syncDir = false)
+    return w
+  when defined(windows):
+    let wTmp = newWideCString(tmpPath)
+    let wDst = newWideCString(finalPath)
+    if winMoveFileExW(wTmp, wDst, MoveFileReplaceExisting or MoveFileWriteThrough) == 0:
+      let e = winGetLastError()
+      discard unlinkFileSafe(tmpPath, syncDir = false)
+      return err(
+        cowErr(
+          winErrToKind(e),
+          "cannot atomically replace `" & finalPath & "` from `" & tmpPath & "` (winerr=" & $e & ")",
+        )
+      )
+    ok()
+  else:
+    if cRename(tmpPath.cstring, finalPath.cstring) != 0:
+      let e = errno
+      discard unlinkFileSafe(tmpPath, syncDir = false)
+      return err(
+        cowErr(
+          errnoToKind(e),
+          "cannot atomically rename `" & tmpPath & "` to `" & finalPath & "` (errno=" & $e & ")",
+        )
+      )
+    if sync:
+      return fsyncDir(parentDir(finalPath))
+    ok()
+
+proc truncateFileInPlace*(
+    path: string, validBytes: int64, sync = true
+): Result[void, CowError] =
+  ## Shrinks `path` to `validBytes` in place (never zeroes the intact prefix and
+  ## never creates temp files on Windows).
+  var fRes = openOsFile(path, omReadWrite)
+  if fRes.isErr:
+    return err(fRes.error)
+  var f = fRes.value
+  defer: closeOsFile(f)
+  let tr = osTruncate(f, validBytes)
+  if tr.isErr:
+    return err(tr.error)
+  if sync:
+    let sr = osSync(f)
+    if sr.isErr:
+      return err(sr.error)
+  ok()
