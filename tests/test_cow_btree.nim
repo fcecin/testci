@@ -126,7 +126,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
     runFuzz()
 
   test "Volume scanPrefix, scanRange, WriteBatch delPrefix ordering, putEx, and autoCompactWalBytes":
-    let dir = getTempDir() / "nim_cow_tier2_test"
+    let dir = getTempDir() / ("nim_cow_tier2_test_" & $getCurrentProcessId())
     if dirExists(dir):
       removeDir(dir)
     defer:
@@ -202,3 +202,103 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
     check not vr.exists("k/2")
     check not vr.exists("unflushed")
     check vr.readString(vr.open("keep").get()).get() == "z"
+
+  test "Persistent CoW BTree snapshot isolation, exact refcount conservation, and cursor safety after clear":
+    proc runCowBTreeTest() =
+      type RefTracker = object
+        refs: Table[int, int]
+        liveTotal: int
+
+      proc onRetain(ctx: pointer, v: int) {.gcsafe, raises: [].} =
+        let tr = cast[ptr RefTracker](ctx)
+        tr.refs[v] = tr.refs.getOrDefault(v) + 1
+        inc tr.liveTotal
+
+      proc onRelease(ctx: pointer, v: int) {.gcsafe, raises: [].} =
+        let tr = cast[ptr RefTracker](ctx)
+        let cur = tr.refs.getOrDefault(v)
+        doAssert cur > 0, "over-released value " & $v
+        if cur == 1:
+          tr.refs.del(v)
+        else:
+          tr.refs[v] = cur - 1
+        dec tr.liveTotal
+
+      var tracker = RefTracker(refs: initTable[int, int](), liveTotal: 0)
+      let ctx = addr tracker
+      var rng = initRand(0x51A9_C011'i64)
+      var live = initBTree[string, int]()
+      var liveOracle = initTable[string, int]()
+      var snaps: seq[tuple[tree: BTree[string, int], oracle: Table[string, int]]]
+      var nextVal = 1
+
+      for step in 0 ..< 4000:
+        let k = "k" & $(rng.rand(0 .. 199))
+        let op = rng.rand(0 .. 11)
+        if op <= 4:
+          let v = nextVal
+          inc nextVal
+          onRetain(ctx, v)
+          var oldV = 0
+          let replaced = live.putCow(k, v, oldV, ctx, onRetain, onRelease)
+          check replaced == (k in liveOracle)
+          if replaced:
+            check oldV == liveOracle[k]
+            onRelease(ctx, oldV)
+          liveOracle[k] = v
+        elif op <= 6:
+          var removed = 0
+          let didDel = live.delCow(k, removed, ctx, onRetain, onRelease)
+          check didDel == (k in liveOracle)
+          if didDel:
+            check removed == liveOracle[k]
+            onRelease(ctx, removed)
+            liveOracle.del(k)
+        elif op == 7:
+          let existed = live.ensurePathUniqueCow(k, ctx, onRetain, onRelease)
+          check existed == (k in liveOracle)
+        elif op <= 9:
+          if snaps.len < 8:
+            snaps.add((live.cloneShallow(), liveOracle))
+        else:
+          if snaps.len > 0:
+            let idx = rng.rand(0 ..< snaps.len)
+            # Verify snapshot contents match its exact frozen oracle!
+            check snaps[idx].tree.len == snaps[idx].oracle.len
+            for okKey, okVal in snaps[idx].oracle.pairs:
+              var got = 0
+              check snaps[idx].tree.tryGet(okKey, got)
+              check got == okVal
+            snaps[idx].tree.clearCow(ctx, onRelease)
+            snaps.del(idx)
+
+      # Release all remaining snapshots and live tree -> refcounts must hit exact 0!
+      for i in 0 ..< snaps.len:
+        check snaps[i].tree.len == snaps[i].oracle.len
+        snaps[i].tree.clearCow(ctx, onRelease)
+      snaps.setLen(0)
+      live.clearCow(ctx, onRelease)
+      check tracker.liveTotal == 0
+      check tracker.refs.len == 0
+
+      # Cursor safety after t.clear(), t.del() merges, and t leaving scope!
+      var orphanCur: BTreeCursor[string, int]
+      block:
+        var tmp = initBTree[string, int]()
+        for i in 0 ..< 500:
+          discard tmp.put("item-" & $i, i)
+        orphanCur = initCursor(tmp)
+        check orphanCur.seekFirst()
+        # Mutate & clear `tmp` while `orphanCur` is live!
+        for i in 0 ..< 250:
+          discard tmp.del("item-" & $i)
+        tmp.clear()
+        check tmp.len == 0
+      var seen = 0
+      while orphanCur.valid:
+        inc seen
+        discard orphanCur.next()
+      check seen == 500
+      orphanCur.close()
+      check not orphanCur.valid
+    runCowBTreeTest()
