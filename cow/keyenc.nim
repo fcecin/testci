@@ -73,6 +73,14 @@ func addDescU64*(e: var KeyEncoder, v: uint64) {.inline.} =
   ## Appends `v` in descending unsigned order (`high(uint64)` sorts first).
   e.addU64(not v)
 
+func addI8*(e: var KeyEncoder, v: int8) {.inline.} =
+  ## Appends signed `int8` in ascending order (`low(int8) < 0 < high(int8)`).
+  e.addU8(cast[uint8](v) xor 0x80'u8)
+
+func addI16*(e: var KeyEncoder, v: int16) {.inline.} =
+  ## Appends signed `int16` in ascending order (`low(int16) < 0 < high(int16)`).
+  e.addU16(cast[uint16](v) xor 0x8000'u16)
+
 func addI32*(e: var KeyEncoder, v: int32) {.inline.} =
   ## Appends signed `int32` in ascending order (`low(int32) < 0 < high(int32)`).
   e.addU32(cast[uint32](v) xor 0x8000_0000'u32)
@@ -85,23 +93,74 @@ func addDescI64*(e: var KeyEncoder, v: int64) {.inline.} =
   ## Appends signed `int64` in descending order (`high(int64)` sorts first).
   e.addU64(not (cast[uint64](v) xor 0x8000_0000_0000_0000'u64))
 
+const
+  CanonNanF64Bits = 0x7FF8_0000_0000_0000'u64
+  CanonNanF32Bits = 0x7FC0_0000'u32
+
+func isNanF64Bits(bits: uint64): bool {.inline.} =
+  ((bits and 0x7FF0_0000_0000_0000'u64) == 0x7FF0_0000_0000_0000'u64) and
+    ((bits and 0x000F_FFFF_FFFF_FFFF'u64) != 0'u64)
+
+func isNanF32Bits(bits: uint32): bool {.inline.} =
+  ((bits and 0x7F80_0000'u32) == 0x7F80_0000'u32) and
+    ((bits and 0x007F_FFFF'u32) != 0'u32)
+
+func float32ToSortableU32(v: float32): uint32 {.inline.} =
+  ## IEEE-754 total-order mapping (`-Inf < -1.0 < 0.0 < +1.0 < +Inf < NaN`).
+  ## Canonicalizes `-0.0` to `+0.0` and all NaNs to one canonical quiet NaN.
+  var bits = cast[uint32](v)
+  if isNanF32Bits(bits):
+    bits = CanonNanF32Bits
+  elif bits == 0x8000_0000'u32:
+    bits = 0'u32
+  if (bits and 0x8000_0000'u32) != 0'u32:
+    not bits
+  else:
+    bits xor 0x8000_0000'u32
+
+func sortableU32ToFloat32(u: uint32): Result[float32, CowError] {.inline.} =
+  let bits =
+    if (u and 0x8000_0000'u32) != 0'u32:
+      u xor 0x8000_0000'u32
+    else:
+      not u
+  if bits == 0x8000_0000'u32:
+    return err(cowErr(cowCodec, "non-canonical -0.0 in f32 key"))
+  if isNanF32Bits(bits) and bits != CanonNanF32Bits:
+    return err(cowErr(cowCodec, "non-canonical NaN in f32 key"))
+  ok(cast[float32](bits))
+
 func float64ToSortableU64(v: float64): uint64 {.inline.} =
-  ## IEEE-754 total-order mapping (`-Inf < -1.0 < 0.0 < +1.0 < +Inf`).
-  ## Canonicalizes `-0.0` to `+0.0` so equal values share one index key.
-  let canon = if v == 0.0: 0.0 else: v
-  let bits = cast[uint64](canon)
+  ## IEEE-754 total-order mapping (`-Inf < -1.0 < 0.0 < +1.0 < +Inf < NaN`).
+  ## Canonicalizes `-0.0` to `+0.0` and all quiet/signaling/signed NaNs to one
+  ## canonical pattern sorting strictly after `+Inf`.
+  var bits = cast[uint64](v)
+  if isNanF64Bits(bits):
+    bits = CanonNanF64Bits
+  elif bits == 0x8000_0000_0000_0000'u64:
+    bits = 0'u64
   if (bits and 0x8000_0000_0000_0000'u64) != 0'u64:
     not bits
   else:
     bits xor 0x8000_0000_0000_0000'u64
 
-func sortableU64ToFloat64(u: uint64): float64 {.inline.} =
+func sortableU64ToFloat64(u: uint64): Result[float64, CowError] {.inline.} =
   let bits =
     if (u and 0x8000_0000_0000_0000'u64) != 0'u64:
       u xor 0x8000_0000_0000_0000'u64
     else:
       not u
-  cast[float64](bits)
+  if bits == 0x8000_0000_0000_0000'u64:
+    return err(cowErr(cowCodec, "non-canonical -0.0 in f64 key"))
+  if isNanF64Bits(bits) and bits != CanonNanF64Bits:
+    return err(cowErr(cowCodec, "non-canonical NaN in f64 key"))
+  ok(cast[float64](bits))
+
+func addF32*(e: var KeyEncoder, v: float32) {.inline.} =
+  e.addU32(float32ToSortableU32(v))
+
+func addDescF32*(e: var KeyEncoder, v: float32) {.inline.} =
+  e.addU32(not float32ToSortableU32(v))
 
 func addF64*(e: var KeyEncoder, v: float64) {.inline.} =
   e.addU64(float64ToSortableU64(v))
@@ -190,6 +249,16 @@ func encodeDescU64*(v: uint64): string {.inline.} =
   e.addDescU64(v)
   e.toKey()
 
+func encodeI8*(v: int8): string {.inline.} =
+  var e = newKeyEncoder(1)
+  e.addI8(v)
+  e.toKey()
+
+func encodeI16*(v: int16): string {.inline.} =
+  var e = newKeyEncoder(2)
+  e.addI16(v)
+  e.toKey()
+
 func encodeI32*(v: int32): string {.inline.} =
   var e = newKeyEncoder(4)
   e.addI32(v)
@@ -203,6 +272,11 @@ func encodeI64*(v: int64): string {.inline.} =
 func encodeDescI64*(v: int64): string {.inline.} =
   var e = newKeyEncoder(8)
   e.addDescI64(v)
+  e.toKey()
+
+func encodeF32*(v: float32): string {.inline.} =
+  var e = newKeyEncoder(4)
+  e.addF32(v)
   e.toKey()
 
 func encodeF64*(v: float64): string {.inline.} =
@@ -257,10 +331,11 @@ func readBool*(d: var KeyDecoder): Result[bool, CowError] =
   if d.remaining() < 1:
     return err(cowErr(cowCodec, "truncated bool in key"))
   let b = byte(d.src[d.pos])
-  inc d.pos
   if b == 0x00'u8:
+    inc d.pos
     ok(false)
   elif b == 0x01'u8:
+    inc d.pos
     ok(true)
   else:
     err(cowErr(cowCodec, "invalid bool byte in key"))
@@ -304,6 +379,18 @@ func readDescU64*(d: var KeyDecoder): Result[uint64, CowError] =
     return err(r.error)
   ok(not r.value)
 
+func readI8*(d: var KeyDecoder): Result[int8, CowError] =
+  let r = d.readU8()
+  if r.isErr:
+    return err(r.error)
+  ok(cast[int8](r.value xor 0x80'u8))
+
+func readI16*(d: var KeyDecoder): Result[int16, CowError] =
+  let r = d.readU16()
+  if r.isErr:
+    return err(r.error)
+  ok(cast[int16](r.value xor 0x8000'u16))
+
 func readI32*(d: var KeyDecoder): Result[int32, CowError] =
   let r = d.readU32()
   if r.isErr:
@@ -322,17 +409,49 @@ func readDescI64*(d: var KeyDecoder): Result[int64, CowError] =
     return err(r.error)
   ok(cast[int64]((not r.value) xor 0x8000_0000_0000_0000'u64))
 
+func readF32*(d: var KeyDecoder): Result[float32, CowError] =
+  let startPos = d.pos
+  let r = d.readU32()
+  if r.isErr:
+    return err(r.error)
+  let fRes = sortableU32ToFloat32(r.value)
+  if fRes.isErr:
+    d.pos = startPos
+    return err(fRes.error)
+  ok(fRes.value)
+
+func readDescF32*(d: var KeyDecoder): Result[float32, CowError] =
+  let startPos = d.pos
+  let r = d.readU32()
+  if r.isErr:
+    return err(r.error)
+  let fRes = sortableU32ToFloat32(not r.value)
+  if fRes.isErr:
+    d.pos = startPos
+    return err(fRes.error)
+  ok(fRes.value)
+
 func readF64*(d: var KeyDecoder): Result[float64, CowError] =
+  let startPos = d.pos
   let r = d.readU64()
   if r.isErr:
     return err(r.error)
-  ok(sortableU64ToFloat64(r.value))
+  let fRes = sortableU64ToFloat64(r.value)
+  if fRes.isErr:
+    d.pos = startPos
+    return err(fRes.error)
+  ok(fRes.value)
 
 func readDescF64*(d: var KeyDecoder): Result[float64, CowError] =
+  let startPos = d.pos
   let r = d.readU64()
   if r.isErr:
     return err(r.error)
-  ok(sortableU64ToFloat64(not r.value))
+  let fRes = sortableU64ToFloat64(not r.value)
+  if fRes.isErr:
+    d.pos = startPos
+    return err(fRes.error)
+  ok(fRes.value)
 
 func readFixed*(d: var KeyDecoder, n: int): Result[seq[byte], CowError] =
   if n < 0 or d.remaining() < n:
