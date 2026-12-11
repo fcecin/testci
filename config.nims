@@ -1,1 +1,1 @@
---mm:orc
+switch("path", thisDir())
