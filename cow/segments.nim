@@ -3,21 +3,24 @@
 ## Explicit cold-data storage primitive for `nim-cow`:
 ## * Stores large cold payloads in sequential CRC32-framed segment files
 ##   (`seg_<016x>.dat`) without loading payloads into RAM.
+## * All shared store metadata, FD LRU entries, and RAM buffers live directly in
+##   libc `malloc`/`calloc`/`free` memory (`cow/private/cmem`) — zero Nim GC
+##   heap ownership across ephemeral OS threads, even without `-d:useMalloc`.
 ## * Uses checked raw OS file descriptors (`OsFile`: `write`/`pread`/`fsync`/
 ##   `ftruncate` with `O_CLOEXEC` and `EINTR` retry loops) with automatic
-##   rollback on partial/failed appends.
+##   rollback and write-poisoning protection on failed rollbacks.
+## * Each record carries a 16-byte header (`"CREC"` magic + length + headerCrc +
+##   payloadCrc) for deterministic O(1) torn-tail vs mid-segment corruption
+##   detection without false truncations.
 ## * Supports atomic immutable per-segment sidecar indexes (`seg_<016x>.idx`),
-##   targeted `preadIndexBody`, and atomic CRC32-framed manifest metadata
-##   (`writeMeta` / `readMeta`) with strict name validation.
-## * Protects sealed segments from truncation, rejects mid-segment corruption
-##   by default, recovers unsealed active tails on open, and caps open read FDs
-##   via a bounded LRU (`<= 8` read FDs).
+##   targeted `preadIndexBody`, crash-atomic `dropSegment`, and atomic CRC32-
+##   framed manifest metadata (`meta_<name>.meta`) with strict name validation.
 ## * Runs identically on a real directory (`dir != ""`) or a virtual in-RAM disk
 ##   (`dir == ""`) with deterministic `crash(corruptTail = true)` fault injection.
 
 {.push raises: [].}
 
-import std/[algorithm, atomics, locks, os, strutils, tables, typetraits]
+import std/[algorithm, atomics, locks, os, strutils, typetraits]
 import results
 import ./[crc32, types]
 import ./private/[cmem, fsops]
@@ -26,11 +29,13 @@ export results
 
 const
   SegDataMagic* = [byte('C'), byte('S'), byte('E'), byte('G')]
+  SegRecMagic* = [byte('C'), byte('R'), byte('E'), byte('C')]
   SegIdxMagic* = [byte('C'), byte('I'), byte('D'), byte('X')]
   SegMetaMagic* = [byte('C'), byte('M'), byte('E'), byte('T')]
   SegFormatVersion* = 1'u32
   SegHeaderSize* = 8
-  SegRecordHeaderSize* = 8
+  SegRecordHeaderSize* = 16
+    ## Record header layout: `[4B "CREC"][4B payloadLen][4B headerCrc(0..7)][4B payloadCrc]`.
   MaxOpenReadFds = 8
 
 type
@@ -39,32 +44,45 @@ type
     ## segment file (`supportsCopyMem == true`).
     segId*: uint64
     offset*: uint32 ## Byte offset of the record header inside `seg_<id>.dat`.
-    len*: uint32    ## Payload byte length (excluding 8-byte record header).
+    len*: uint32    ## Payload byte length (excluding `SegRecordHeaderSize`).
 
   ReadFdEntry = object
     segId: uint64
     file: OsFile
 
+  SegSizeEntry = object
+    segId: uint64
+    size: uint64
+
+  RamSegEntry = object
+    segId: uint64
+    buf: CBuf
+
+  RamMetaEntry = object
+    name: CBytes
+    buf: CBuf
+
   SegmentStoreState = object
-    dir: string
+    dir: CBytes
     dirLock: DirLock
     lock: Lock
     handleRefs: Atomic[int]
     closed: bool
-    # Disk mode handles (bounded FDs, raw OS descriptors!)
+    # Disk mode handles (bounded FDs, raw OS descriptors, 100% libc storage)
     writeSegId: uint64
     writeFile: OsFile
     writeSize: uint64
     writeDirSynced: bool
-    readFds: seq[ReadFdEntry] # Tiny LRU capped at MaxOpenReadFds
+    poisonedSegs: CVec[uint64]
+    readFds: CVec[ReadFdEntry] # Tiny LRU capped at MaxOpenReadFds
     # O(1) size accounting across both disk and RAM modes
-    datSizes: Table[uint64, uint64]
-    idxSizes: Table[uint64, uint64]
+    datSizes: CVec[SegSizeEntry]
+    idxSizes: CVec[SegSizeEntry]
     trackedBytes: uint64
-    # RAM virtual-disk mode buffers (`dir == ""`)
-    ramData: Table[uint64, seq[byte]]
-    ramIdx: Table[uint64, seq[byte]]
-    ramMeta: Table[string, seq[byte]]
+    # RAM virtual-disk mode buffers (`dir.len == 0`, 100% libc storage)
+    ramData: CVec[RamSegEntry]
+    ramIdx: CVec[RamSegEntry]
+    ramMeta: CVec[RamMetaEntry]
     # Stats
     crashesSimulated: uint64
     bitRotDetected: uint64
@@ -101,22 +119,41 @@ func idxPath(dir: string, segId: uint64): string {.inline.} =
 func idxTmpPath(dir: string, segId: uint64): string {.inline.} =
   dir / ("seg_" & segHex(segId) & ".idx.tmp")
 
-func validateMetaName(name: string): Result[void, CowError] =
-  ## Rejects empty names, path separators, NUL bytes, and `..` traversal.
+func dropMarkerPath(dir: string, segId: uint64): string {.inline.} =
+  dir / ("seg_" & segHex(segId) & ".drop")
+
+func isWindowsReservedStem(stemLower: string): bool =
+  case stemLower
+  of "con", "prn", "aux", "nul",
+     "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+     "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+    true
+  else:
+    false
+
+func validateAndNormMetaName(name: string): Result[string, CowError] =
+  ## Validates metadata name (1..128 safe ASCII characters, no traversal,
+  ## no leading/trailing dot, no Windows reserved device names) and normalizes
+  ## to lowercase for case-consistent disk & RAM behavior.
   if name.len == 0 or name.len > 128:
     return err(cowErr(cowInvalidArg, "metadata name must be 1..128 safe ASCII characters"))
-  if name == "." or name == ".." or ".." in name:
-    return err(cowErr(cowInvalidArg, "invalid metadata name (path traversal rejected)"))
+  if name == "." or name == ".." or ".." in name or name[0] == '.' or name[^1] == '.':
+    return err(cowErr(cowInvalidArg, "invalid metadata name (path traversal or dot edge rejected)"))
   for ch in name:
     if ch notin {'a' .. 'z', 'A' .. 'Z', '0' .. '9', '_', '-', '.'}:
       return err(cowErr(cowInvalidArg, "invalid character in metadata name: `" & name & "`"))
-  ok()
+  let norm = name.toLowerAscii()
+  let dotPos = norm.find('.')
+  let stem = if dotPos >= 0: norm[0 ..< dotPos] else: norm
+  if isWindowsReservedStem(stem):
+    return err(cowErr(cowInvalidArg, "reserved device name rejected as metadata name: `" & name & "`"))
+  ok(norm)
 
-func metaPath(dir, name: string): string {.inline.} =
-  dir / (name & ".meta")
+func metaPath(dir, normName: string): string {.inline.} =
+  dir / ("meta_" & normName & ".meta")
 
-func metaTmpPath(dir, name: string): string {.inline.} =
-  dir / (name & ".meta.tmp")
+func metaTmpPath(dir, normName: string): string {.inline.} =
+  dir / ("meta_" & normName & ".meta.tmp")
 
 func parseSegFilename(name, ext: string, segId: var uint64): bool =
   if not name.startsWith("seg_") or not name.endsWith(ext):
@@ -124,100 +161,184 @@ func parseSegFilename(name, ext: string, segId: var uint64): bool =
   let mid = name[4 ..< (name.len - ext.len)]
   if mid.len != 16:
     return false
+  for ch in mid:
+    if ch notin {'0' .. '9', 'a' .. 'f', 'A' .. 'F'}:
+      return false
   try:
     segId = fromHex[uint64](mid)
     true
   except CatchableError:
     false
 
+func isCowMetaFilename(name, ext: string): bool =
+  if not name.startsWith("meta_") or not name.endsWith(ext):
+    return false
+  let inner = name[5 ..< (name.len - ext.len)]
+  validateAndNormMetaName(inner).isOk
+
 func isCowStoreFile(name: string): bool =
   var id: uint64
   parseSegFilename(name, ".dat", id) or
     parseSegFilename(name, ".idx", id) or
     parseSegFilename(name, ".idx.tmp", id) or
-    name.endsWith(".meta") or
-    name.endsWith(".meta.tmp")
+    parseSegFilename(name, ".drop", id) or
+    isCowMetaFilename(name, ".meta") or
+    isCowMetaFilename(name, ".meta.tmp")
+
+func isCowTempFile(name: string): bool =
+  var id: uint64
+  parseSegFilename(name, ".idx.tmp", id) or
+    isCowMetaFilename(name, ".meta.tmp")
+
+# --- Libc CVec lookup helpers (zero Nim GC heap in SegmentStoreState) --------
+
+proc findSizeIdx(v: CVec[SegSizeEntry], segId: uint64): int {.inline, gcsafe.} =
+  for i in 0 ..< v.len:
+    if v[i].segId == segId:
+      return i
+  -1
+
+proc getSize(v: CVec[SegSizeEntry], segId: uint64): uint64 {.inline, gcsafe.} =
+  let idx = findSizeIdx(v, segId)
+  if idx >= 0: v[idx].size else: 0'u64
+
+proc findRamSegIdx(v: CVec[RamSegEntry], segId: uint64): int {.inline, gcsafe.} =
+  for i in 0 ..< v.len:
+    if v[i].segId == segId:
+      return i
+  -1
+
+proc findRamMetaIdx(v: CVec[RamMetaEntry], normName: string): int {.inline, gcsafe.} =
+  for i in 0 ..< v.len:
+    if eqCBytesStr(v[i].name, normName):
+      return i
+  -1
+
+proc deleteRamSegLocked(v: var CVec[RamSegEntry], segId: uint64) {.gcsafe.} =
+  let idx = findRamSegIdx(v, segId)
+  if idx >= 0:
+    v[idx].buf.freeBuf()
+    v[idx] = v[v.len - 1]
+    dec v.len
+
+proc clearRamSegsLocked(v: var CVec[RamSegEntry]) {.gcsafe.} =
+  for i in 0 ..< v.len:
+    v[i].buf.freeBuf()
+  v.clear()
+
+proc clearRamMetaLocked(v: var CVec[RamMetaEntry]) {.gcsafe.} =
+  for i in 0 ..< v.len:
+    freeCBytes(v[i].name)
+    v[i].buf.freeBuf()
+  v.clear()
+
+proc isSegPoisonedLocked(st: ptr SegmentStoreState, segId: uint64): bool {.inline, gcsafe.} =
+  for i in 0 ..< st.poisonedSegs.len:
+    if st.poisonedSegs[i] == segId:
+      return true
+  false
+
+proc markSegPoisonedLocked(st: ptr SegmentStoreState, segId: uint64) {.inline, gcsafe.} =
+  if not isSegPoisonedLocked(st, segId):
+    st.poisonedSegs.add(segId)
+
+proc clearSegPoisonedLocked(st: ptr SegmentStoreState, segId: uint64) {.inline, gcsafe.} =
+  for i in 0 ..< st.poisonedSegs.len:
+    if st.poisonedSegs[i] == segId:
+      st.poisonedSegs[i] = st.poisonedSegs[st.poisonedSegs.len - 1]
+      dec st.poisonedSegs.len
+      return
 
 # --- O(1) byte accounting helpers (caller holds `st.lock`) -------------------
 
-proc setDatSizeLocked(st: ptr SegmentStoreState, segId, newSize: uint64) {.inline.} =
-  let oldSize = st.datSizes.getOrDefault(segId, 0'u64)
+proc setSizeEntryLocked(
+    vec: var CVec[SegSizeEntry], trackedBytes: var uint64, segId, newSize: uint64
+) {.inline, gcsafe.} =
+  let idx = findSizeIdx(vec, segId)
+  let oldSize = if idx >= 0: vec[idx].size else: 0'u64
   if newSize >= oldSize:
-    st.trackedBytes += (newSize - oldSize)
+    trackedBytes += (newSize - oldSize)
   else:
     let diff = oldSize - newSize
-    st.trackedBytes = if st.trackedBytes >= diff: st.trackedBytes - diff else: 0'u64
+    trackedBytes = if trackedBytes >= diff: trackedBytes - diff else: 0'u64
   if newSize == 0'u64:
-    st.datSizes.del(segId)
+    if idx >= 0:
+      vec[idx] = vec[vec.len - 1]
+      dec vec.len
   else:
-    st.datSizes[segId] = newSize
+    if idx >= 0:
+      vec[idx].size = newSize
+    else:
+      vec.add(SegSizeEntry(segId: segId, size: newSize))
 
-proc setIdxSizeLocked(st: ptr SegmentStoreState, segId, newSize: uint64) {.inline.} =
-  let oldSize = st.idxSizes.getOrDefault(segId, 0'u64)
-  if newSize >= oldSize:
-    st.trackedBytes += (newSize - oldSize)
-  else:
-    let diff = oldSize - newSize
-    st.trackedBytes = if st.trackedBytes >= diff: st.trackedBytes - diff else: 0'u64
-  if newSize == 0'u64:
-    st.idxSizes.del(segId)
-  else:
-    st.idxSizes[segId] = newSize
+proc setDatSizeLocked(st: ptr SegmentStoreState, segId, newSize: uint64) {.inline, gcsafe.} =
+  setSizeEntryLocked(st.datSizes, st.trackedBytes, segId, newSize)
 
-proc refreshSizesFromDiskLocked(st: ptr SegmentStoreState) =
+proc setIdxSizeLocked(st: ptr SegmentStoreState, segId, newSize: uint64) {.inline, gcsafe.} =
+  setSizeEntryLocked(st.idxSizes, st.trackedBytes, segId, newSize)
+
+proc refreshSizesFromDiskLocked(st: ptr SegmentStoreState) {.gcsafe.} =
   st.datSizes.clear()
   st.idxSizes.clear()
   st.trackedBytes = 0'u64
   if st.dir.len == 0:
-    for segId, buf in st.ramData.pairs:
-      let sz = uint64(buf.len)
-      st.datSizes[segId] = sz
-      st.trackedBytes += sz
-    for segId, buf in st.ramIdx.pairs:
-      let sz = uint64(buf.len)
-      st.idxSizes[segId] = sz
-      st.trackedBytes += sz
+    for i in 0 ..< st.ramData.len:
+      let sz = uint64(st.ramData[i].buf.len)
+      if sz > 0'u64:
+        st.datSizes.add(SegSizeEntry(segId: st.ramData[i].segId, size: sz))
+        st.trackedBytes += sz
+    for i in 0 ..< st.ramIdx.len:
+      let sz = uint64(st.ramIdx[i].buf.len)
+      if sz > 0'u64:
+        st.idxSizes.add(SegSizeEntry(segId: st.ramIdx[i].segId, size: sz))
+        st.trackedBytes += sz
     return
+  let dirStr = st.dir.toString()
   try:
-    for kind, path in walkDir(st.dir):
+    for kind, path in walkDir(dirStr):
       if kind != pcFile:
         continue
       let name = extractFilename(path)
       var id: uint64
       if parseSegFilename(name, ".dat", id):
         let sz = uint64(getFileSize(path))
-        st.datSizes[id] = sz
+        st.datSizes.add(SegSizeEntry(segId: id, size: sz))
         st.trackedBytes += sz
       elif parseSegFilename(name, ".idx", id):
         let sz = uint64(getFileSize(path))
-        st.idxSizes[id] = sz
+        st.idxSizes.add(SegSizeEntry(segId: id, size: sz))
         st.trackedBytes += sz
   except CatchableError:
     discard
 
 # --- FD management & lifecycle -----------------------------------------------
 
-proc closeWriteLocked(st: ptr SegmentStoreState) =
+proc closeWriteLocked(st: ptr SegmentStoreState) {.gcsafe.} =
   if st.writeFile.open:
     closeOsFile(st.writeFile)
     st.writeSegId = 0'u64
     st.writeSize = 0'u64
     st.writeDirSynced = true
 
-proc closeReadForSegLocked(st: ptr SegmentStoreState, segId: uint64) =
+proc deleteReadFdAtLocked(st: ptr SegmentStoreState, idx: int) {.inline, gcsafe.} =
+  for j in idx ..< st.readFds.len - 1:
+    st.readFds[j] = st.readFds[j + 1]
+  dec st.readFds.len
+
+proc closeReadForSegLocked(st: ptr SegmentStoreState, segId: uint64) {.gcsafe.} =
   var i = 0
   while i < st.readFds.len:
     if st.readFds[i].segId == segId:
       closeOsFile(st.readFds[i].file)
-      st.readFds.delete(i)
+      deleteReadFdAtLocked(st, i)
     else:
       inc i
 
-proc closeAllFdsLocked(st: ptr SegmentStoreState) =
+proc closeAllFdsLocked(st: ptr SegmentStoreState) {.gcsafe.} =
   closeWriteLocked(st)
   for i in 0 ..< st.readFds.len:
     closeOsFile(st.readFds[i].file)
-  st.readFds.setLen(0)
+  st.readFds.clear()
 
 proc destroySegState(raw: ptr SegmentStoreState) {.gcsafe.} =
   if raw.isNil:
@@ -226,13 +347,18 @@ proc destroySegState(raw: ptr SegmentStoreState) {.gcsafe.} =
     raw.closed = true
     closeAllFdsLocked(raw)
     releaseDirLock(raw.dirLock)
-    raw.ramData.clear()
-    raw.ramIdx.clear()
-    raw.ramMeta.clear()
-    raw.datSizes.clear()
-    raw.idxSizes.clear()
+    clearRamSegsLocked(raw.ramData)
+    clearRamSegsLocked(raw.ramIdx)
+    clearRamMetaLocked(raw.ramMeta)
+    raw.ramData.freeVec()
+    raw.ramIdx.freeVec()
+    raw.ramMeta.freeVec()
+    raw.datSizes.freeVec()
+    raw.idxSizes.freeVec()
+    raw.readFds.freeVec()
+    raw.poisonedSegs.freeVec()
+    freeCBytes(raw.dir)
   deinitLock(raw.lock)
-  `=destroy`(raw[])
   cFree(raw)
 
 proc `=destroy`*(s: SegmentStore) =
@@ -272,13 +398,70 @@ proc computeRecordCrc(payloadLen: uint32, data: openArray[byte]): uint32 {.inlin
     c = crc32Update(c, data)
   not c
 
-# --- Mid-segment corruption detection helpers --------------------------------
+proc buildRecordHeader(payloadLen: uint32, payloadCrc: uint32): array[SegRecordHeaderSize, byte] {.inline.} =
+  for i in 0 ..< 4:
+    result[i] = SegRecMagic[i]
+  putU32LE(result, 4, payloadLen)
+  let hdrCrc = crc32(result.toOpenArray(0, 7))
+  putU32LE(result, 8, hdrCrc)
+  putU32LE(result, 12, payloadCrc)
+
+proc parseRecordHeader(
+    hdr: openArray[byte],
+    outLen: var uint32,
+    outPayloadCrc: var uint32,
+): bool {.inline.} =
+  ## Returns `true` iff magic is `"CREC"` AND the 4-byte `headerCrc` verifies.
+  if hdr.len < SegRecordHeaderSize:
+    return false
+  if hdr[0] != SegRecMagic[0] or hdr[1] != SegRecMagic[1] or
+      hdr[2] != SegRecMagic[2] or hdr[3] != SegRecMagic[3]:
+    return false
+  outLen = getU32LE(hdr, 4)
+  let storedHdrCrc = getU32LE(hdr, 8)
+  outPayloadCrc = getU32LE(hdr, 12)
+  crc32(hdr.toOpenArray(0, 7)) == storedHdrCrc
+
+# --- Framed sidecar index (`.idx`) & metadata (`.meta`) codecs ---------------
+
+proc encodeTaggedFrame(magic: array[4, byte], body: openArray[byte]): seq[byte] =
+  result = newSeq[byte](SegHeaderSize + body.len + 4)
+  for i in 0 ..< 4:
+    result[i] = magic[i]
+  putU32LE(result, 4, SegFormatVersion)
+  if body.len > 0:
+    copyMem(addr result[SegHeaderSize], unsafeAddr body[0], body.len)
+  let crc = crc32(result.toOpenArray(0, SegHeaderSize + body.len - 1))
+  putU32LE(result, SegHeaderSize + body.len, crc)
+
+proc decodeTaggedFrame(
+    magic: array[4, byte], label: string, raw: openArray[byte]
+): Result[seq[byte], CowError] =
+  if raw.len < SegHeaderSize + 4:
+    return err(cowErr(cowCorrupt, label & " truncated"))
+  for i in 0 ..< 4:
+    if raw[i] != magic[i]:
+      return err(cowErr(cowCorrupt, "bad " & label & " magic"))
+  if getU32LE(raw, 4) != SegFormatVersion:
+    return err(cowErr(cowCorrupt, "unsupported " & label & " version"))
+  let bodyLen = raw.len - SegHeaderSize - 4
+  let expectedCrc = getU32LE(raw, SegHeaderSize + bodyLen)
+  let actualCrc = crc32(raw.toOpenArray(0, SegHeaderSize + bodyLen - 1))
+  if actualCrc != expectedCrc:
+    return err(cowErr(cowBitRot, label & " checksum mismatch"))
+  var body = newSeq[byte](bodyLen)
+  if bodyLen > 0:
+    copyMem(addr body[0], unsafeAddr raw[SegHeaderSize], bodyLen)
+  ok(body)
+
+# --- Deterministic mid-segment corruption detection helpers ------------------
 
 proc recordValidAtBuf(buf: openArray[byte], pos: int, outEnd: var int): bool =
   if pos < 0 or pos > buf.len - SegRecordHeaderSize:
     return false
-  let payLenU = getU32LE(buf, pos)
-  let storedCrc = getU32LE(buf, pos + 4)
+  var payLenU, storedCrc: uint32
+  if not parseRecordHeader(buf.toOpenArray(pos, pos + SegRecordHeaderSize - 1), payLenU, storedCrc):
+    return false
   let avail = buf.len - (pos + SegRecordHeaderSize)
   if uint64(payLenU) > uint64(avail):
     return false
@@ -297,39 +480,126 @@ proc recordValidAtBuf(buf: openArray[byte], pos: int, outEnd: var int): bool =
   true
 
 proc hasValidRecordAfterBuf(buf: openArray[byte], startPos: int): bool =
-  ## Scans `buf[startPos ..< buf.len]` in bounded O(N) CRC work for an intact
-  ## later record that reaches EOF or chains into another intact record.
+  ## Scans `buf[startPos ..< buf.len]` for an intact `"CREC"` record (verified
+  ## by BOTH `headerCrc` and `payloadCrc`). Conservatively returns `true` if the
+  ## CRC budget is exhausted so crafted data can never force silent truncation.
+  if startPos < 0 or startPos > buf.len - SegRecordHeaderSize:
+    return false
   var i = startPos
-  var budget = max(4096'i64, int64(buf.len) * 2'i64)
-  while i <= buf.len - SegRecordHeaderSize and budget > 0'i64:
-    let payLenU = getU32LE(buf, i)
-    let avail = buf.len - (i + SegRecordHeaderSize)
-    if uint64(payLenU) <= uint64(avail):
-      let payLen = int(payLenU)
-      let work = int64(SegRecordHeaderSize + payLen)
-      if work <= budget:
-        budget -= work
-        var nextEnd = 0
-        if recordValidAtBuf(buf, i, nextEnd):
-          if nextEnd == buf.len:
-            return true
-          var nextEnd2 = 0
-          if recordValidAtBuf(buf, nextEnd, nextEnd2):
-            return true
+  var budget = max(65536'i64, int64(buf.len - startPos) * 2'i64)
+  while i <= buf.len - SegRecordHeaderSize:
+    if buf[i] == SegRecMagic[0] and buf[i + 1] == SegRecMagic[1] and
+        buf[i + 2] == SegRecMagic[2] and buf[i + 3] == SegRecMagic[3]:
+      if 8'i64 > budget:
+        return true
+      budget -= 8'i64
+      var payLenU, storedCrc: uint32
+      if parseRecordHeader(buf.toOpenArray(i, i + SegRecordHeaderSize - 1), payLenU, storedCrc):
+        let avail = buf.len - (i + SegRecordHeaderSize)
+        if uint64(payLenU) <= uint64(avail):
+          let payLen = int(payLenU)
+          let bodyStart = i + SegRecordHeaderSize
+          let bodyEnd = bodyStart + payLen
+          let plausibleEnd =
+            bodyEnd == buf.len or
+            bodyEnd + SegRecordHeaderSize > buf.len or
+            (buf[bodyEnd] == SegRecMagic[0] and buf[bodyEnd + 1] == SegRecMagic[1] and
+              buf[bodyEnd + 2] == SegRecMagic[2] and buf[bodyEnd + 3] == SegRecMagic[3])
+          if plausibleEnd:
+            let work = int64(SegRecordHeaderSize + payLen)
+            if work > budget:
+              return true
+            budget -= work
+            var c: uint32
+            if payLen > 0:
+              c = computeRecordCrc(payLenU, buf.toOpenArray(bodyStart, bodyEnd - 1))
+            else:
+              var empty: array[0, byte]
+              c = computeRecordCrc(0'u32, empty)
+            if c == storedCrc:
+              return true
     inc i
   false
 
+proc recordValidAtDisk(f: OsFile, fileLen, pos: int64, outEnd: var int64): bool =
+  if pos < 0'i64 or pos > fileLen - int64(SegRecordHeaderSize):
+    return false
+  var recHdr: array[SegRecordHeaderSize, byte]
+  if osPreadExact(f, addr recHdr[0], SegRecordHeaderSize, pos).isErr:
+    return false
+  var payLenU, storedCrc: uint32
+  if not parseRecordHeader(recHdr, payLenU, storedCrc):
+    return false
+  let bodyStart = pos + int64(SegRecordHeaderSize)
+  let bodyEnd = bodyStart + int64(payLenU)
+  if bodyEnd < bodyStart or bodyEnd > fileLen or uint64(payLenU) > uint64(high(int)):
+    return false
+  let payLen = int(payLenU)
+  var lenBuf: array[4, byte]
+  putU32LE(lenBuf, 0, payLenU)
+  var crc = crc32Update(0xFFFFFFFF'u32, lenBuf)
+  if payLen > 0:
+    var chunk = newSeq[byte](min(payLen, 65536))
+    var rem = payLen
+    var off = bodyStart
+    while rem > 0:
+      let n = min(rem, chunk.len)
+      if osPreadExact(f, addr chunk[0], n, off).isErr:
+        return false
+      crc = crc32Update(crc, chunk.toOpenArray(0, n - 1))
+      off += int64(n)
+      rem -= n
+  if (not crc) != storedCrc:
+    return false
+  outEnd = bodyEnd
+  true
+
 proc hasValidRecordAfterDisk(f: OsFile, fileLen, startPos: int64): bool =
-  ## Reads tail window from `f` starting at `startPos` (up to 4 MiB) or checks
-  ## the immediate next offset for intact later records.
-  if startPos >= fileLen or fileLen - startPos < int64(SegRecordHeaderSize):
+  ## Streams across the ENTIRE remaining file `[startPos, fileLen)` in bounded
+  ## 1 MiB chunks (no 4 MiB truncation limit!) looking for any intact `"CREC"`
+  ## record. Conservatively returns `true` on budget exhaustion or I/O error.
+  if startPos < 0'i64 or startPos > fileLen - int64(SegRecordHeaderSize):
     return false
-  let rem = fileLen - startPos
-  let winLen = int(min(rem, 4'i64 * 1024 * 1024))
-  var win = newSeq[byte](winLen)
-  if osPreadExact(f, addr win[0], winLen, startPos).isErr:
-    return false
-  hasValidRecordAfterBuf(win, 0)
+  const ChunkSize = 1024 * 1024
+  var chunk = newSeq[byte](ChunkSize)
+  var budget = max(65536'i64, (fileLen - startPos) * 2'i64)
+  var fileOff = startPos
+  while fileOff <= fileLen - int64(SegRecordHeaderSize):
+    let rem = fileLen - fileOff
+    let readLen = int(min(rem, int64(ChunkSize)))
+    if osPreadExact(f, addr chunk[0], readLen, fileOff).isErr:
+      return true
+    let limit = readLen - SegRecordHeaderSize
+    var i = 0
+    while i <= limit:
+      if chunk[i] == SegRecMagic[0] and chunk[i + 1] == SegRecMagic[1] and
+          chunk[i + 2] == SegRecMagic[2] and chunk[i + 3] == SegRecMagic[3]:
+        if 8'i64 > budget:
+          return true
+        budget -= 8'i64
+        var payLenU, storedCrc: uint32
+        if parseRecordHeader(chunk.toOpenArray(i, i + SegRecordHeaderSize - 1), payLenU, storedCrc):
+          let candOff = fileOff + int64(i)
+          let bodyEnd = candOff + int64(SegRecordHeaderSize) + int64(payLenU)
+          if bodyEnd >= candOff and bodyEnd <= fileLen:
+            let work = int64(SegRecordHeaderSize) + int64(payLenU)
+            if work > budget:
+              return true
+            budget -= work
+            var dummyEnd = 0'i64
+            if recordValidAtDisk(f, fileLen, candOff, dummyEnd):
+              if dummyEnd == fileLen or dummyEnd + int64(SegRecordHeaderSize) > fileLen:
+                return true
+              var nextMagic: array[4, byte]
+              if osPreadExact(f, addr nextMagic[0], 4, dummyEnd).isOk and
+                  nextMagic == SegRecMagic:
+                return true
+      inc i
+    if readLen < ChunkSize:
+      break
+    # Overlap by SegRecordHeaderSize - 1 so headers straddling chunks are never missed.
+    fileOff += int64(ChunkSize - (SegRecordHeaderSize - 1))
+  false
 
 proc recoverUnsealedSegmentDiskLocked(
     st: ptr SegmentStoreState, segId: uint64
@@ -337,7 +607,7 @@ proc recoverUnsealedSegmentDiskLocked(
   ## Validates an existing unsealed `.dat` file on open: truncates a genuine
   ## torn tail via `ftruncate` + `fsync`, or returns `cowCorrupt` if intact
   ## later records follow corruption.
-  let path = datPath(st.dir, segId)
+  let path = datPath(st.dir.toString(), segId)
   if not fileExists(path):
     return ok()
   var fRes = openOsFile(path, omRead)
@@ -385,23 +655,32 @@ proc recoverUnsealedSegmentDiskLocked(
     if osPreadExact(f, addr recHdr[0], SegRecordHeaderSize, pos).isErr:
       truncated = true
       break
-    let payloadLen = getU32LE(recHdr, 0)
-    let storedCrc = getU32LE(recHdr, 4)
-    let endPos = pos + int64(SegRecordHeaderSize) + int64(payloadLen)
-    if endPos < pos or endPos > fileLen or uint64(payloadLen) > uint64(high(int)):
+    var payloadLen, storedCrc: uint32
+    let hdrOk = parseRecordHeader(recHdr, payloadLen, storedCrc)
+    if not hdrOk:
       truncated = true
       corruptMiddle = hasValidRecordAfterDisk(f, fileLen, pos + 1'i64)
+      break
+    let endPos = pos + int64(SegRecordHeaderSize) + int64(payloadLen)
+    if endPos < pos or endPos > fileLen or uint64(payloadLen) > uint64(high(int)):
+      # Header CRC passed -> payloadLen is intact, file genuinely ended mid-record!
+      truncated = true
+      corruptMiddle = false
       break
     let payLenInt = int(payloadLen)
     payloadBuf.setLen(payLenInt)
     if payLenInt > 0:
       if osPreadExact(f, addr payloadBuf[0], payLenInt, pos + int64(SegRecordHeaderSize)).isErr:
         truncated = true
-        corruptMiddle = hasValidRecordAfterDisk(f, fileLen, pos + 1'i64)
+        corruptMiddle = endPos < fileLen and hasValidRecordAfterDisk(f, fileLen, endPos)
         break
     if computeRecordCrc(payloadLen, payloadBuf) != storedCrc:
       truncated = true
-      corruptMiddle = hasValidRecordAfterDisk(f, fileLen, pos + 1'i64)
+      if endPos < fileLen:
+        var dummyEnd = 0'i64
+        corruptMiddle =
+          recordValidAtDisk(f, fileLen, endPos, dummyEnd) or
+          hasValidRecordAfterDisk(f, fileLen, endPos)
       break
     pos = endPos
     validBytes = pos
@@ -428,15 +707,17 @@ proc openSegmentStore*(
   ## Opens a segmented append-only blob store on `dir` (protected by an
   ## exclusive `<dir>/.lock`) or in RAM when `dir == ""`.
   ## * `deleteData = true`: acquires `<dir>/.lock` FIRST, then removes only
-  ##   `nim-cow` segment/index/metadata files without touching unrelated files.
-  ## * Automatically recovers torn tails on unsealed `.dat` segments on open
-  ##   (refusing mid-segment corruption with `cowCorrupt`).
+  ##   `nim-cow` segment/index/metadata files (`seg_*` and `meta_*.meta*`)
+  ##   without touching unrelated files.
+  ## * Finishes any interrupted `dropSegment` markers, validates every sealed
+  ##   `.idx` CRC, and recovers torn tails on unsealed `.dat` segments on open.
   var dirLock: DirLock
   if dir.len > 0:
     try:
       if not dirExists(dir):
         if createDir:
           os.createDir(dir)
+          discard fsyncDir(parentDir(dir))
         else:
           return err(cowErr(cowNotFound, "segment directory does not exist: `" & dir & "`"))
     except CatchableError as e:
@@ -447,6 +728,7 @@ proc openSegmentStore*(
       return err(lkRes.error)
     dirLock = lkRes.value
     try:
+      var pendingDrops: seq[uint64]
       for kind, path in walkDir(dir):
         if kind != pcFile:
           continue
@@ -457,8 +739,20 @@ proc openSegmentStore*(
             if ur.isErr:
               releaseDirLock(dirLock)
               return err(ur.error)
-        elif name.endsWith(".idx.tmp") or name.endsWith(".meta.tmp"):
-          discard unlinkFileSafe(path, syncDir = false)
+        else:
+          var dropId: uint64
+          if parseSegFilename(name, ".drop", dropId):
+            pendingDrops.add(dropId)
+          elif isCowTempFile(name):
+            discard unlinkFileSafe(path, syncDir = false)
+      # Complete any interrupted dropSegment cleanly!
+      if not deleteData and pendingDrops.len > 0:
+        for dropId in pendingDrops:
+          discard unlinkFileSafe(idxPath(dir, dropId), syncDir = false)
+          discard unlinkFileSafe(idxTmpPath(dir, dropId), syncDir = false)
+          discard unlinkFileSafe(datPath(dir, dropId), syncDir = false)
+          discard unlinkFileSafe(dropMarkerPath(dir, dropId), syncDir = false)
+        discard fsyncDir(dir)
       if deleteData:
         let dr = fsyncDir(dir)
         if dr.isErr:
@@ -469,7 +763,7 @@ proc openSegmentStore*(
       return err(cowErr(cowIo, "cannot initialize segment directory `" & dir & "`: " & e.msg))
 
   let raw = cast[ptr SegmentStoreState](cCalloc(1, sizeof(SegmentStoreState)))
-  raw.dir = dir
+  raw.dir = initCBytes(dir)
   raw.dirLock = dirLock
   raw.handleRefs.store(1, moRelaxed)
   initLock(raw.lock)
@@ -478,18 +772,35 @@ proc openSegmentStore*(
   withLock raw.lock:
     refreshSizesFromDiskLocked(raw)
     if dir.len > 0:
-      # Recover any unsealed segments cleanly on open so subsequent appends
-      # never land behind a torn tail!
-      var unsealedIds: seq[uint64]
-      for segId in raw.datSizes.keys:
-        if not fileExists(idxPath(dir, segId)):
-          unsealedIds.add(segId)
-      for segId in unsealedIds:
-        let r = recoverUnsealedSegmentDiskLocked(raw, segId)
-        if r.isErr:
-          openErr = r.error
+      # 1. Verify CRC32 of every present `.idx` file (never treat a 0-byte or
+      #    corrupted `.idx` as a valid sealed segment!).
+      for i in 0 ..< raw.idxSizes.len:
+        let segId = raw.idxSizes[i].segId
+        let ir = readAllBytesEx(idxPath(dir, segId))
+        if ir.isErr:
+          openErr = ir.error
           hasOpenErr = true
           break
+        if ir.value.exists:
+          let dec = decodeTaggedFrame(SegIdxMagic, "segment index", ir.value.data)
+          if dec.isErr:
+            openErr = cowErr(cowCorrupt, "corrupted `.idx` for segment " & $segId & ": " & $dec.error)
+            hasOpenErr = true
+            break
+      # 2. Recover any unsealed segments cleanly on open so subsequent appends
+      #    never land behind a torn tail!
+      if not hasOpenErr:
+        var unsealedIds: seq[uint64]
+        for i in 0 ..< raw.datSizes.len:
+          let segId = raw.datSizes[i].segId
+          if not fileExists(idxPath(dir, segId)):
+            unsealedIds.add(segId)
+        for segId in unsealedIds:
+          let r = recoverUnsealedSegmentDiskLocked(raw, segId)
+          if r.isErr:
+            openErr = r.error
+            hasOpenErr = true
+            break
   if hasOpenErr:
     destroySegState(raw)
     return err(openErr)
@@ -506,21 +817,21 @@ proc close*(s: SegmentStore) =
     closeAllFdsLocked(s.raw)
     releaseDirLock(s.raw.dirLock)
 
-# --- Append & sync (checked raw OS descriptors, rollback on failure) ---------
+# --- Append & sync (checked raw OS descriptors, rollback & poison guard) -----
 
 proc ensureWriteOpenLocked(
     st: ptr SegmentStoreState, segId: uint64, syncDirOnCreate: bool
 ): Result[void, CowError] =
+  let dirStr = st.dir.toString()
   if st.writeFile.open and st.writeSegId == segId:
     if syncDirOnCreate and not st.writeDirSynced:
-      let dr = fsyncDir(st.dir)
+      let dr = fsyncDir(dirStr)
       if dr.isErr:
         return err(dr.error)
       st.writeDirSynced = true
     return ok()
   closeWriteLocked(st)
-  let path = datPath(st.dir, segId)
-  let existed = fileExists(path)
+  let path = datPath(dirStr, segId)
   var fRes = openOsFile(path, omAppendCreate)
   if fRes.isErr:
     return err(fRes.error)
@@ -534,7 +845,8 @@ proc ensureWriteOpenLocked(
     let hdr = makeDataHeader()
     let w = osWriteAll(f, hdr)
     if w.isErr:
-      discard osTruncate(f, 0'i64)
+      if osTruncate(f, 0'i64).isErr:
+        markSegPoisonedLocked(st, segId)
       closeOsFile(f)
       return err(w.error)
     st.writeSize = uint64(SegHeaderSize)
@@ -544,19 +856,30 @@ proc ensureWriteOpenLocked(
     setDatSizeLocked(st, segId, st.writeSize)
   st.writeFile = f
   st.writeSegId = segId
-  st.writeDirSynced = existed
-  if not existed and syncDirOnCreate:
-    let dr = fsyncDir(st.dir)
+  st.writeDirSynced = false
+  if syncDirOnCreate:
+    let dr = fsyncDir(dirStr)
     if dr.isErr:
       return err(dr.error)
     st.writeDirSynced = true
   ok()
 
+proc rollbackSegAppendLocked(
+    st: ptr SegmentStoreState, segId: uint64, preSize: uint64
+) {.gcsafe.} =
+  if st.writeFile.open:
+    if osTruncate(st.writeFile, int64(preSize)).isOk and osSync(st.writeFile).isOk:
+      return
+    closeWriteLocked(st)
+  if truncateFileInPlace(datPath(st.dir.toString(), segId), int64(preSize), sync = true).isErr:
+    markSegPoisonedLocked(st, segId)
+
 proc append*(
     s: SegmentStore, segId: uint64, data: openArray[byte], sync = false
 ): Result[SegmentLoc, CowError] =
   ## Appends one CRC32-framed record to segment `segId` and returns its 16-byte
-  ## `SegmentLoc`. Rolls back partial writes cleanly on `ENOSPC` / I/O error.
+  ## `SegmentLoc`. Rolls back partial writes cleanly on `ENOSPC` / I/O error
+  ## (and poisons the segment against subsequent appends if rollback fails).
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   if uint64(data.len) > uint64(high(uint32)) - uint64(SegRecordHeaderSize):
@@ -564,69 +887,80 @@ proc append*(
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
+    if isSegPoisonedLocked(s.raw, segId):
+      return err(
+        cowErr(
+          cowIo,
+          "segment " & $segId & " is poisoned after a failed rollback; reopen store to recover",
+        )
+      )
+    let dirStr = s.raw.dir.toString()
     # Refuse appending to an already-sealed segment!
     let isSealed =
-      if s.raw.dir.len == 0: segId in s.raw.ramIdx
-      else: fileExists(idxPath(s.raw.dir, segId))
+      if dirStr.len == 0: findRamSegIdx(s.raw.ramIdx, segId) >= 0
+      else: fileExists(idxPath(dirStr, segId))
     if isSealed:
       return err(cowErr(cowInvalidArg, "cannot append to sealed segment " & $segId))
 
     let payloadLen = uint32(data.len)
     let crc = computeRecordCrc(payloadLen, data)
-    var recHdr: array[SegRecordHeaderSize, byte]
-    putU32LE(recHdr, 0, payloadLen)
-    putU32LE(recHdr, 4, crc)
+    let recHdr = buildRecordHeader(payloadLen, crc)
 
-    if s.raw.dir.len == 0:
-      if segId notin s.raw.ramData:
+    if dirStr.len == 0:
+      var idx = findRamSegIdx(s.raw.ramData, segId)
+      if idx < 0:
+        var entry = RamSegEntry(segId: segId)
         let hdr = makeDataHeader()
-        var initBuf = newSeq[byte](SegHeaderSize)
-        copyMem(addr initBuf[0], unsafeAddr hdr[0], SegHeaderSize)
-        s.raw.ramData[segId] = initBuf
-      var curLen = 0
-      var off = 0'u32
-      var nextLen = 0
-      s.raw.ramData.withValue(segId, buf):
-        curLen = buf[].len
-        if uint64(curLen) + uint64(SegRecordHeaderSize) + uint64(data.len) > uint64(high(uint32)):
-          return err(cowErr(cowFull, "segment exceeds 4GB limit; rotate to a new segment"))
-        off = uint32(curLen)
-        nextLen = curLen + SegRecordHeaderSize + data.len
-        buf[].setLen(nextLen)
-        copyMem(addr buf[][curLen], unsafeAddr recHdr[0], SegRecordHeaderSize)
-        if data.len > 0:
-          copyMem(addr buf[][curLen + SegRecordHeaderSize], unsafeAddr data[0], data.len)
+        entry.buf.addBytes(hdr)
+        s.raw.ramData.add(entry)
+        idx = s.raw.ramData.len - 1
+      let curLen = s.raw.ramData[idx].buf.len
+      if uint64(curLen) + uint64(SegRecordHeaderSize) + uint64(data.len) > uint64(high(uint32)):
+        return err(cowErr(cowFull, "segment exceeds 4GB limit; rotate to a new segment"))
+      let off = uint32(curLen)
+      s.raw.ramData[idx].buf.addBytes(recHdr)
+      if data.len > 0:
+        s.raw.ramData[idx].buf.addBytes(data)
+      let nextLen = s.raw.ramData[idx].buf.len
       setDatSizeLocked(s.raw, segId, uint64(nextLen))
       return ok(SegmentLoc(segId: segId, offset: off, len: payloadLen))
 
     let oRes = ensureWriteOpenLocked(s.raw, segId, syncDirOnCreate = sync)
     if oRes.isErr:
       return err(oRes.error)
+    let curSz = osFileSize(s.raw.writeFile)
+    if curSz.isErr or uint64(max(0'i64, curSz.value)) != s.raw.writeSize:
+      markSegPoisonedLocked(s.raw, segId)
+      closeWriteLocked(s.raw)
+      return err(
+        cowErr(
+          cowIo,
+          "segment " & $segId & " file size diverged from tracked offset; reopen store to recover",
+        )
+      )
     if s.raw.writeSize + uint64(SegRecordHeaderSize) + uint64(data.len) > uint64(high(uint32)):
       return err(cowErr(cowFull, "segment exceeds 4GB limit; rotate to a new segment"))
     let preSize = s.raw.writeSize
     let off = uint32(preSize)
 
-    # Combine header + payload into one write when small, or two checked writes
-    # with immediate rollback to preSize on any failure!
     let w1 = osWriteAll(s.raw.writeFile, recHdr)
     if w1.isErr:
-      discard osTruncate(s.raw.writeFile, int64(preSize))
+      rollbackSegAppendLocked(s.raw, segId, preSize)
       return err(w1.error)
     if data.len > 0:
       let w2 = osWriteAll(s.raw.writeFile, data)
       if w2.isErr:
-        discard osTruncate(s.raw.writeFile, int64(preSize))
+        rollbackSegAppendLocked(s.raw, segId, preSize)
         return err(w2.error)
     if sync:
       let sr = osSync(s.raw.writeFile)
       if sr.isErr:
-        discard osTruncate(s.raw.writeFile, int64(preSize))
+        rollbackSegAppendLocked(s.raw, segId, preSize)
         return err(cowErr(sr.error.kind, "segment append sync failed: " & $sr.error))
       if not s.raw.writeDirSynced:
-        let dr = fsyncDir(s.raw.dir)
+        let dr = fsyncDir(dirStr)
         if dr.isErr:
-          discard osTruncate(s.raw.writeFile, int64(preSize))
+          rollbackSegAppendLocked(s.raw, segId, preSize)
           return err(dr.error)
         s.raw.writeDirSynced = true
     s.raw.writeSize = preSize + uint64(SegRecordHeaderSize) + uint64(data.len)
@@ -641,19 +975,20 @@ proc syncSegment*(s: SegmentStore, segId: uint64): Result[void, CowError] =
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len > 0:
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len > 0:
       if s.raw.writeFile.open and s.raw.writeSegId == segId:
         let sr = osSync(s.raw.writeFile)
         if sr.isErr:
           return err(sr.error)
         s.raw.writeDirSynced = true
       else:
-        let path = datPath(s.raw.dir, segId)
+        let path = datPath(dirStr, segId)
         if fileExists(path):
           let sr = syncPath(path)
           if sr.isErr:
             return err(sr.error)
-      return fsyncDir(s.raw.dir)
+      return fsyncDir(dirStr)
     return ok()
 
 # --- Bounded-FD random `pread` -----------------------------------------------
@@ -666,13 +1001,13 @@ proc getReadFdLocked(
     if st.readFds[i].segId == segId:
       if i != st.readFds.len - 1:
         let entry = st.readFds[i]
-        st.readFds.delete(i)
+        deleteReadFdAtLocked(st, i)
         st.readFds.add(entry)
       return ok(st.readFds.len - 1)
   if st.readFds.len >= MaxOpenReadFds:
     closeOsFile(st.readFds[0].file)
-    st.readFds.delete(0)
-  let path = datPath(st.dir, segId)
+    deleteReadFdAtLocked(st, 0)
+  let path = datPath(st.dir.toString(), segId)
   let fRes = openOsFile(path, omRead)
   if fRes.isErr:
     return err(fRes.error)
@@ -684,7 +1019,7 @@ proc read*(
 ): Result[seq[byte], CowError] =
   ## Reads a single record at `loc` via checked `pread` (zero full-segment RAM
   ## load; validates bounds against actual segment size BEFORE allocating) and
-  ## verifies its CRC32 checksum.
+  ## verifies its header and payload CRC32 checksums.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   if loc.offset < uint32(SegHeaderSize):
@@ -698,16 +1033,27 @@ proc read*(
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len == 0:
-      var found = false
-      s.raw.ramData.withValue(loc.segId, buf):
-        found = true
-        if endNeed64 > uint64(buf[].len):
-          return err(cowErr(cowInvalidArg, "record out of segment bounds"))
-        rawRec = newSeq[byte](int(totalNeed64))
-        copyMem(addr rawRec[0], unsafeAddr buf[][int(loc.offset)], int(totalNeed64))
-      if not found:
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      let idx = findRamSegIdx(s.raw.ramData, loc.segId)
+      if idx < 0:
         return err(cowErr(cowNotFound, "segment not found: " & $loc.segId))
+      let segLen = uint64(s.raw.ramData[idx].buf.len)
+      if endNeed64 > segLen:
+        let isSealed = findRamSegIdx(s.raw.ramIdx, loc.segId) >= 0
+        if isSealed and uint64(loc.offset) + uint64(SegRecordHeaderSize) <= segLen:
+          var hLen, hCrc: uint32
+          if parseRecordHeader(
+            s.raw.ramData[idx].buf.data.toOpenArray(
+              int(loc.offset), int(loc.offset) + SegRecordHeaderSize - 1
+            ),
+            hLen,
+            hCrc,
+          ) and hLen == loc.len:
+            return err(cowErr(cowCorrupt, "sealed segment truncated before requested record"))
+        return err(cowErr(cowInvalidArg, "record out of segment bounds"))
+      rawRec = newSeq[byte](int(totalNeed64))
+      copyMem(addr rawRec[0], addr s.raw.ramData[idx].buf.data[int(loc.offset)], int(totalNeed64))
     else:
       let idxRes = getReadFdLocked(s.raw, loc.segId)
       if idxRes.isErr:
@@ -716,15 +1062,26 @@ proc read*(
       let szRes = osFileSize(entry.file)
       if szRes.isErr:
         return err(szRes.error)
+      let tracked = getSize(s.raw.datSizes, loc.segId)
       if szRes.value < 0'i64 or endNeed64 > uint64(szRes.value):
+        if fileExists(idxPath(dirStr, loc.segId)):
+          if szRes.value < 0'i64 or uint64(szRes.value) < tracked:
+            return err(cowErr(cowCorrupt, "sealed segment truncated on disk"))
+          if uint64(loc.offset) + uint64(SegRecordHeaderSize) <= uint64(szRes.value):
+            var recHdr: array[SegRecordHeaderSize, byte]
+            var hLen, hCrc: uint32
+            if osPreadExact(entry.file, addr recHdr[0], SegRecordHeaderSize, int64(loc.offset)).isOk and
+                parseRecordHeader(recHdr, hLen, hCrc) and hLen == loc.len:
+              return err(cowErr(cowCorrupt, "sealed segment truncated before requested record"))
         return err(cowErr(cowInvalidArg, "record out of segment bounds"))
       rawRec = newSeq[byte](int(totalNeed64))
       let pr = osPreadExact(entry.file, addr rawRec[0], int(totalNeed64), int64(loc.offset))
       if pr.isErr:
         return err(pr.error)
 
-  let storedLen = getU32LE(rawRec, 0)
-  let storedCrc = getU32LE(rawRec, 4)
+  var storedLen, storedCrc: uint32
+  if not parseRecordHeader(rawRec, storedLen, storedCrc):
+    return err(cowErr(cowCorrupt, "corrupted segment record header"))
   if storedLen != loc.len:
     return err(cowErr(cowCorrupt, "segment record length mismatch"))
   let payLenInt = int(loc.len)
@@ -739,37 +1096,7 @@ proc read*(
       return err(cowErr(cowBitRot, "segment checksum mismatch (bit-rot detected)"))
   ok(payload)
 
-# --- Framed sidecar index (`.idx`) & atomic manifest metadata (`.meta`) ------
-
-proc encodeTaggedFrame(magic: array[4, byte], body: openArray[byte]): seq[byte] =
-  result = newSeq[byte](SegHeaderSize + body.len + 4)
-  for i in 0 ..< 4:
-    result[i] = magic[i]
-  putU32LE(result, 4, SegFormatVersion)
-  if body.len > 0:
-    copyMem(addr result[SegHeaderSize], unsafeAddr body[0], body.len)
-  let crc = crc32(result.toOpenArray(0, SegHeaderSize + body.len - 1))
-  putU32LE(result, SegHeaderSize + body.len, crc)
-
-proc decodeTaggedFrame(
-    magic: array[4, byte], label: string, raw: openArray[byte]
-): Result[seq[byte], CowError] =
-  if raw.len < SegHeaderSize + 4:
-    return err(cowErr(cowCorrupt, label & " truncated"))
-  for i in 0 ..< 4:
-    if raw[i] != magic[i]:
-      return err(cowErr(cowCorrupt, "bad " & label & " magic"))
-  if getU32LE(raw, 4) != SegFormatVersion:
-    return err(cowErr(cowCorrupt, "unsupported " & label & " version"))
-  let bodyLen = raw.len - SegHeaderSize - 4
-  let expectedCrc = getU32LE(raw, SegHeaderSize + bodyLen)
-  let actualCrc = crc32(raw.toOpenArray(0, SegHeaderSize + bodyLen - 1))
-  if actualCrc != expectedCrc:
-    return err(cowErr(cowBitRot, label & " checksum mismatch"))
-  var body = newSeq[byte](bodyLen)
-  if bodyLen > 0:
-    copyMem(addr body[0], unsafeAddr raw[SegHeaderSize], bodyLen)
-  ok(body)
+# --- Sidecar index (`.idx`) & atomic manifest metadata (`meta_*.meta`) -------
 
 proc sealIndex*(
     s: SegmentStore, segId: uint64, idxData: openArray[byte], sync = true
@@ -783,8 +1110,16 @@ proc sealIndex*(
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len == 0:
-      s.raw.ramIdx[segId] = framed
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      let idx = findRamSegIdx(s.raw.ramIdx, segId)
+      if idx >= 0:
+        s.raw.ramIdx[idx].buf.clear()
+        s.raw.ramIdx[idx].buf.addBytes(framed)
+      else:
+        var entry = RamSegEntry(segId: segId)
+        entry.buf.addBytes(framed)
+        s.raw.ramIdx.add(entry)
       setIdxSizeLocked(s.raw, segId, uint64(framed.len))
       return ok()
     if s.raw.writeFile.open and s.raw.writeSegId == segId:
@@ -794,13 +1129,13 @@ proc sealIndex*(
           return err(cowErr(sr.error.kind, "failed to sync segment data before seal: " & $sr.error))
       closeWriteLocked(s.raw)
     elif sync:
-      let dp = datPath(s.raw.dir, segId)
+      let dp = datPath(dirStr, segId)
       if fileExists(dp):
         let sr = syncPath(dp)
         if sr.isErr:
           return err(cowErr(sr.error.kind, "failed to sync rotated segment data before seal: " & $sr.error))
     let wr = atomicWriteFile(
-      idxTmpPath(s.raw.dir, segId), idxPath(s.raw.dir, segId), framed, sync = sync
+      idxTmpPath(dirStr, segId), idxPath(dirStr, segId), framed, sync = sync
     )
     if wr.isErr:
       return wr
@@ -814,9 +1149,10 @@ proc hasIndex*(s: SegmentStore, segId: uint64): bool =
   withLock s.raw.lock:
     if s.raw.closed:
       return false
-    if s.raw.dir.len == 0:
-      return segId in s.raw.ramIdx
-    return fileExists(idxPath(s.raw.dir, segId))
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      return findRamSegIdx(s.raw.ramIdx, segId) >= 0
+    return fileExists(idxPath(dirStr, segId))
 
 proc readIndex*(s: SegmentStore, segId: uint64): Result[seq[byte], CowError] =
   ## Reads and CRC32-verifies the entire `.idx` sidecar for `segId`.
@@ -826,15 +1162,14 @@ proc readIndex*(s: SegmentStore, segId: uint64): Result[seq[byte], CowError] =
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len == 0:
-      var found = false
-      s.raw.ramIdx.withValue(segId, buf):
-        found = true
-        raw = buf[]
-      if not found:
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      let idx = findRamSegIdx(s.raw.ramIdx, segId)
+      if idx < 0:
         return err(cowErr(cowNotFound, "segment index not found: " & $segId))
+      raw = s.raw.ramIdx[idx].buf.toSeq()
     else:
-      let path = idxPath(s.raw.dir, segId)
+      let path = idxPath(dirStr, segId)
       let r = readAllBytesEx(path)
       if r.isErr:
         return err(r.error)
@@ -861,23 +1196,21 @@ proc preadIndexBody*(
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len == 0:
-      var found = false
-      var sliceBuf: seq[byte]
-      s.raw.ramIdx.withValue(segId, buf):
-        found = true
-        let bodyEnd = int64(buf[].len) - 4'i64
-        if fileOff > bodyEnd:
-          return err(cowErr(cowInvalidArg, "preadIndexBody out of bounds"))
-        let avail = int(min(int64(length), bodyEnd - fileOff))
-        sliceBuf = newSeq[byte](avail)
-        if avail > 0:
-          copyMem(addr sliceBuf[0], unsafeAddr buf[][int(fileOff)], avail)
-      if not found:
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      let idx = findRamSegIdx(s.raw.ramIdx, segId)
+      if idx < 0:
         return err(cowErr(cowNotFound, "segment index not found: " & $segId))
+      let bodyEnd = int64(s.raw.ramIdx[idx].buf.len) - 4'i64
+      if fileOff > bodyEnd:
+        return err(cowErr(cowInvalidArg, "preadIndexBody out of bounds"))
+      let avail = int(min(int64(length), bodyEnd - fileOff))
+      var sliceBuf = newSeq[byte](avail)
+      if avail > 0:
+        copyMem(addr sliceBuf[0], addr s.raw.ramIdx[idx].buf.data[int(fileOff)], avail)
       return ok(sliceBuf)
 
-    let path = idxPath(s.raw.dir, segId)
+    let path = idxPath(dirStr, segId)
     var fRes = openOsFile(path, omRead)
     if fRes.isErr:
       if fRes.error.kind == cowNotFound:
@@ -902,56 +1235,71 @@ proc preadIndexBody*(
 proc writeMeta*(
     s: SegmentStore, name: string, data: openArray[byte], sync = true
 ): Result[void, CowError] =
-  ## Atomically persists a named CRC32-framed metadata/manifest blob (`<name>.meta`)
-  ## via `<name>.meta.tmp -> fsync -> rename -> fsyncDir`. Rejects unsafe names
-  ## containing path separators or `..`.
+  ## Atomically persists a named CRC32-framed metadata/manifest blob
+  ## (`meta_<name>.meta`) via `meta_<name>.meta.tmp -> fsync -> rename -> fsyncDir`.
+  ## Names are case-insensitive ASCII (normalized to lowercase) and reject path
+  ## traversal and Windows reserved device names.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
-  let vName = validateMetaName(name)
-  if vName.isErr:
-    return err(vName.error)
+  let normRes = validateAndNormMetaName(name)
+  if normRes.isErr:
+    return err(normRes.error)
+  let norm = normRes.value
   let framed = encodeTaggedFrame(SegMetaMagic, data)
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len == 0:
-      s.raw.ramMeta[name] = framed
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      let idx = findRamMetaIdx(s.raw.ramMeta, norm)
+      if idx >= 0:
+        s.raw.ramMeta[idx].buf.clear()
+        s.raw.ramMeta[idx].buf.addBytes(framed)
+      else:
+        var entry = RamMetaEntry(name: initCBytes(norm))
+        entry.buf.addBytes(framed)
+        s.raw.ramMeta.add(entry)
       return ok()
     return atomicWriteFile(
-      metaTmpPath(s.raw.dir, name), metaPath(s.raw.dir, name), framed, sync = sync
+      metaTmpPath(dirStr, norm), metaPath(dirStr, norm), framed, sync = sync
     )
 
 proc hasMeta*(s: SegmentStore, name: string): bool =
-  ## Returns `true` if metadata blob `<name>.meta` exists.
-  if s.raw.isNil or validateMetaName(name).isErr:
+  ## Returns `true` if metadata blob `meta_<name>.meta` exists.
+  if s.raw.isNil:
     return false
+  let normRes = validateAndNormMetaName(name)
+  if normRes.isErr:
+    return false
+  let norm = normRes.value
   withLock s.raw.lock:
     if s.raw.closed:
       return false
-    if s.raw.dir.len == 0:
-      return name in s.raw.ramMeta
-    return fileExists(metaPath(s.raw.dir, name))
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      return findRamMetaIdx(s.raw.ramMeta, norm) >= 0
+    return fileExists(metaPath(dirStr, norm))
 
 proc readMeta*(s: SegmentStore, name: string): Result[seq[byte], CowError] =
-  ## Reads and CRC32-verifies a named metadata/manifest blob (`<name>.meta`).
+  ## Reads and CRC32-verifies a named metadata/manifest blob (`meta_<name>.meta`).
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
-  let vName = validateMetaName(name)
-  if vName.isErr:
-    return err(vName.error)
+  let normRes = validateAndNormMetaName(name)
+  if normRes.isErr:
+    return err(normRes.error)
+  let norm = normRes.value
   var raw: seq[byte]
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len == 0:
-      var found = false
-      s.raw.ramMeta.withValue(name, buf):
-        found = true
-        raw = buf[]
-      if not found:
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      let idx = findRamMetaIdx(s.raw.ramMeta, norm)
+      if idx < 0:
         return err(cowErr(cowNotFound, "metadata not found: " & name))
+      raw = s.raw.ramMeta[idx].buf.toSeq()
     else:
-      let path = metaPath(s.raw.dir, name)
+      let path = metaPath(dirStr, norm)
       let r = readAllBytesEx(path)
       if r.isErr:
         return err(r.error)
@@ -960,21 +1308,23 @@ proc readMeta*(s: SegmentStore, name: string): Result[seq[byte], CowError] =
       raw = r.value.data
   decodeTaggedFrame(SegMetaMagic, "segment metadata", raw)
 
-# --- Streaming recovery scan & O(1) segment drop -----------------------------
+# --- Streaming recovery scan & O(1) crash-safe segment drop ------------------
 
 proc iterRecords*(
     s: SegmentStore,
     segId: uint64,
     onRecord: proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].},
     allowTruncateCorruptMid = false,
-): Result[tuple[count: int, validBytes: int, truncatedTail: bool], CowError] =
-  ## Sequentially scans segment `segId`, verifying CRC32 on every record and
-  ## invoking `onRecord` OUTSIDE the store lock (safe for re-entrant reads).
+): Result[tuple[count: int, validBytes: int64, truncatedTail: bool], CowError] =
+  ## Sequentially scans segment `segId`, verifying header and payload CRC32 on
+  ## every record and invoking `onRecord` OUTSIDE the store lock (safe for
+  ## re-entrant calls).
   ## * Sealed segments (those with an `.idx`) are NEVER truncated: any corrupt
   ##   or truncated record returns `cowCorrupt`.
   ## * Unsealed segments shrink genuine torn tails in place via `ftruncate` +
-  ##   `fsync`, while refusing mid-segment corruption (`cowCorrupt`) unless
-  ##   `allowTruncateCorruptMid = true`.
+  ##   `fsync` ONLY if the segment was not appended to, sealed, or dropped by
+  ##   `onRecord` during iteration, and refuse mid-segment corruption
+  ##   (`cowCorrupt`) unless `allowTruncateCorruptMid = true`.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
 
@@ -987,54 +1337,65 @@ proc iterRecords*(
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len == 0:
+    dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
       isRam = true
-      isSealed = segId in s.raw.ramIdx
-      s.raw.ramData.withValue(segId, b):
+      isSealed = findRamSegIdx(s.raw.ramIdx, segId) >= 0
+      let idx = findRamSegIdx(s.raw.ramData, segId)
+      if idx >= 0:
         hasRamSeg = true
-        ramSnap = b[]
+        ramSnap = s.raw.ramData[idx].buf.toSeq()
     else:
-      dirStr = s.raw.dir
       isSealed = fileExists(idxPath(dirStr, segId))
       if s.raw.writeFile.open and s.raw.writeSegId == segId:
         closeWriteLocked(s.raw)
       closeReadForSegLocked(s.raw, segId)
 
   var count = 0
-  var validBytes = 0
+  var validBytes = 0'i64
   var truncated = false
   var corruptMiddle = false
 
   if isRam:
     if not hasRamSeg:
-      return ok((0, 0, false))
+      return ok((0, 0'i64, false))
+    let origLen = ramSnap.len
     if ramSnap.len < SegHeaderSize:
       if isSealed:
         return err(cowErr(cowCorrupt, "sealed segment " & $segId & " header is truncated"))
       if ramSnap.len > 0:
         truncated = true
         withLock s.raw.lock:
-          if not s.raw.closed and segId in s.raw.ramData:
-            s.raw.ramData[segId] = @[]
-            setDatSizeLocked(s.raw, segId, 0'u64)
-      return ok((0, 0, truncated))
+          if not s.raw.closed and findRamSegIdx(s.raw.ramIdx, segId) < 0:
+            let idx = findRamSegIdx(s.raw.ramData, segId)
+            if idx >= 0 and s.raw.ramData[idx].buf.len == origLen:
+              s.raw.ramData[idx].buf.clear()
+              setDatSizeLocked(s.raw, segId, 0'u64)
+      return ok((0, 0'i64, truncated))
     for i in 0 ..< 4:
       if ramSnap[i] != SegDataMagic[i]:
         return err(cowErr(cowCorrupt, "bad segment data magic in segment " & $segId))
     if getU32LE(ramSnap, 4) != SegFormatVersion:
       return err(cowErr(cowCorrupt, "unsupported segment data version in segment " & $segId))
     var pos = SegHeaderSize
-    validBytes = SegHeaderSize
+    validBytes = int64(SegHeaderSize)
     while pos < ramSnap.len:
       if pos + SegRecordHeaderSize > ramSnap.len:
         truncated = true
         break
-      let payloadLen = getU32LE(ramSnap, pos)
-      let storedCrc = getU32LE(ramSnap, pos + 4)
-      let avail = ramSnap.len - (pos + SegRecordHeaderSize)
-      if uint64(payloadLen) > uint64(avail):
+      var payloadLen, storedCrc: uint32
+      let hdrOk = parseRecordHeader(
+        ramSnap.toOpenArray(pos, pos + SegRecordHeaderSize - 1), payloadLen, storedCrc
+      )
+      if not hdrOk:
         truncated = true
         corruptMiddle = hasValidRecordAfterBuf(ramSnap, pos + 1)
+        break
+      let avail = ramSnap.len - (pos + SegRecordHeaderSize)
+      if uint64(payloadLen) > uint64(avail):
+        # Header CRC passed -> proven torn tail!
+        truncated = true
+        corruptMiddle = false
         break
       let payLenInt = int(payloadLen)
       let endPos = pos + SegRecordHeaderSize + payLenInt
@@ -1043,12 +1404,16 @@ proc iterRecords*(
         copyMem(addr payload[0], unsafeAddr ramSnap[pos + SegRecordHeaderSize], payLenInt)
       if computeRecordCrc(payloadLen, payload) != storedCrc:
         truncated = true
-        corruptMiddle = hasValidRecordAfterBuf(ramSnap, pos + 1)
+        if endPos < ramSnap.len:
+          var dummyEnd = 0
+          corruptMiddle =
+            recordValidAtBuf(ramSnap, endPos, dummyEnd) or
+            hasValidRecordAfterBuf(ramSnap, endPos)
         break
       let loc = SegmentLoc(segId: segId, offset: uint32(pos), len: payloadLen)
       inc count
       pos = endPos
-      validBytes = pos
+      validBytes = int64(pos)
       if not onRecord(loc, payload):
         break
     if truncated:
@@ -1057,16 +1422,17 @@ proc iterRecords*(
       if corruptMiddle and not allowTruncateCorruptMid:
         return err(cowErr(cowCorrupt, "corrupted record in middle of segment " & $segId & " at byte " & $validBytes))
       withLock s.raw.lock:
-        if not s.raw.closed and segId in s.raw.ramData:
-          s.raw.ramData.withValue(segId, b):
-            b[].setLen(validBytes)
-          setDatSizeLocked(s.raw, segId, uint64(validBytes))
+        if not s.raw.closed and findRamSegIdx(s.raw.ramIdx, segId) < 0:
+          let idx = findRamSegIdx(s.raw.ramData, segId)
+          if idx >= 0 and s.raw.ramData[idx].buf.len == origLen:
+            s.raw.ramData[idx].buf.setLen(int(validBytes))
+            setDatSizeLocked(s.raw, segId, uint64(validBytes))
     return ok((count, validBytes, truncated))
 
   # Disk streaming scan (constant RAM, unlocked during `onRecord` callback!)
   let path = datPath(dirStr, segId)
   if not fileExists(path):
-    return ok((0, 0, false))
+    return ok((0, 0'i64, false))
   var fRes = openOsFile(path, omRead)
   if fRes.isErr:
     return err(fRes.error)
@@ -1083,12 +1449,14 @@ proc iterRecords*(
     if fileLen > 0'i64:
       truncated = true
       withLock s.raw.lock:
-        if not s.raw.closed:
-          let tr = truncateFileInPlace(path, 0'i64, sync = true)
-          if tr.isErr:
-            return err(tr.error)
-          setDatSizeLocked(s.raw, segId, 0'u64)
-    return ok((0, 0, truncated))
+        if not s.raw.closed and not fileExists(idxPath(dirStr, segId)) and fileExists(path):
+          let curSz = getSize(s.raw.datSizes, segId)
+          if curSz == uint64(fileLen):
+            let tr = truncateFileInPlace(path, 0'i64, sync = true)
+            if tr.isErr:
+              return err(tr.error)
+            setDatSizeLocked(s.raw, segId, 0'u64)
+    return ok((0, 0'i64, truncated))
 
   var hdr: array[SegHeaderSize, byte]
   let hr = osPreadExact(f, addr hdr[0], SegHeaderSize, 0'i64)
@@ -1104,7 +1472,7 @@ proc iterRecords*(
     return err(cowErr(cowCorrupt, "unsupported segment data version in `" & path & "`"))
 
   var pos = int64(SegHeaderSize)
-  validBytes = SegHeaderSize
+  validBytes = int64(SegHeaderSize)
   var recHdr: array[SegRecordHeaderSize, byte]
   var payloadBuf: seq[byte]
   while pos < fileLen:
@@ -1114,28 +1482,37 @@ proc iterRecords*(
     if osPreadExact(f, addr recHdr[0], SegRecordHeaderSize, pos).isErr:
       truncated = true
       break
-    let payloadLen = getU32LE(recHdr, 0)
-    let storedCrc = getU32LE(recHdr, 4)
-    let endPos = pos + int64(SegRecordHeaderSize) + int64(payloadLen)
-    if endPos < pos or endPos > fileLen or uint64(payloadLen) > uint64(high(int)):
+    var payloadLen, storedCrc: uint32
+    let hdrOk = parseRecordHeader(recHdr, payloadLen, storedCrc)
+    if not hdrOk:
       truncated = true
       corruptMiddle = hasValidRecordAfterDisk(f, fileLen, pos + 1'i64)
+      break
+    let endPos = pos + int64(SegRecordHeaderSize) + int64(payloadLen)
+    if endPos < pos or endPos > fileLen or uint64(payloadLen) > uint64(high(int)):
+      # Header CRC passed -> proven torn tail!
+      truncated = true
+      corruptMiddle = false
       break
     let payLenInt = int(payloadLen)
     payloadBuf.setLen(payLenInt)
     if payLenInt > 0:
       if osPreadExact(f, addr payloadBuf[0], payLenInt, pos + int64(SegRecordHeaderSize)).isErr:
         truncated = true
-        corruptMiddle = hasValidRecordAfterDisk(f, fileLen, pos + 1'i64)
+        corruptMiddle = endPos < fileLen and hasValidRecordAfterDisk(f, fileLen, endPos)
         break
     if computeRecordCrc(payloadLen, payloadBuf) != storedCrc:
       truncated = true
-      corruptMiddle = hasValidRecordAfterDisk(f, fileLen, pos + 1'i64)
+      if endPos < fileLen:
+        var dummyEnd = 0'i64
+        corruptMiddle =
+          recordValidAtDisk(f, fileLen, endPos, dummyEnd) or
+          hasValidRecordAfterDisk(f, fileLen, endPos)
       break
     let loc = SegmentLoc(segId: segId, offset: uint32(pos), len: payloadLen)
     inc count
     pos = endPos
-    validBytes = int(pos)
+    validBytes = pos
     if not onRecord(loc, payloadBuf):
       break
   closeOsFile(f)
@@ -1146,50 +1523,74 @@ proc iterRecords*(
     if corruptMiddle and not allowTruncateCorruptMid:
       return err(cowErr(cowCorrupt, "corrupted record in middle of segment " & $segId & " at byte " & $validBytes))
     withLock s.raw.lock:
-      if not s.raw.closed:
-        if s.raw.writeFile.open and s.raw.writeSegId == segId:
-          closeWriteLocked(s.raw)
-        closeReadForSegLocked(s.raw, segId)
-        let tr = truncateFileInPlace(path, int64(validBytes), sync = true)
-        if tr.isErr:
-          return err(tr.error)
-        setDatSizeLocked(s.raw, segId, uint64(validBytes))
+      # Re-check seal state, existence, and file length under lock so a
+      # re-entrant append()/sealIndex()/dropSegment() from `onRecord` is never
+      # clobbered by stale pre-scan state!
+      if not s.raw.closed and not fileExists(idxPath(dirStr, segId)) and fileExists(path):
+        let curTracked = getSize(s.raw.datSizes, segId)
+        if curTracked == uint64(fileLen):
+          if s.raw.writeFile.open and s.raw.writeSegId == segId:
+            closeWriteLocked(s.raw)
+          closeReadForSegLocked(s.raw, segId)
+          let tr = truncateFileInPlace(path, validBytes, sync = true)
+          if tr.isErr:
+            return err(tr.error)
+          setDatSizeLocked(s.raw, segId, uint64(validBytes))
   ok((count, validBytes, truncated))
 
 proc dropSegment*(
     s: SegmentStore, segId: uint64, syncDir = false
 ): Result[void, CowError] =
-  ## O(1) segment deletion: closes any open handles on `segId`, unlinks `.idx`
-  ## BEFORE `.dat` (so a crash never leaves an orphaned `.idx` for a reused ID),
-  ## updates O(1) accounting after unlinks succeed, and optionally calls `fsyncDir`.
+  ## O(1) crash-atomic segment deletion: closes any open handles on `segId`,
+  ## writes a `seg_<id>.drop` marker BEFORE unlinking `.idx` and `.dat` (so a
+  ## crash mid-drop completes deletion on reopen instead of exposing a sealed
+  ## segment as unsealed writable), removes the marker, and optionally syncs
+  ## the directory.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    if s.raw.dir.len == 0:
-      s.raw.ramIdx.del(segId)
-      s.raw.ramData.del(segId)
+    clearSegPoisonedLocked(s.raw, segId)
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      deleteRamSegLocked(s.raw.ramIdx, segId)
+      deleteRamSegLocked(s.raw.ramData, segId)
       setIdxSizeLocked(s.raw, segId, 0'u64)
       setDatSizeLocked(s.raw, segId, 0'u64)
       return ok()
     if s.raw.writeFile.open and s.raw.writeSegId == segId:
       closeWriteLocked(s.raw)
     closeReadForSegLocked(s.raw, segId)
-    # CRITICAL: unlink .idx and .idx.tmp BEFORE .dat!
-    let r1 = unlinkFileSafe(idxPath(s.raw.dir, segId), syncDir = false)
+    let dp = datPath(dirStr, segId)
+    let ip = idxPath(dirStr, segId)
+    let hasFiles = fileExists(dp) or fileExists(ip)
+    let mp = dropMarkerPath(dirStr, segId)
+    if hasFiles:
+      var empty: array[0, byte]
+      let mw = writeAllBytes(mp, empty, sync = false)
+      if mw.isErr:
+        return mw
+      if syncDir:
+        let dr0 = fsyncDir(dirStr)
+        if dr0.isErr:
+          return dr0
+    # Unlink .idx and .idx.tmp BEFORE .dat, then remove the .drop marker.
+    let r1 = unlinkFileSafe(ip, syncDir = false)
     if r1.isErr:
       return r1
     setIdxSizeLocked(s.raw, segId, 0'u64)
-    let r2 = unlinkFileSafe(idxTmpPath(s.raw.dir, segId), syncDir = false)
+    let r2 = unlinkFileSafe(idxTmpPath(dirStr, segId), syncDir = false)
     if r2.isErr:
       return r2
-    let r3 = unlinkFileSafe(datPath(s.raw.dir, segId), syncDir = false)
+    let r3 = unlinkFileSafe(dp, syncDir = false)
     if r3.isErr:
       return r3
     setDatSizeLocked(s.raw, segId, 0'u64)
+    if hasFiles:
+      discard unlinkFileSafe(mp, syncDir = false)
     if syncDir:
-      return fsyncDir(s.raw.dir)
+      return fsyncDir(dirStr)
     return ok()
 
 proc listSegments*(s: SegmentStore): seq[uint64] =
@@ -1199,12 +1600,13 @@ proc listSegments*(s: SegmentStore): seq[uint64] =
   withLock s.raw.lock:
     if s.raw.closed:
       return
-    if s.raw.dir.len == 0:
-      for k in s.raw.ramData.keys:
-        result.add(k)
+    let dirStr = s.raw.dir.toString()
+    if dirStr.len == 0:
+      for i in 0 ..< s.raw.ramData.len:
+        result.add(s.raw.ramData[i].segId)
     else:
       try:
-        for kind, path in walkDir(s.raw.dir):
+        for kind, path in walkDir(dirStr):
           if kind != pcFile:
             continue
           var id: uint64
@@ -1222,7 +1624,60 @@ proc segmentDataBytes*(s: SegmentStore, segId: uint64): uint64 =
   withLock s.raw.lock:
     if s.raw.closed:
       return 0'u64
-    return s.raw.datSizes.getOrDefault(segId, 0'u64)
+    return getSize(s.raw.datSizes, segId)
+
+proc segmentFingerprint*(s: SegmentStore, segId: uint64): uint64 =
+  ## O(1) content fingerprint combining `.dat` length with CRCs of the first
+  ## and last 256 bytes of `seg_<id>.dat` (`0` if absent or empty). Used by
+  ## `cow/zonemap` alongside `segmentDataBytes` so dropping and rewriting a
+  ## segment at the exact same byte length is still detected as stale.
+  if s.raw.isNil:
+    return 0'u64
+  withLock s.raw.lock:
+    if s.raw.closed:
+      return 0'u64
+    let dirStr = s.raw.dir.toString()
+    var headCrc = 0'u32
+    var tailCrc = 0'u32
+    var totalLen = 0'u64
+    if dirStr.len == 0:
+      let idx = findRamSegIdx(s.raw.ramData, segId)
+      if idx < 0:
+        return 0'u64
+      let n = s.raw.ramData[idx].buf.len
+      if n <= SegHeaderSize:
+        return 0'u64
+      totalLen = uint64(n)
+      let headLen = min(n, 256)
+      let tailLen = min(n, 256)
+      headCrc = crc32(s.raw.ramData[idx].buf.data.toOpenArray(0, headLen - 1))
+      tailCrc = crc32(s.raw.ramData[idx].buf.data.toOpenArray(n - tailLen, n - 1))
+    else:
+      let idxRes = getReadFdLocked(s.raw, segId)
+      if idxRes.isErr:
+        return 0'u64
+      let entry = s.raw.readFds[idxRes.value]
+      let szRes = osFileSize(entry.file)
+      if szRes.isErr or szRes.value <= int64(SegHeaderSize):
+        return 0'u64
+      let sz = szRes.value
+      totalLen = uint64(sz)
+      let headLen = int(min(sz, 256'i64))
+      let tailLen = int(min(sz, 256'i64))
+      var buf: array[256, byte]
+      if osPreadExact(entry.file, addr buf[0], headLen, 0'i64).isErr:
+        return 0'u64
+      headCrc = crc32(buf.toOpenArray(0, headLen - 1))
+      if osPreadExact(entry.file, addr buf[0], tailLen, sz - int64(tailLen)).isErr:
+        return 0'u64
+      tailCrc = crc32(buf.toOpenArray(0, tailLen - 1))
+    # Mix (headCrc, tailCrc, totalLen) into a non-zero 64-bit fingerprint.
+    var h = (uint64(headCrc) shl 32) or uint64(tailCrc)
+    h = h xor (totalLen * 0x9E3779B97F4A7C15'u64)
+    h = (h xor (h shr 30)) * 0xBF58476D1CE4E5B9'u64
+    h = (h xor (h shr 27)) * 0x94D049BB133111EB'u64
+    h = h xor (h shr 31)
+    return (if h == 0'u64: 1'u64 else: h)
 
 proc segmentBytes*(s: SegmentStore, segId: uint64): uint64 =
   ## O(1) total bytes (`.dat` + `.idx`) currently occupied by `segId`.
@@ -1231,8 +1686,7 @@ proc segmentBytes*(s: SegmentStore, segId: uint64): uint64 =
   withLock s.raw.lock:
     if s.raw.closed:
       return 0'u64
-    return s.raw.datSizes.getOrDefault(segId, 0'u64) +
-      s.raw.idxSizes.getOrDefault(segId, 0'u64)
+    return getSize(s.raw.datSizes, segId) + getSize(s.raw.idxSizes, segId)
 
 proc totalBytes*(s: SegmentStore): uint64 =
   ## O(1) total bytes across all `.dat` and `.idx` files in the store (zero syscalls).
@@ -1262,20 +1716,21 @@ proc crash*(
       return err(cowErr(cowClosed, "segment store is closed"))
     inc s.raw.crashesSimulated
     closeAllFdsLocked(s.raw)
+    s.raw.poisonedSegs.clear()
     if corruptTail and targetId != 0'u64:
+      let hdr = buildRecordHeader(64'u32, 0xDEADBEEF'u32)
       var torn: array[SegRecordHeaderSize + 12, byte]
-      putU32LE(torn, 0, 64'u32)
-      putU32LE(torn, 4, 0xDEADBEEF'u32)
+      for i in 0 ..< SegRecordHeaderSize:
+        torn[i] = hdr[i]
       for i in 0 ..< 12:
         torn[SegRecordHeaderSize + i] = byte(i + 1)
-      if s.raw.dir.len == 0:
-        if targetId in s.raw.ramData:
-          s.raw.ramData.withValue(targetId, b):
-            let oldLen = b[].len
-            b[].setLen(oldLen + torn.len)
-            copyMem(addr b[][oldLen], unsafeAddr torn[0], torn.len)
+      let dirStr = s.raw.dir.toString()
+      if dirStr.len == 0:
+        let idx = findRamSegIdx(s.raw.ramData, targetId)
+        if idx >= 0:
+          s.raw.ramData[idx].buf.addBytes(torn)
       else:
-        let dp = datPath(s.raw.dir, targetId)
+        let dp = datPath(dirStr, targetId)
         if fileExists(dp):
           var fRes = openOsFile(dp, omAppendCreate)
           if fRes.isErr:
