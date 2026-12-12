@@ -758,8 +758,11 @@ proc recoverFromBuffersLocked(
     elif snapSeq > 0'u64 and decodedWal.frames.len == 0 and walBuf.len > 0:
       closeWalHandleLocked(st)
       let w = truncateFileInPlace(walPath(st.dir.toString()), 0'i64, sync = true)
-      if w.isOk:
-        outValidWalLen = 0
+      if w.isErr and w.error.kind != cowNotFound:
+        nextEntries.clear()
+        nextArena.destroyArena()
+        return err(w.error)
+      outValidWalLen = 0
 
   swapInStateLocked(
     st,
@@ -771,6 +774,37 @@ proc recoverFromBuffersLocked(
     int64(outValidWalLen),
   )
   ok((st.durableFrameSeq, truncated))
+
+proc truncateWalToZeroLocked(
+    st: ptr VolumeState, wp: string, sync: bool
+): Result[void, CowError] {.gcsafe.} =
+  ## Closes any active WAL handle and truncates `wal.cow` to 0 bytes, updating
+  ## `st.walSize = 0` and `st.walPoisoned = false` as soon as `osTruncate`
+  ## succeeds on disk so a trailing transient `osSync` error cannot leave
+  ## `st.walSize` desynced from the 0-byte file on disk.
+  closeWalHandleLocked(st)
+  var fRes = openOsFile(wp, omReadWrite)
+  if fRes.isErr:
+    if fRes.error.kind == cowNotFound:
+      st.walSize = 0'i64
+      st.walPoisoned = false
+      return ok()
+    return err(fRes.error)
+  var f = fRes.value
+  let tr = osTruncate(f, 0'i64)
+  if tr.isErr:
+    closeOsFile(f)
+    return err(tr.error)
+  st.walSize = 0'i64
+  st.walPoisoned = false
+  if sync:
+    let sr = osSync(f)
+    closeOsFile(f)
+    if sr.isErr:
+      return err(sr.error)
+  else:
+    closeOsFile(f)
+  ok()
 
 proc flushLocked(
     st: ptr VolumeState, sync: bool, allowAutoCompact = true
@@ -836,17 +870,12 @@ proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] {.gcsafe.} =
     let dr = fsyncDir(dirStr)
     if dr.isErr:
       return err(dr.error)
-    # 3. Now truncate wal.cow to 0 (ignoring cowNotFound only; propagating EIO).
-    closeWalHandleLocked(st)
-    let wp = walPath(dirStr)
-    let tw = truncateFileInPlace(wp, 0'i64, sync = true)
+    # 3. Now truncate wal.cow to 0 (updating walSize/walPoisoned immediately once
+    #    osTruncate succeeds so a trailing osSync EIO cannot desync walSize).
+    let tw = truncateWalToZeroLocked(st, walPath(dirStr), sync = true)
     if tw.isErr:
-      if tw.error.kind != cowNotFound:
-        return err(tw.error)
-    else:
-      st.walDirSynced = true
-    st.walSize = 0'i64
-    st.walPoisoned = false
+      return err(tw.error)
+    st.walDirSynced = true
   else:
     st.ramSnap.clear()
     st.ramSnap.addBytes(encoded)
@@ -2659,19 +2688,22 @@ proc applySnapshot*(
           nextEntries.clear()
           nextArena.destroyArena()
           return err(rn.error)
+        let oldWalSize = v.raw.walSize
+        let oldWalPoisoned = v.raw.walPoisoned
         swapInStateLocked(
-          v.raw, nextArena, nextEntries, builtSeq, builtSeq, int64(raw.len), 0'i64
+          v.raw, nextArena, nextEntries, builtSeq, builtSeq, int64(raw.len), oldWalSize
         )
+        v.raw.walPoisoned = oldWalPoisoned
         v.raw.walDirSynced = false
+        closeWalHandleLocked(v.raw)
         if sync:
           let dr = fsyncDir(dirStr)
           if dr.isErr:
             return err(dr.error)
-        closeWalHandleLocked(v.raw)
-        let tw = truncateFileInPlace(wp, 0'i64, sync = true)
-        if tw.isErr and tw.error.kind != cowNotFound:
+        let tw = truncateWalToZeroLocked(v.raw, wp, sync = sync)
+        if tw.isErr:
           return err(tw.error)
-        if tw.isOk and sync:
+        if sync:
           v.raw.walDirSynced = true
       else:
         # Rollback install (`builtSeq < durableFrameSeq`): truncate & fsync WAL
