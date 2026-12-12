@@ -26,6 +26,7 @@ Instead of fighting move semantics or sharing raw mutable `ref` pointers across 
   - `cow/index`: atomic secondary-indexed `Collection[T]` with per-namespace shared write locking, atomic `get`, versioned persisted index catalog (`IndexDef.version`), all-or-nothing crash-atomic shadow-generation `rebuildIndex` / `autoSyncIndexes`, `scanPrimary`/`keys`, `forceDelete`, and O(min * log max) ZigZag / leapfrog multi-index `intersect`.
   - `cow/segments` + `cow/zonemap`: libc-backed append-only `CREC` header-CRC + payload-CRC32 cold blob segments with O(1) drop, bounded read-FD LRU, sealed-segment immutability, `.idx` integrity checks, `meta_`-prefixed atomic `.meta` files, and content-fingerprinted per-segment min/max zone maps + Bloom filters.
 - **Built-in deterministic fault simulation:** `crash(corruptTail = true)`, `injectBitRot(h)` caught by per-block IEEE CRC32 (`cowBitRot`), `maxBytes` (`cowFull` / `ENOSPC`) quotas, and exact `CowStats` leak accounting.
+- **Composable Layer 0 / Layer 1 policy hooks (`cow/hooks`):** `Volume` and `SegmentStore` remain strictly deterministic, zero-thread actuators while exposing a bare-metal off-GC POD callback bus (`VolumeHooks` / `SegmentHooks`, zero overhead when unset) plus a standard priority-ordered, fault-isolated, hot-pluggable multiplexer (`VolumeMux` / `SegmentMux`). Durability policies (auto-flushers, group-commit drivers, Chronos adapters), compaction, WAL replication shippers, segment retention reapers, and watchdogs plug in once at startup config with zero changes to business code and zero new library dependencies.
 
 ---
 
@@ -97,6 +98,7 @@ Importing `cow` re-exports all public user-facing modules while keeping internal
 | `cow/index` | Atomic secondary-indexed collections & ZigZag intersection | `Collection`, `openCollection`, `indexDef`, `put`, `get`, `del`, `forceDelete`, `rebuildIndex`, `keys`, `scanPrimary`, `queryExact`, `queryRange`, `queryPrefix`, `intersect` |
 | `cow/segments` | Append-only CRC32 cold blob segments, sidecar `.idx`, atomic `.meta` | `SegmentStore`, `SegmentLoc`, `openSegmentStore`, `append`, `read`, `sealIndex`, `preadIndexBody`, `iterRecords`, `dropSegment`, `writeMeta`, `readMeta` |
 | `cow/zonemap` | Per-segment min/max range & Bloom pruning with staleness checks | `SegmentZoneMap`, `BloomFilter`, `ZoneQuery`, `initZoneMap`, `observeLoc`, `saveZoneMaps`, `loadZoneMaps`, `pruneSegments` |
+| `cow/hooks` | Layer 1 off-GC hook multiplexers (priority, LIFO close, hot-plug, fault isolation) | `VolumeMux`, `SegmentMux`, `newVolumeMux`, `newSegmentMux`, `HookId`, `HookSlotInfo`, `CowHookPhase`, `chainVolumeHooks`, `chainSegmentHooks` |
 | `cow/crc32` | Pure-Nim table-driven IEEE 802.3 CRC32 | `crc32`, `crc32Update` |
 
 ---
@@ -135,6 +137,10 @@ Importing `cow` re-exports all public user-facing modules while keeping internal
 5. **Bounding WAL & RAM growth:**
    - For disk volumes, configure `autoCompactWalBytes` (and `autoCompactWalRatio`, default `2`) so `flush()` automatically compacts once `walBytes >= max(autoCompactWalBytes, liveBytes * autoCompactWalRatio)`.
    - For pure-RAM shared-memory volumes that never need WAL replay or replication, pass `openVolume(dir = "", trackWal = false)` to disable `pendingOps` accumulation completely.
+6. **Pluggable policies via Layer 0 hooks & Layer 1 multiplexers (`cow/hooks`):**
+   - Core `Volume` and `SegmentStore` ship **zero opinionated background threads or async runtimes** — deterministic simulation and `nim-programs` run with `hooks = default` (zero overhead).
+   - Applications wire durability, compaction, WAL shipping, segment retention, or observability policies once at open via `openVolume(..., hooks = ...)` / `openSegmentStore(..., hooks = ...)`.
+   - Use `VolumeMux` / `SegmentMux` to compose multiple independent policies with explicit `priority` ordering (lower runs first on attach/events; strict step-by-step LIFO on close so e.g. an auto-flusher at `priority = 0` drains its final flush while a WAL shipper at `priority = -10` is still active), `critical` fault isolation + central `onError`, runtime `add`/`detach`/`setEnabled`, `list()` introspection, and arbitrary nesting (`mux.toHooks()` is a Layer 0 `VolumeHooks` / `SegmentHooks`). All callbacks run **outside** internal locks with zero Nim GC heap ownership.
 
 ---
 
@@ -188,7 +194,7 @@ See [examples/peer_and_archive_query.nim](examples/peer_and_archive_query.nim) f
 ## Running Tests
 
 ```bash
-# Run all 10 test suites and the runnable example
+# Run all 11 test suites and the runnable example
 nimble test
 
 # True ARC run

@@ -19,6 +19,7 @@ const tests = [
   "test_cow_hardening",
   "test_cow_query",
   "test_cow_query_mt",
+  "test_cow_hooks",
   "test_cow_regressions",
 ]
 
