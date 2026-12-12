@@ -234,6 +234,20 @@ suite "nim-cow ergonomic sugar layer (cow/sugar)":
       discard vol.putIfVersion("eggs", v2, "11").get()
       check vol["eggs"] == "11"
 
+    withEphemeralVolume(eph, maxBytes = 1024'u64 * 1024'u64):
+      for i in 1 .. 250:
+        eph["tick"] = $i
+      check:
+        not eph.tracksWal()
+        eph["tick"] == "250"
+        eph.stats().pendingOps == 0
+      var syncRejected = false
+      try:
+        eph.sync()
+      except CowException as e:
+        syncRejected = (e.err.kind == cowInvalidArg)
+      check syncRejected
+
     # SegmentStore close error propagates on normal exit
     var caughtSegClose = false
     try:

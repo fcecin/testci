@@ -55,11 +55,14 @@ proc buildScopedStore(
     closeCheckedSym: NimNode,
     unwrapSym: NimNode,
     args: NimNode,
+    extraArgs: openArray[NimNode] = [],
 ): NimNode =
   if args.len < 1:
     error("expected a body block", volIdent)
   let body = args[^1]
   var openCall = newCall(openSym)
+  for ea in extraArgs:
+    openCall.add(ea)
   for i in 0 ..< args.len - 1:
     openCall.add(args[i])
   let closedOnErr = genSym(nskVar, "closedOnErr")
@@ -100,6 +103,30 @@ macro withVolume*(vol: untyped, args: varargs[untyped]): untyped =
     bindSym("closeChecked"),
     bindSym("unwrapOrRaise"),
     args,
+  )
+
+macro withEphemeralVolume*(vol: untyped, args: varargs[untyped]): untyped =
+  ## Opens a pure RAM-only, zero-WAL `Volume` (`dir = ""`, `trackWal = false`)
+  ## bound to `vol`, runs the trailing block, and frees its C memory on exit.
+  ## Use this for off-GC Copy-on-Write shared memory across OS threads when you
+  ## never flush to disk and want zero pending-WAL buffer growth.
+  ## Optional keyword arguments (such as `maxBytes` or `verifyOnRead`) are
+  ## forwarded to `openVolume`.
+  ##
+  ## .. code-block:: nim
+  ##   withEphemeralVolume(vol):
+  ##     vol["tick"] = "1"
+  buildScopedStore(
+    vol,
+    bindSym("openVolume"),
+    bindSym("close"),
+    bindSym("closeChecked"),
+    bindSym("unwrapOrRaise"),
+    args,
+    extraArgs = [
+      newTree(nnkExprEqExpr, ident("dir"), newLit("")),
+      newTree(nnkExprEqExpr, ident("trackWal"), newLit(false)),
+    ],
   )
 
 macro withSegmentStore*(segs: untyped, args: varargs[untyped]): untyped =
