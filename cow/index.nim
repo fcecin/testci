@@ -220,6 +220,11 @@ proc collectIndexKeys[T](
     for rawVal in d.extract(val):
       sets.incl(result, buildIndexKey(pref, rawVal, pk))
 
+proc idxErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
+  ## Avoids Nim's `requiresInit` check on inactive `vResultPrivate` when `T`
+  ## combines `Opt` with non-zero `range` fields.
+  result.eResultPrivate = e
+
 proc encodeRecord[T](col: Collection[T], val: T): Result[seq[byte], CowError] {.inline.} =
   if col.useDefaultCodec:
     cowEncodeResult(val, maxBytes = col.maxRecordBytes)
@@ -235,7 +240,7 @@ proc decodeRecord[T](col: Collection[T], raw: openArray[byte]): Result[T, CowErr
 proc decodeFromHandle[T](col: Collection[T], h: BlockRef): Result[T, CowError] =
   let rawRes = col.vol.readBytes(h)
   if rawRes.isErr:
-    return err(rawRes.error)
+    return idxErrResult[T](rawRes.error)
   col.decodeRecord(rawRes.value)
 
 proc mapRecordReadErr(pk: string, e: CowError): CowError {.inline.} =
@@ -713,19 +718,19 @@ proc get*[T](col: Collection[T], pk: string): Result[T, CowError] =
   ## Atomically looks up, pins, verifies CRC32, and decodes primary key `pk`
   ## in one lock acquisition (never returns `cowStaleHandle` under concurrent overwrites).
   if col.isNil:
-    return err(cowErr(cowInvalidArg, "collection is nil"))
+    return idxErrResult[T](cowErr(cowInvalidArg, "collection is nil"))
   let rawRes = col.vol.readKeyBytes(col.primaryKey(pk))
   if rawRes.isErr:
-    return err(rawRes.error)
+    return idxErrResult[T](rawRes.error)
   col.decodeRecord(rawRes.value)
 
 proc getAt*[T](col: Collection[T], snap: SnapId, pk: string): Result[T, CowError] =
   ## Reads and decodes primary key `pk` from frozen MVCC snapshot `snap`.
   if col.isNil:
-    return err(cowErr(cowInvalidArg, "collection is nil"))
+    return idxErrResult[T](cowErr(cowInvalidArg, "collection is nil"))
   let hRes = col.vol.openAt(snap, col.primaryKey(pk))
   if hRes.isErr:
-    return err(hRes.error)
+    return idxErrResult[T](hRes.error)
   col.decodeFromHandle(hRes.value)
 
 proc count*[T](col: Collection[T]): Result[int, CowError] =
