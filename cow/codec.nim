@@ -28,7 +28,7 @@
 
 {.push raises: [].}
 
-import std/[macros, options, sets, strutils, tables, typetraits]
+import std/[atomics, deques, heapqueue, locks, macros, options, rlocks, sets, strutils, tables, typetraits]
 import results
 import ./types
 
@@ -76,15 +76,31 @@ macro codecObjectError(T: typedesc): untyped =
     of nnkOfInherit:
       if n.len >= 1:
         var base = n[0]
-        if base.kind == nnkBracketExpr and base.len >= 1:
-          base = base[0]
-        if base.kind == nnkSym:
-          let key = $base & ":" & $base.lineInfoObj().line
-          if key notin seen:
-            seen.add(key)
+        var baseSeen: seq[string]
+        while true:
+          if base.kind == nnkBracketExpr and base.len >= 1:
+            base = base[0]
+          if base.kind != nnkSym:
+            break
+          let bKey = $base & ":" & $base.lineInfoObj().filename & ":" & $base.lineInfoObj().line
+          if bKey in baseSeen:
+            break
+          baseSeen.add(bKey)
+          if bKey notin seen:
+            seen.add(bKey)
+            let bDef = base.getImpl()
+            if bDef.kind == nnkTypeDef and bDef.len >= 1:
+              if hasPragmaIdent(bDef[0], "union") or hasPragmaIdent(bDef[0], "incompleteStruct"):
+                return "cow/codec does not support union or bitfield objects (`" & typeName & "`)"
+              let rDef = inspectNode(bDef, typeName, seen)
+              if rDef.len > 0: return rDef
+              if bDef.len >= 3 and bDef[2].kind in {nnkSym, nnkBracketExpr}:
+                base = bDef[2]
+                continue
             let bImpl = getTypeImpl(base)
             let r = inspectNode(bImpl, typeName, seen)
             if r.len > 0: return r
+          break
     of nnkObjectTy:
       for ch in n:
         let r = inspectNode(ch, typeName, seen)
@@ -106,11 +122,23 @@ macro codecObjectError(T: typedesc): untyped =
     baseSym = baseSym[0]
   let typeName = repr(T)
 
-  if baseSym.kind == nnkSym:
-    let nm = $baseSym
-    let def = baseSym.getImpl()
+  var curSym = baseSym
+  var aliasSeen: seq[string]
+  while true:
+    if curSym.kind == nnkBracketExpr and curSym.len >= 1:
+      curSym = curSym[0]
+    if curSym.kind != nnkSym:
+      break
+    let aKey = $curSym & ":" & $curSym.lineInfoObj().filename & ":" & $curSym.lineInfoObj().line
+    if aKey in aliasSeen:
+      break
+    aliasSeen.add(aKey)
+    let nm = $curSym
+    let def = curSym.getImpl()
     let defFile = def.lineInfoObj().filename
-    if nm in ["CountTable", "Deque", "HeapQueue", "Atomic", "Lock", "RLock", "Cond", "Channel", "Thread", "File"] and
+    if nm in ["CountTable", "Deque", "HeapQueue", "Atomic", "AtomicFlag",
+              "Lock", "RLock", "Cond", "SysLock", "SysLockObj", "SysCond", "SysCondObj",
+              "Channel", "Thread", "File"] and
         ("tables.nim" in defFile or "deques.nim" in defFile or "heapqueue.nim" in defFile or
          "atomics.nim" in defFile or "locks.nim" in defFile or "rlocks.nim" in defFile or
          "channels.nim" in defFile or "typedthreads.nim" in defFile or "syncio.nim" in defFile or
@@ -119,14 +147,22 @@ macro codecObjectError(T: typedesc): untyped =
         "cow/codec does not support stateful container/synchronization type `" & typeName &
         "`; use plain data objects or provide custom encode/decode procs"
       )
-    # Check declaration pragmas (e.g. `{.union.}`) on the type symbol's TypeDef!
+    # Check declaration pragmas (e.g. `{.union.}`, `{.bitsize.}`) on every chased TypeDef!
     if def.kind == nnkTypeDef and def.len >= 1:
-      if hasPragmaIdent(def[0], "union"):
+      if hasPragmaIdent(def[0], "union") or hasPragmaIdent(def[0], "incompleteStruct"):
         return newLit("cow/codec does not support union objects (`" & typeName & "`)")
       var seenDef: seq[string]
       let rDef = inspectNode(def, typeName, seenDef)
       if rDef.len > 0:
         return newLit(rDef)
+      if def.len >= 3:
+        if def[2].kind in {nnkSym, nnkBracketExpr}:
+          curSym = def[2]
+          continue
+        elif def[2].kind == nnkDistinctTy and def[2].len >= 1:
+          curSym = def[2][0]
+          continue
+    break
 
   var impl = getTypeImpl(T)
   if impl.kind == nnkBracketExpr and impl.len >= 2:
@@ -168,6 +204,7 @@ proc initCodecVal[T](): T {.inline, gcsafe.} =
     default(T)
 {.pop.}
 
+{.push warning[UnsafeDefault]: off.}
 proc minWireBytes[T](): int {.compileTime.} =
   ## Guaranteed minimum serialized byte length of any valid value of type `T`.
   ## Terminates for recursive `object -> seq[object]` types because variable-
@@ -194,12 +231,13 @@ proc minWireBytes[T](): int {.compileTime.} =
     minWireBytes[distinctBase(T)]()
   elif T is object or T is tuple:
     var sum = 0
-    var dummy: T
+    let dummy = default(T)
     for f in fields(dummy):
       sum += minWireBytes[typeof(f)]()
     sum
   else:
     1
+{.pop.}
 
 proc nextPow2U64(n: uint64): uint64 {.inline.} =
   var p = 8'u64
@@ -418,6 +456,8 @@ proc encodeIntoResultImpl[T](
         break
     dst.putLE32(uint32(val.len))
     for k, v in val.pairs:
+      if not (k == k):
+        return err(cowErr(cowCodec, "codec: NaN key not allowed in table"))
       let rk = encodeIntoResultImpl(dst, k, depth + 1, budget, enforceBudget)
       if rk.isErr: return err(rk.error)
       let rv = encodeIntoResultImpl(dst, v, depth + 1, budget, enforceBudget)
@@ -434,9 +474,16 @@ proc encodeIntoResultImpl[T](
         break
     dst.putLE32(uint32(val.len))
     for item in val.items:
+      if not (item == item):
+        return err(cowErr(cowCodec, "codec: NaN element not allowed in hashset"))
       let r = encodeIntoResultImpl(dst, item, depth + 1, budget, enforceBudget)
       if r.isErr: return err(r.error)
     ok()
+  elif T is CountTable or T is Deque or T is HeapQueue or
+       T is Atomic or T is AtomicFlag or
+       T is Lock or T is Cond or T is RLock:
+    {.error: "cow/codec does not support stateful container/synchronization type `" & $T &
+      "`; use plain data objects or provide custom encode/decode procs".}
   elif T is distinct:
     encodeIntoResultImpl(dst, distinctBase(val), depth, budget, enforceBudget)
   elif T is object:
@@ -724,6 +771,11 @@ proc decodeFromImpl[T](
     decodeHashSetHelper(src, pos, val, depth, budget)
   elif T is OrderedSet:
     decodeOrderedSetHelper(src, pos, val, depth, budget)
+  elif T is CountTable or T is Deque or T is HeapQueue or
+       T is Atomic or T is AtomicFlag or
+       T is Lock or T is Cond or T is RLock:
+    {.error: "cow/codec does not support stateful container/synchronization type `" & $T &
+      "`; use plain data objects or provide custom encode/decode procs".}
   elif T is distinct:
     var baseVal = initCodecVal[distinctBase(T)]()
     let r = decodeFromImpl(src, pos, baseVal, depth, budget)
@@ -777,6 +829,8 @@ proc decodeTableHelper[K, V](
     let rk = decodeFromImpl(src, pos, k, depth + 1, budget)
     if rk.isErr:
       return err(rk.error)
+    if not (k == k):
+      return err(cowErr(cowCodec, "codec: NaN key not allowed in table"))
     var v = initCodecVal[V]()
     let rv = decodeFromImpl(src, pos, v, depth + 1, budget)
     if rv.isErr:
@@ -813,6 +867,8 @@ proc decodeOrderedTableHelper[K, V](
     let rk = decodeFromImpl(src, pos, k, depth + 1, budget)
     if rk.isErr:
       return err(rk.error)
+    if not (k == k):
+      return err(cowErr(cowCodec, "codec: NaN key not allowed in ordered table"))
     var v = initCodecVal[V]()
     let rv = decodeFromImpl(src, pos, v, depth + 1, budget)
     if rv.isErr:
@@ -849,6 +905,8 @@ proc decodeHashSetHelper[A](
     let r = decodeFromImpl(src, pos, elem, depth + 1, budget)
     if r.isErr:
       return err(r.error)
+    if not (elem == elem):
+      return err(cowErr(cowCodec, "codec: NaN element not allowed in hashset"))
     if elem in val:
       return err(cowErr(cowCodec, "codec: duplicate element in hashset"))
     val.incl(elem)
@@ -881,6 +939,8 @@ proc decodeOrderedSetHelper[A](
     let r = decodeFromImpl(src, pos, elem, depth + 1, budget)
     if r.isErr:
       return err(r.error)
+    if not (elem == elem):
+      return err(cowErr(cowCodec, "codec: NaN element not allowed in ordered set"))
     if elem in val:
       return err(cowErr(cowCodec, "codec: duplicate element in ordered set"))
     val.incl(elem)
