@@ -2504,6 +2504,13 @@ proc exportFrames*(v: Volume, sinceSeq: uint64 = 0'u64): Result[seq[byte], CowEr
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
+    if v.raw.walPoisoned:
+      return err(
+        cowErr(
+          cowIo,
+          "WAL is poisoned after a failed rollback; call save() or reopen to heal before exporting frames",
+        )
+      )
     if sinceSeq < v.raw.walBaseSeq:
       return err(
         cowErr(
