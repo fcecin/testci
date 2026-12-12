@@ -209,9 +209,10 @@ proc reserve*[T](v: var CVec[T], needed: int) {.gcsafe.} =
   v.cap = newCap
 
 proc add*[T](v: var CVec[T], item: T) {.inline, gcsafe.} =
+  let val = item
   if v.len + 1 > v.cap:
     v.reserve(v.len + 1)
-  v.data[v.len] = item
+  v.data[v.len] = val
   inc v.len
 
 proc pop*[T](v: var CVec[T]): T {.inline, gcsafe.} =

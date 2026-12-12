@@ -66,6 +66,8 @@ elif defined(windows):
     OpenExisting = 3'u32
     OpenAlways = 4'u32
     FileAttributeNormal = 0x80'u32
+    FileAttributeDirectory = 0x10'u32
+    InvalidFileAttributes = 0xFFFFFFFF'u32
     MoveFileReplaceExisting = 0x1'u32
     MoveFileWriteThrough = 0x8'u32
     FileBegin = 0'u32
@@ -116,6 +118,12 @@ elif defined(windows):
   proc winMoveFileExW(
       lpExistingFileName, lpNewFileName: WideCString, dwFlags: uint32
   ): int32 {.importc: "MoveFileExW", stdcall, dynlib: "kernel32".}
+  proc winDeleteFileW(
+      lpFileName: WideCString
+  ): int32 {.importc: "DeleteFileW", stdcall, dynlib: "kernel32".}
+  proc winGetFileAttributesW(
+      lpFileName: WideCString
+  ): uint32 {.importc: "GetFileAttributesW", stdcall, dynlib: "kernel32".}
   proc winSleep(dwMilliseconds: uint32) {.importc: "Sleep", stdcall, dynlib: "kernel32".}
 
   func winErrToKind(e: uint32, isLockOp = false): CowErrorKind {.inline.} =
@@ -569,13 +577,37 @@ proc releaseDirLock*(dl: var DirLock) =
       discard winCloseHandle(dl.handle)
       dl.handle = nil
 
+proc fileExistsStrict*(path: string): Result[bool, CowError] =
+  ## Checks whether a regular (non-directory) file exists at `path`, returning
+  ## `ok(false)` ONLY for genuine not-found errors (`ENOENT`/`ENOTDIR` on POSIX;
+  ## `ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND` on Windows) and propagating
+  ## all other OS errors (`EIO`, `EACCES`, `ENOMEM`, `ESTALE`, etc.) as `err`.
+  when defined(posix):
+    var st: Stat
+    if posix.stat(path.cstring, st) == 0:
+      return ok(not S_ISDIR(st.st_mode))
+    let e = errno
+    if e == ENOENT or e == ENOTDIR:
+      return ok(false)
+    return err(cowErr(errnoToKind(e), "stat on `" & path & "` failed (errno=" & $e & ")"))
+  elif defined(windows):
+    let wPath = newWideCString(path)
+    let attrs = winGetFileAttributesW(wPath)
+    if attrs == InvalidFileAttributes:
+      let e = winGetLastError()
+      if e == ErrFileNotFound or e == ErrPathNotFound:
+        return ok(false)
+      return err(cowErr(winErrToKind(e), "GetFileAttributesW on `" & path & "` failed (err=" & $e & ")"))
+    return ok((attrs and FileAttributeDirectory) == 0'u32)
+  else:
+    ok(fileExists(path))
+
 proc readAllBytesEx*(
     path: string
 ): Result[tuple[exists: bool, data: seq[byte]], CowError] =
   ## Reads all bytes from `path` via checked raw OS I/O, distinguishing a
-  ## missing file (`exists = false`) from a present 0-byte file (`exists = true`).
-  if not fileExists(path):
-    return ok((false, newSeq[byte]()))
+  ## missing file (`exists = false`) from a present 0-byte file (`exists = true`),
+  ## and propagating OS errors (`EIO`, `EACCES`, etc.) rather than masking them.
   var fRes = openOsFile(path, omRead)
   if fRes.isErr:
     if fRes.error.kind == cowNotFound:
@@ -623,14 +655,39 @@ proc writeAllBytes*(
   ok()
 
 proc unlinkFileSafe*(path: string, syncDir = false): Result[void, CowError] =
-  try:
-    if fileExists(path):
-      removeFile(path)
+  ## Unlinks `path` directly without a racy/lossy pre-`stat`, ignoring ONLY
+  ## not-found errors (`ENOENT`) and propagating real I/O or permission errors.
+  when defined(posix):
+    if posix.unlink(path.cstring) == 0:
       if syncDir:
         return fsyncDir(parentDir(path))
-    ok()
-  except CatchableError as e:
-    err(cowErr(cowIo, "cannot remove `" & path & "`: " & e.msg))
+      return ok()
+    let e = errno
+    if e == ENOENT:
+      return ok()
+    return err(cowErr(errnoToKind(e), "cannot remove `" & path & "` (errno=" & $e & ")"))
+  elif defined(windows):
+    let wPath = newWideCString(path)
+    var lastErr = 0'u32
+    for attempt in 0 ..< 5:
+      if winDeleteFileW(wPath) != 0:
+        return ok()
+      lastErr = winGetLastError()
+      if lastErr == ErrFileNotFound or lastErr == ErrPathNotFound:
+        return ok()
+      if lastErr != ErrSharingViolation:
+        break
+      winSleep(uint32(5 * (attempt + 1)))
+    return err(cowErr(winErrToKind(lastErr), "cannot remove `" & path & "` (err=" & $lastErr & ")"))
+  else:
+    try:
+      if fileExists(path):
+        removeFile(path)
+        if syncDir:
+          return fsyncDir(parentDir(path))
+      ok()
+    except CatchableError as e:
+      err(cowErr(cowIo, "cannot remove `" & path & "`: " & e.msg))
 
 proc renameFileAtomic*(tmpPath, finalPath: string): Result[void, CowError] =
   ## Atomically replaces `finalPath` with `tmpPath` without syncing the parent
