@@ -665,6 +665,42 @@ proc swapInStateLocked(
   st.walSize = newWalSize
   st.walPoisoned = false
 
+proc truncateWalLocked(
+    st: ptr VolumeState, wp: string, newLen: int64, sync: bool
+): Result[void, CowError] {.gcsafe.} =
+  ## Closes any active WAL handle and truncates `wal.cow` to `newLen` bytes,
+  ## updating `st.walSize = newLen` and `st.walPoisoned = false` as soon as
+  ## `osTruncate` succeeds on disk so a trailing transient `osSync` error cannot
+  ## leave `st.walSize` desynced from the truncated file on disk.
+  closeWalHandleLocked(st)
+  var fRes = openOsFile(wp, omReadWrite)
+  if fRes.isErr:
+    if fRes.error.kind == cowNotFound and newLen == 0'i64:
+      st.walSize = 0'i64
+      st.walPoisoned = false
+      return ok()
+    return err(fRes.error)
+  var f = fRes.value
+  let tr = osTruncate(f, newLen)
+  if tr.isErr:
+    closeOsFile(f)
+    return err(tr.error)
+  st.walSize = newLen
+  st.walPoisoned = false
+  if sync:
+    let sr = osSync(f)
+    closeOsFile(f)
+    if sr.isErr:
+      return err(sr.error)
+  else:
+    closeOsFile(f)
+  ok()
+
+proc truncateWalToZeroLocked(
+    st: ptr VolumeState, wp: string, sync: bool
+): Result[void, CowError] {.inline, gcsafe.} =
+  truncateWalLocked(st, wp, 0'i64, sync)
+
 proc recoverFromBuffersLocked(
     st: ptr VolumeState,
     hasSnapFile: bool,
@@ -749,16 +785,14 @@ proc recoverFromBuffersLocked(
   # Truncate torn tail or pure stale WAL prefix (from a save() crash window).
   if st.dir.len > 0:
     if truncated:
-      closeWalHandleLocked(st)
-      let w = truncateFileInPlace(walPath(st.dir.toString()), int64(outValidWalLen), sync = true)
+      let w = truncateWalLocked(st, walPath(st.dir.toString()), int64(outValidWalLen), sync = true)
       if w.isErr:
         nextEntries.clear()
         nextArena.destroyArena()
         return err(w.error)
     elif snapSeq > 0'u64 and decodedWal.frames.len == 0 and walBuf.len > 0:
-      closeWalHandleLocked(st)
-      let w = truncateFileInPlace(walPath(st.dir.toString()), 0'i64, sync = true)
-      if w.isErr and w.error.kind != cowNotFound:
+      let w = truncateWalToZeroLocked(st, walPath(st.dir.toString()), sync = true)
+      if w.isErr:
         nextEntries.clear()
         nextArena.destroyArena()
         return err(w.error)
@@ -774,37 +808,6 @@ proc recoverFromBuffersLocked(
     int64(outValidWalLen),
   )
   ok((st.durableFrameSeq, truncated))
-
-proc truncateWalToZeroLocked(
-    st: ptr VolumeState, wp: string, sync: bool
-): Result[void, CowError] {.gcsafe.} =
-  ## Closes any active WAL handle and truncates `wal.cow` to 0 bytes, updating
-  ## `st.walSize = 0` and `st.walPoisoned = false` as soon as `osTruncate`
-  ## succeeds on disk so a trailing transient `osSync` error cannot leave
-  ## `st.walSize` desynced from the 0-byte file on disk.
-  closeWalHandleLocked(st)
-  var fRes = openOsFile(wp, omReadWrite)
-  if fRes.isErr:
-    if fRes.error.kind == cowNotFound:
-      st.walSize = 0'i64
-      st.walPoisoned = false
-      return ok()
-    return err(fRes.error)
-  var f = fRes.value
-  let tr = osTruncate(f, 0'i64)
-  if tr.isErr:
-    closeOsFile(f)
-    return err(tr.error)
-  st.walSize = 0'i64
-  st.walPoisoned = false
-  if sync:
-    let sr = osSync(f)
-    closeOsFile(f)
-    if sr.isErr:
-      return err(sr.error)
-  else:
-    closeOsFile(f)
-  ok()
 
 proc flushLocked(
     st: ptr VolumeState, sync: bool, allowAutoCompact = true
@@ -2448,28 +2451,43 @@ proc readString*(v: Volume, h: BlockRef): Result[string, CowError] =
     return err(b.error)
   ok(cowString(b.value))
 
+proc volErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
+  ## Avoids Nim's `requiresInit` check on inactive `vResultPrivate` when `T`
+  ## combines `Opt` with non-zero `range` fields.
+  result.eResultPrivate = e
+
 proc readVal*[T](v: Volume, h: BlockRef): Result[T, CowError] =
   ## Reads a POD value (`supportsCopyMem(T)`) directly from `h` with zero
   ## intermediate heap allocation.
   static:
     doAssert supportsCopyMem(T), "`readVal` requires a POD type (`supportsCopyMem`)"
   if uint64(h.len) != uint64(sizeof(T)):
-    return err(
+    return volErrResult[T](
       cowErr(
         cowCodec,
         "POD size mismatch: handle has " & $h.len & " bytes, expected " & $sizeof(T),
       )
     )
-  var val: T
-  let r = v.readView(
-    h,
-    proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
-      when sizeof(T) > 0:
-        copyMem(addr val, unsafeAddr bytes[0], sizeof(T)),
-  )
-  if r.isErr:
-    return err(r.error)
-  ok(val)
+  when sizeof(T) == 0:
+    var val: T
+    let r = v.readView(
+      h,
+      proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
+        discard,
+    )
+    if r.isErr:
+      return volErrResult[T](r.error)
+    ok(val)
+  else:
+    var slot {.align: alignof(T).}: array[sizeof(T), byte]
+    let r = v.readView(
+      h,
+      proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
+        copyMem(addr slot[0], unsafeAddr bytes[0], sizeof(T)),
+    )
+    if r.isErr:
+      return volErrResult[T](r.error)
+    ok(cast[ptr T](addr slot[0])[])
 
 # Handle-only convenience reads (auto-resolve `h.volId` across OS threads!)
 
@@ -2498,7 +2516,7 @@ proc readString*(h: BlockRef): Result[string, CowError] =
 proc readVal*[T](h: BlockRef): Result[T, CowError] =
   let vr = volumeById(h.volId)
   if vr.isErr:
-    return err(vr.error)
+    return volErrResult[T](vr.error)
   readVal[T](vr.value, h)
 
 # --- Durability (`flush` & `save`), Replication & Time-Travel ----------------
