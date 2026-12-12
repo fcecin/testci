@@ -1069,3 +1069,57 @@ suite "nim-cow adversarial regression suite":
     datRaw[10] = char(uint8(datRaw[10]) xor 0x01'u8)
     writeFile(datP, datRaw)
     check openSegmentStore(dir = tmpSeg).error.kind == cowCorrupt
+
+  test "Pass 4 regressions: iterRecords torn-tail ABA, crash(corruptTail) poison guard, and user-defined File/Channel/Lock/Thread codec types":
+    # 1. iterRecords torn-tail ABA (disk & RAM): dropping and recreating segment to the
+    #    EXACT same byte length inside onRecord must NOT truncate or clobber new incarnation!
+    let tmpAba = getTempDir() / ("cow_p4_aba_" & $epochTime().int64)
+    removeDir(tmpAba)
+    defer: removeDir(tmpAba)
+    for dir in [tmpAba, ""]:
+      let s = openSegmentStore(dir = dir, deleteData = dir.len > 0).get()
+      let seg = 7'u64
+      discard s.append(seg, newSeq[byte](100), sync = false).get()
+      s.crash(corruptSegId = seg, corruptTail = true).get()
+      # Immediate append behind unrecovered torn tail must be refused until iterRecords recovers!
+      check s.append(seg, cowBytes("blocked"), sync = false).error.kind == cowIo
+      let oldLen = s.segmentDataBytes(seg)
+      let oldFp = s.segmentFingerprint(seg)
+      var newPayload = newSeq[byte](int(oldLen) - SegHeaderSize - SegRecordHeaderSize)
+      for i in 0 ..< newPayload.len: newPayload[i] = 0x5A'u8
+      var newLoc: SegmentLoc
+      var didReenter = false
+      let ir = s.iterRecords(
+        seg,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            if not didReenter:
+              didReenter = true
+              s.dropSegment(seg).get()
+              newLoc = s.append(seg, newPayload, sync = false).get()
+          true,
+      ).get()
+      check didReenter
+      check ir.truncatedTail
+      check s.segmentDataBytes(seg) == oldLen
+      check s.read(newLoc).get() == newPayload
+      check s.segmentFingerprint(seg) == mixSegmentFingerprint(newLoc.incarnation, oldLen)
+      check s.segmentFingerprint(seg) != oldFp
+      s.close()
+
+    # 2. User-defined objects named File / Channel / Lock / Thread must NOT be falsely rejected!
+    type
+      Channel = object
+        id: int
+        name: string
+      File = object
+        path: string
+        size: int64
+      Lock = object
+        owner: string
+      Thread = object
+        title: string
+    check cowDecode[Channel](cowEncode(Channel(id: 1, name: "g"))).get().name == "g"
+    check cowDecode[File](cowEncode(File(path: "/x", size: 9))).get().size == 9
+    check cowDecode[Lock](cowEncode(Lock(owner: "n1"))).get().owner == "n1"
+    check cowDecode[Thread](cowEncode(Thread(title: "hi"))).get().title == "hi"
