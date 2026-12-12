@@ -229,35 +229,6 @@ macro assignHoleyEnum(T: typedesc, ordVal: int64, outVal: untyped): untyped =
     )
   result.add(nnkElse.newTree(newLit(false)))
 
-macro codecDistinctBaseType(T: typedesc): typedesc =
-  ## Recovers the exact nominal underlying type of `distinct` type `T`,
-  ## preserving generic instantiations (e.g. `distinct Table[K, V]`,
-  ## `distinct Option[T]`, `distinct Opt[T]`, `distinct Deque[T]`) across Nim 2.2.x & 2.4.x.
-  var impl = getTypeImpl(T)
-  if impl.kind == nnkBracketExpr and impl.len >= 2 and eqIdent(impl[0], "typeDesc"):
-    impl = impl[1]
-  var cur = impl
-  var seen: seq[string]
-  while cur.kind == nnkSym:
-    let key = $cur & ":" & $cur.lineInfoObj().filename & ":" & $cur.lineInfoObj().line
-    if key in seen:
-      break
-    seen.add(key)
-    let def = cur.getImpl()
-    if def.kind == nnkTypeDef and def.len >= 3:
-      if def[2].kind == nnkDistinctTy and def[2].len >= 1:
-        return def[2][0]
-      elif def[2].kind in {nnkSym, nnkBracketExpr}:
-        cur = def[2]
-        continue
-    break
-  let ti = getTypeImpl(cur)
-  if ti.kind == nnkDistinctTy and ti.len >= 1:
-    return ti[0]
-  error("cow/codec: not a distinct type: " & repr(T))
-
-proc initCodecVal[T](): T {.inline, gcsafe.}
-
 proc sanitizeCodecTypeNode(n: NimNode): NimNode {.compileTime.} =
   ## Rewrites `getTypeImpl`'s `array[0 .. -1, E]` AST back to valid `array[0, E]`
   ## so spliced type expressions compile across Nim 2.2.x & 2.4.x.
@@ -284,6 +255,35 @@ proc sanitizeCodecTypeNode(n: NimNode): NimNode {.compileTime.} =
   result = copyNimNode(n)
   for ch in n:
     result.add(sanitizeCodecTypeNode(ch))
+
+macro codecDistinctBaseType(T: typedesc): typedesc =
+  ## Recovers the exact nominal underlying type of `distinct` type `T`,
+  ## preserving generic instantiations (e.g. `distinct Table[K, V]`,
+  ## `distinct Option[T]`, `distinct Opt[T]`, `distinct Deque[T]`) across Nim 2.2.x & 2.4.x.
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2 and eqIdent(impl[0], "typeDesc"):
+    impl = impl[1]
+  var cur = impl
+  var seen: seq[string]
+  while cur.kind == nnkSym:
+    let key = $cur & ":" & $cur.lineInfoObj().filename & ":" & $cur.lineInfoObj().line
+    if key in seen:
+      break
+    seen.add(key)
+    let def = cur.getImpl()
+    if def.kind == nnkTypeDef and def.len >= 3:
+      if def[2].kind == nnkDistinctTy and def[2].len >= 1:
+        return sanitizeCodecTypeNode(def[2][0])
+      elif def[2].kind in {nnkSym, nnkBracketExpr}:
+        cur = def[2]
+        continue
+    break
+  let ti = getTypeImpl(cur)
+  if ti.kind == nnkDistinctTy and ti.len >= 1:
+    return sanitizeCodecTypeNode(ti[0])
+  error("cow/codec: not a distinct type: " & repr(T))
+
+proc initCodecVal[T](): T {.inline, gcsafe.}
 
 macro initObjOrTupleExpr(T: typedesc): untyped =
   var impl = getTypeImpl(T)
@@ -360,8 +360,7 @@ proc initCodecArray[I, E](_: typedesc[array[I, E]]): array[I, E] {.inline, gcsaf
     for i in low(I) .. high(I):
       result[i] = initCodecVal[E]()
 
-proc initRefObjVal[T](): T {.inline, gcsafe.} =
-  new(T)[]
+proc codecTypeInfoV2[T](x: T): pointer {.magic: "GetTypeInfoV2", noSideEffect.}
 
 proc initCodecVal[T](): T {.inline, gcsafe.} =
   when T is range:
@@ -379,30 +378,64 @@ proc initCodecVal[T](): T {.inline, gcsafe.} =
       initObjOrTupleExpr(T)
     elif sizeof(T) == 0:
       default(T)
-    elif compiles(default(T)):
-      # Preserves `m_type` RTTI for cross-module `object of RootObj` with private fields.
-      default(T)
-    elif T is RootObj:
-      # Preserves `m_type` RTTI even for cross-module `RootObj` combining private
-      # fields with `Opt`/`requiresInit` + non-zero `range` fields.
-      var res = initRefObjVal[T]()
-      for f in fields(res):
-        f = initCodecVal[typeof(f)]()
-      res
     else:
       var slot {.align: alignof(T).}: array[sizeof(T), byte]
       var res = move(cast[ptr T](addr slot[0])[])
+      when T is RootObj:
+        # Stamp exact `PNimTypeV2` (`m_type`) with zero heap allocation and zero
+        # `[UnsafeDefault]` / `[ProveInit]` warnings for cross-module private objects.
+        cast[ptr pointer](addr res)[] = codecTypeInfoV2(res)
       for f in fields(res):
         f = initCodecVal[typeof(f)]()
       res
   else:
     default(T)
 
-proc isZeroLenArray[E](_: typedesc[E]): bool {.compileTime.} =
-  when E is array:
-    len(E) == 0
-  else:
+macro isZeroLenArray(T: typedesc): bool =
+  ## Compile-time detector for `array[0, E]`, `distinct array[0, E]`, and nested
+  ## zero-length arrays (`array[N, array[0, E]]`) across Nim 2.2.x & 2.4.x.
+  proc checkArr(n: NimNode, seen: var seq[string]): bool =
+    if n.isNil:
+      return false
+    var cur = n
+    if cur.kind == nnkBracketExpr and cur.len >= 2 and eqIdent(cur[0], "typeDesc"):
+      cur = cur[1]
+    while cur.kind == nnkSym:
+      let k = $cur & ":" & $cur.lineInfoObj().filename & ":" & $cur.lineInfoObj().line
+      if k in seen:
+        return false
+      seen.add(k)
+      let def = cur.getImpl()
+      if def.kind == nnkTypeDef and def.len >= 3:
+        if def[2].kind == nnkDistinctTy and def[2].len >= 1:
+          cur = def[2][0]
+          continue
+        elif def[2].kind in {nnkSym, nnkBracketExpr}:
+          cur = def[2]
+          continue
+      cur = getTypeImpl(cur)
+      break
+    if cur.kind == nnkDistinctTy and cur.len >= 1:
+      return checkArr(cur[0], seen)
+    if cur.kind == nnkBracketExpr and cur.len == 3 and
+        cur[0].kind in {nnkSym, nnkIdent} and eqIdent(cur[0], "array"):
+      let idx = cur[1]
+      if idx.kind == nnkInfix and idx.len == 3 and eqIdent(idx[0], "..") and
+          idx[1].kind in nnkIntLit .. nnkUInt64Lit and
+          idx[2].kind in nnkIntLit .. nnkUInt64Lit and
+          idx[1].intVal > idx[2].intVal:
+        return true
+      if idx.kind == nnkRange and idx.len == 2 and
+          idx[0].kind in nnkIntLit .. nnkUInt64Lit and
+          idx[1].kind in nnkIntLit .. nnkUInt64Lit and
+          idx[0].intVal > idx[1].intVal:
+        return true
+      if idx.kind in nnkIntLit .. nnkUInt64Lit and idx.intVal == 0:
+        return true
+      return checkArr(cur[2], seen)
     false
+  var seen: seq[string]
+  newLit(checkArr(getTypeImpl(T), seen))
 
 proc minWireBytes[T](): int {.compileTime.}
 
