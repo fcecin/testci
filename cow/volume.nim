@@ -2573,9 +2573,12 @@ proc applySnapshot*(
   ##   rollbacks (`cowSeqGap`) unless `allowRollback = true`.
   ## * Validates `maxBytes` and builds the replacement arena/B-tree off-line
   ##   BEFORE touching disk or mutating live state.
-  ## * On disk: writes & fsyncs `snapshot.cow.tmp`, truncates & fsyncs `wal.cow`
-  ##   BEFORE atomically renaming `snapshot.cow.tmp -> snapshot.cow`, so a crash
-  ##   at any syscall can never combine old WAL frames with the new snapshot.
+  ## * On disk: for forward installs (`builtSeq >= durableFrameSeq`), writes & fsyncs
+  ##   `snapshot.cow.tmp`, atomically renames `snapshot.cow.tmp -> snapshot.cow`,
+  ##   and fsyncs the directory BEFORE truncating `wal.cow` so acknowledged WAL
+  ##   frames survive any pre-rename failure or crash; for explicit rollbacks
+  ##   (`allowRollback = true`), truncates `wal.cow` before rename so a mid-install
+  ##   crash can never combine old WAL frames with the rolled-back snapshot.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if raw.len == 0:

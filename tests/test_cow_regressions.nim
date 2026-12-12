@@ -13,9 +13,7 @@
 ## * Multi-handle `Collection` concurrent writers, catalog schema check, `forceDelete`, `dropIndex`
 ## * Bounded `scanRange("b", "d")`, big-endian `cowKey`, canonical `NaN`, hardened `codec`, stale ZoneMaps
 
-import std/[deques, heapqueue, math, options, os, sets, strutils, tables, times, unittest]
-when compileOption("threads"):
-  import std/atomics
+import std/[atomics, deques, heapqueue, locks, math, options, os, rlocks, sets, strutils, tables, times, unittest]
 import ../cow
 import ../cow/btree
 import ../cow/private/wal
@@ -61,6 +59,29 @@ type
   TagRec = object
     tag: string
     v: int
+
+  PosItem = object
+    sku: string
+    qty: Positive
+
+  PosOrder = object
+    id: int
+    items: seq[PosItem]
+
+  AliasDeque = Deque[int]
+
+  GenUnion[T] {.union.} = object
+    a: T
+    b: float64
+
+  AliasGenUnion = GenUnion[int64]
+
+  BaseBitfield = object of RootObj
+    flags {.bitsize: 4.}: uint32
+    x: int
+
+  ChildBitfield = object of BaseBitfield
+    y: int
 
 func `$`(x: RecTree): string = "RecTree(" & $x.kids.len & ")"
 func `$`(x: RecNode): string = "RecNode(" & x.name & "," & $x.kids.len & ")"
@@ -918,3 +939,133 @@ suite "nim-cow adversarial regression suite":
     cur.close()
     bt.clear()
     check bt.len == 0
+
+  test "Pass 3 regressions: codec ranges/aliases/NaN, index stale dropIndex & orphan cleanup, segment incarnation header & ZoneMap validation":
+    # 1. Codec: non-zero range fields inside seq/Table/HashSet compile & round-trip!
+    let ordIn = PosOrder(id: 7, items: @[PosItem(sku: "a", qty: 3), PosItem(sku: "b", qty: 9)])
+    let ordOut = cowDecode[PosOrder](cowEncode(ordIn)).get()
+    check ordOut == ordIn
+    var tblIn = initTable[string, PosItem]()
+    tblIn["k1"] = PosItem(sku: "s", qty: 5)
+    check cowDecode[Table[string, PosItem]](cowEncode(tblIn)).get()["k1"].qty == 5
+    var hsIn = initHashSet[range[5..9]]()
+    hsIn.incl(7)
+    check 7 in cowDecode[HashSet[range[5..9]]](cowEncode(hsIn)).get()
+
+    # 2. Codec: type aliases, inherited bitfields, and sync primitives rejected at compile time!
+    check not compiles(cowEncode(default(AliasDeque)))
+    check not compiles(cowDecode[AliasDeque](@[]))
+    check not compiles(cowEncode(default(AliasGenUnion)))
+    check not compiles(cowDecode[AliasGenUnion](@[]))
+    check not compiles(cowEncode(default(ChildBitfield)))
+    check not compiles(cowDecode[ChildBitfield](@[]))
+    check not compiles(cowEncode(default(Lock)))
+    check not compiles(cowDecode[Lock](@[]))
+    check not compiles(cowEncode(default(RLock)))
+    check not compiles(cowEncode(default(Cond)))
+    check not compiles(cowEncode(default(AtomicFlag)))
+
+    # 3. Codec: NaN keys rejected in O(1) for Table, OrderedTable, HashSet, OrderedSet!
+    var nanTblBytes: seq[byte]
+    encodeInto(nanTblBytes, 1'u32)
+    encodeInto(nanTblBytes, NaN)
+    encodeInto(nanTblBytes, 1'u8)
+    check cowDecode[Table[float, uint8]](nanTblBytes).error.kind == cowCodec
+    check cowDecode[OrderedTable[float, uint8]](nanTblBytes).error.kind == cowCodec
+    var nanSetBytes: seq[byte]
+    encodeInto(nanSetBytes, 1'u32)
+    encodeInto(nanSetBytes, NaN)
+    check cowDecode[HashSet[float]](nanSetBytes).error.kind == cowCodec
+    check cowDecode[OrderedSet[float]](nanSetBytes).error.kind == cowCodec
+    var badTbl = initTable[float, uint8]()
+    badTbl[NaN] = 1'u8
+    check cowEncodeResult(badTbl).error.kind == cowCodec
+
+    # 4. Index: stale handle dropIndex / rebuildIndex / rebuildAllIndexes refuse with cowSchemaMismatch,
+    #    and failed migration/rebuild scrubs partial shadow index keys leaving 0 orphans!
+    let iv = openVolume().get()
+    defer: iv.close()
+    let exTag = proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @[r.tag]
+    let exV = proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @[encodeI64(int64(r.v))]
+    let colA = openCollection[TagRec](iv, "stale_ns", @[indexDef[TagRec]("by_tag", exTag)]).get()
+    for i in 0 ..< 20:
+      colA.put("k" & align($i, 2, '0'), TagRec(tag: "t" & $(i mod 4), v: i)).get()
+    let colB = openCollection[TagRec](
+      iv, "stale_ns",
+      @[indexDef[TagRec]("by_tag", exTag), indexDef[TagRec]("by_v", exV)],
+      autoSyncIndexes = true,
+    ).get()
+    check colA.dropIndex("by_v").error.kind == cowSchemaMismatch
+    check colA.rebuildIndex("by_tag").error.kind == cowSchemaMismatch
+    check colA.rebuildAllIndexes().error.kind == cowSchemaMismatch
+    check colB.queryExact("by_v", encodeI64(7)).get().len == 1
+    let idxBaseCount = iv.countPrefix(encodeString("stale_ns") & "i\x00").get()
+    # Poison one primary record so rebuild/migration fails -> must leave 0 orphan shadow keys!
+    let savedGood = iv.readKeyBytes(encodeString("stale_ns") & "d\x00k19").get()
+    discard iv.put(encodeString("stale_ns") & "d\x00k19", @[byte(0xFF)]).get()
+    check colB.rebuildIndex("by_tag").error.kind == cowCodec
+    check iv.countPrefix(encodeString("stale_ns") & "i\x00").get() == idxBaseCount
+    check colB.rebuildAllIndexes().error.kind == cowCodec
+    check iv.countPrefix(encodeString("stale_ns") & "i\x00").get() == idxBaseCount
+    let exTagV2 = proc(r: TagRec): seq[string] {.gcsafe, raises: [].} = @["v2:" & r.tag]
+    check openCollection[TagRec](
+      iv, "stale_ns",
+      @[indexDef[TagRec]("by_tag", exTagV2, version = 2'u32)],
+      autoSyncIndexes = true,
+    ).error.kind == cowCodec
+    check iv.countPrefix(encodeString("stale_ns") & "i\x00").get() == idxBaseCount
+    discard iv.put(encodeString("stale_ns") & "d\x00k19", savedGood).get()
+
+    # 5. Segments + ZoneMap: same-size middle-record rewrite detected via 64-bit incarnation
+    #    even for unsaved observeLoc maps, header bitflips refused, and saveZoneMaps validates inputs!
+    let tmpSeg = getTempDir() / ("cow_p3_seg_" & $epochTime().int64)
+    removeDir(tmpSeg)
+    defer: removeDir(tmpSeg)
+    block:
+      let s = openSegmentStore(dir = tmpSeg).get()
+      var liveZm = initZoneMap(7'u64, @[
+        (field: "topic", expectedItems: 16, fpRate: 0.01),
+        (field: "topic", expectedItems: 16, fpRate: 0.01), # duplicate deduplicated!
+      ])
+      check liveZm.blooms.len == 1
+      for i in 0 ..< 5:
+        let body = if i == 2: "MID-AAA-" & repeat('x', 150) else: "REC-" & $i & "-" & repeat('x', 150)
+        let loc = s.append(7'u64, cowBytes(body), sync = true).get()
+        liveZm.observeRecord()
+        liveZm.observeLoc(loc)
+        liveZm.observeInt(10)
+        liveZm.observeField("topic", "ALPHA")
+      check liveZm.segFingerprint != 0'u64
+      s.saveZoneMaps(@[liveZm], sync = true).get()
+      let loaded = s.loadZoneMaps().get()
+      let q = ZoneQuery(clauses: @[ZoneFieldClause(field: "topic", values: @["OMEGA"])])
+      check pruneSegments(s, loaded, q).len == 0
+      check pruneSegments(s, @[liveZm], q).len == 0
+
+      # Drop & rewrite segment 7 with IDENTICAL byte length & ONLY middle record (#2) changed!
+      check s.dropSegment(7'u64).isOk
+      for i in 0 ..< 5:
+        let body = if i == 2: "MID-ZZZ-" & repeat('x', 150) else: "REC-" & $i & "-" & repeat('x', 150)
+        discard s.append(7'u64, cowBytes(body), sync = true).get()
+      check s.loadZoneMaps().get()[0].stale
+      check pruneSegments(s, loaded, q) == @[7'u64]
+      check pruneSegments(s, @[liveZm], q) == @[7'u64] # unsaved observeLoc also detects staleness!
+
+      # saveZoneMaps rejects invalid zone maps upfront with cowInvalidArg!
+      check s.saveZoneMaps(@[liveZm, liveZm]).error.kind == cowInvalidArg
+      var badBloomZm = initZoneMap(8'u64)
+      badBloomZm.blooms.add(FieldBloom(field: "bad"))
+      check s.saveZoneMaps(@[badBloomZm]).error.kind == cowInvalidArg
+      var badRangeZm = initZoneMap(9'u64)
+      badRangeZm.hasIntRange = true
+      badRangeZm.minInt = 100
+      badRangeZm.maxInt = 10
+      check s.saveZoneMaps(@[badRangeZm]).error.kind == cowInvalidArg
+      s.close()
+
+    # Flip 1 bit in the .dat header incarnation field (byte 10) -> MUST be refused by headerCrc!
+    let datP = tmpSeg / "seg_0000000000000007.dat"
+    var datRaw = readFile(datP)
+    datRaw[10] = char(uint8(datRaw[10]) xor 0x01'u8)
+    writeFile(datP, datRaw)
+    check openSegmentStore(dir = tmpSeg).error.kind == cowCorrupt
