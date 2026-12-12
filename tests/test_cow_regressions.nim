@@ -452,7 +452,7 @@ suite "nim-cow adversarial regression suite":
     check sr.count == 6 and reentrantOk == 6
 
     # Huge loc.len rejected BEFORE allocating!
-    let badLoc = SegmentLoc(segId: 1'u64, offset: 8'u32, len: 0x7000_0000'u32)
+    let badLoc = SegmentLoc(segId: 1'u64, offset: uint32(SegHeaderSize), len: 0x7000_0000'u32)
     check s.read(badLoc).error.kind == cowInvalidArg
 
     # Flip 1 bit in record #2 of sealed segment 1 -> iterRecords MUST refuse (never truncate sealed!)
@@ -714,15 +714,16 @@ suite "nim-cow adversarial regression suite":
     let segPath = dir / "seg_0000000000000001.dat"
     let origSize = getFileSize(segPath)
     var raw = readFile(segPath)
-    # Record 0 starts at offset 8, size = 16 + 256 = 272 -> record 1 starts at 280
-    raw[280 + 4] = char(uint8(raw[280 + 4]) xor 0x01'u8)
+    # Record 0 starts at SegHeaderSize (20), size = 16 + 256 = 272 -> record 1 starts at 292
+    let rec1LenOff = SegHeaderSize + SegRecordHeaderSize + 256 + 4
+    raw[rec1LenOff] = char(uint8(raw[rec1LenOff]) xor 0x01'u8)
     writeFile(segPath, raw)
     let badOpen = openSegmentStore(dir = dir)
     check badOpen.isErr and badOpen.error.kind == cowCorrupt
     check getFileSize(segPath) == origSize
 
     # Restore valid .dat, seal .idx, then corrupt .idx -> openSegmentStore MUST reject corrupt .idx!
-    raw[280 + 4] = char(uint8(raw[280 + 4]) xor 0x01'u8)
+    raw[rec1LenOff] = char(uint8(raw[rec1LenOff]) xor 0x01'u8)
     writeFile(segPath, raw)
     block:
       let s2 = openSegmentStore(dir = dir).get()
