@@ -368,27 +368,19 @@ proc hasValidFrameAfter(
         let payloadStart = p
         if u32Fits(payLenU, raw.len - payloadStart, payLen):
           let frameEnd = payloadStart + payLen
-          # Accept clean EOF, trailing partial-header junk (< WalHeaderSize),
-          # or chaining directly into another WAL magic.
-          let plausibleEnd =
-            frameEnd == raw.len or
-            frameEnd + WalHeaderSize > raw.len or
-            (raw[frameEnd] == WalMagic[0] and raw[frameEnd + 1] == WalMagic[1] and
-              raw[frameEnd + 2] == WalMagic[2] and raw[frameEnd + 3] == WalMagic[3])
-          if plausibleEnd:
-            if 20'i64 > crcBudget:
+          if 20'i64 > crcBudget:
+            return true # Budget exhausted -> conservatively refuse silent truncation!
+          crcBudget -= 20'i64
+          if crc32(raw.toOpenArray(i, i + 19)) == hdrCrc:
+            let work = int64(24 + payLen)
+            if work > crcBudget:
               return true # Budget exhausted -> conservatively refuse silent truncation!
-            crcBudget -= 20'i64
-            if crc32(raw.toOpenArray(i, i + 19)) == hdrCrc:
-              let work = int64(24 + payLen)
-              if work > crcBudget:
-                return true # Budget exhausted -> conservatively refuse silent truncation!
-              crcBudget -= work
-              var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(i, i + 23))
-              if payLen > 0:
-                c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
-              if (not c) == frameCrc and validateOpsPayload(raw, payloadStart, frameEnd):
-                return true
+            crcBudget -= work
+            var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(i, i + 23))
+            if payLen > 0:
+              c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
+            if (not c) == frameCrc and validateOpsPayload(raw, payloadStart, frameEnd):
+              return true
     inc i
   false
 
