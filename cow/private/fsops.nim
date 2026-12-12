@@ -474,9 +474,14 @@ proc fsyncDir*(dir: string): Result[void, CowError] =
   if dir.len == 0:
     return ok()
   when defined(posix):
-    let fd = posix.open(dir.cstring, O_RDONLY or cOCloexec)
-    if fd < 0:
+    var fd: cint = -1
+    while true:
+      fd = posix.open(dir.cstring, O_RDONLY or cOCloexec)
+      if fd >= 0:
+        break
       let e = errno
+      if e == EINTR:
+        continue
       return err(
         cowErr(errnoToKind(e), "cannot open directory `" & dir & "` for fsync (errno=" & $e & ")")
       )
@@ -520,9 +525,14 @@ proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
     return ok(DirLock(active: false))
   let lockPath = dir / ".lock"
   when defined(posix):
-    let fd = posix.open(lockPath.cstring, O_CREAT or O_RDWR or cOCloexec, Mode(0o644))
-    if fd < 0:
+    var fd: cint = -1
+    while true:
+      fd = posix.open(lockPath.cstring, O_CREAT or O_RDWR or cOCloexec, Mode(0o644))
+      if fd >= 0:
+        break
       let e = errno
+      if e == EINTR:
+        continue
       return err(
         cowErr(errnoToKind(e), "cannot open lock file `" & lockPath & "` (errno=" & $e & ")")
       )
