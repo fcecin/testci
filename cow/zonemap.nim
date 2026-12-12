@@ -190,14 +190,19 @@ proc initZoneMap*(
     bloomSpecs: openArray[tuple[field: string, expectedItems: int, fpRate: float64]] = [],
 ): SegmentZoneMap =
   ## Initializes an empty `SegmentZoneMap` for `segId` with optional named Bloom filters.
+  ## Duplicate field names in `bloomSpecs` replace the earlier spec rather than
+  ## creating duplicate entries.
   result = SegmentZoneMap(segId: segId)
   for spec in bloomSpecs:
-    result.blooms.add(
-      FieldBloom(
-        field: spec.field,
-        filter: initBloomFor(spec.expectedItems, spec.fpRate),
-      )
-    )
+    let bf = initBloomFor(spec.expectedItems, spec.fpRate)
+    var replaced = false
+    for i in 0 ..< result.blooms.len:
+      if result.blooms[i].field == spec.field:
+        result.blooms[i].filter = bf
+        replaced = true
+        break
+    if not replaced:
+      result.blooms.add(FieldBloom(field: spec.field, filter: bf))
 
 proc addBloomField*(zm: var SegmentZoneMap, field: string, filter: BloomFilter) =
   ## Attaches or replaces the Bloom filter for `field` on `zm`.
@@ -212,10 +217,14 @@ proc observeRecord*(zm: var SegmentZoneMap) {.inline.} =
   inc zm.recordCount
 
 proc observeLoc*(zm: var SegmentZoneMap, loc: SegmentLoc) {.inline.} =
-  ## Records the byte extent of an appended `SegmentLoc` on `zm.segByteLen`.
+  ## Records the byte extent AND segment incarnation fingerprint of an appended
+  ## `SegmentLoc` on `zm.segByteLen` and `zm.segFingerprint` so even unsaved
+  ## in-memory zone maps detect same-size dropped-and-rewritten segments.
   let endByte = uint64(loc.offset) + uint64(SegRecordHeaderSize) + uint64(loc.len)
   if endByte > zm.segByteLen:
     zm.segByteLen = endByte
+  if loc.incarnation != 0'u64:
+    zm.segFingerprint = mixSegmentFingerprint(loc.incarnation, zm.segByteLen)
 
 proc stamp*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
   ## Records the current `.dat` byte size AND content fingerprint of `zm.segId` from `s`.
@@ -367,10 +376,9 @@ proc isMapStale(s: SegmentStore, zm: SegmentZoneMap): bool {.inline.} =
   let liveSize = s.segmentDataBytes(zm.segId)
   if zm.segByteLen != liveSize:
     return true
-  if zm.segFingerprint != 0'u64:
-    let liveFp = s.segmentFingerprint(zm.segId)
-    if zm.segFingerprint != liveFp:
-      return true
+  let liveFp = s.segmentFingerprint(zm.segId)
+  if liveFp != 0'u64 and zm.segFingerprint != liveFp:
+    return true
   false
 
 proc pruneSegments*(
@@ -585,6 +593,31 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
     return err(cowErr(cowCorrupt, "trailing garbage bytes in zone map payload"))
   ok(outMaps)
 
+proc validateZoneMaps(maps: openArray[SegmentZoneMap]): Result[void, CowError] =
+  var seenSegIds = initHashSet[uint64]()
+  for zm in maps:
+    if zm.segId in seenSegIds:
+      return err(cowErr(cowInvalidArg, "duplicate segment ID in zone maps: " & $zm.segId))
+    seenSegIds.incl(zm.segId)
+    if zm.hasIntRange and zm.minInt > zm.maxInt:
+      return err(cowErr(cowInvalidArg, "zone map int range has min > max for segment " & $zm.segId))
+    if zm.hasKeyRange and zm.minKey > zm.maxKey:
+      return err(cowErr(cowInvalidArg, "zone map key range has min > max for segment " & $zm.segId))
+    var seenFields = initHashSet[string]()
+    for fb in zm.blooms:
+      if fb.field in seenFields:
+        return err(cowErr(cowInvalidArg, "duplicate bloom field name `" & fb.field & "` in zone map"))
+      seenFields.incl(fb.field)
+      let nBits = fb.filter.numBits
+      if nBits < 64'u32 or nBits > uint32(MaxBloomBits) or (nBits and 7'u32) != 0'u32:
+        return err(cowErr(cowInvalidArg, "bloom filter bit count out of valid range for field `" & fb.field & "`"))
+      let k = fb.filter.hashCount
+      if k < 1'u8 or k > MaxBloomHashes:
+        return err(cowErr(cowInvalidArg, "bloom filter hashCount out of valid range (1..16) for field `" & fb.field & "`"))
+      if uint64(fb.filter.bits.len) * 8'u64 != uint64(nBits):
+        return err(cowErr(cowInvalidArg, "bloom filter bit length mismatch for field `" & fb.field & "`"))
+  ok()
+
 proc saveZoneMaps*(
     s: SegmentStore,
     maps: openArray[SegmentZoneMap],
@@ -592,10 +625,16 @@ proc saveZoneMaps*(
     sync = true,
 ): Result[void, CowError] =
   ## Atomically persists segment zone maps into `meta_<name>.meta` on `s`.
+  ## Validates all maps upfront (duplicate `segId`s, duplicate Bloom field
+  ## names, Bloom dimensions, and `min <= max` invariants) before writing so a
+  ## bad call never overwrites an existing valid manifest.
   ## For any map whose `segByteLen` and `segFingerprint` were not yet stamped,
   ## stamps the segment's current `.dat` byte length and content fingerprint;
   ## for maps that called `observeLoc`, preserves their observed `segByteLen`
   ## and stamps `segFingerprint` only when `segByteLen` matches the live size.
+  let vr = validateZoneMaps(maps)
+  if vr.isErr:
+    return vr
   var stamped = newSeqOfCap[SegmentZoneMap](maps.len)
   for zm in maps:
     var copyZm = zm
