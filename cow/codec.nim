@@ -360,6 +360,9 @@ proc initCodecArray[I, E](_: typedesc[array[I, E]]): array[I, E] {.inline, gcsaf
     for i in low(I) .. high(I):
       result[i] = initCodecVal[E]()
 
+proc initRefObjVal[T](): T {.inline, gcsafe.} =
+  new(T)[]
+
 proc initCodecVal[T](): T {.inline, gcsafe.} =
   when T is range:
     low(T)
@@ -376,11 +379,30 @@ proc initCodecVal[T](): T {.inline, gcsafe.} =
       initObjOrTupleExpr(T)
     elif sizeof(T) == 0:
       default(T)
+    elif compiles(default(T)):
+      # Preserves `m_type` RTTI for cross-module `object of RootObj` with private fields.
+      default(T)
+    elif T is RootObj:
+      # Preserves `m_type` RTTI even for cross-module `RootObj` combining private
+      # fields with `Opt`/`requiresInit` + non-zero `range` fields.
+      var res = initRefObjVal[T]()
+      for f in fields(res):
+        f = initCodecVal[typeof(f)]()
+      res
     else:
       var slot {.align: alignof(T).}: array[sizeof(T), byte]
-      move(cast[ptr T](addr slot[0])[])
+      var res = move(cast[ptr T](addr slot[0])[])
+      for f in fields(res):
+        f = initCodecVal[typeof(f)]()
+      res
   else:
     default(T)
+
+proc isZeroLenArray[E](_: typedesc[E]): bool {.compileTime.} =
+  when E is array:
+    len(E) == 0
+  else:
+    false
 
 proc minWireBytes[T](): int {.compileTime.}
 
@@ -642,7 +664,7 @@ proc encodeIntoResultImpl[T](
     if uint64(val.len) > uint64(high(uint32)):
       return err(cowErr(cowCodec, "codec: seq length exceeds uint32"))
     type ElemT = typeof(val[0])
-    when ElemT is array and sizeof(ElemT) == 0:
+    when isZeroLenArray(ElemT):
       {.error: "cow/codec does not support seq of zero-length arrays (`" & $T & "`)".}
     elif ElemT is byte and ElemT isnot range:
       if enforceBudget:
@@ -922,7 +944,7 @@ proc decodeFromImpl[T](
   elif T is seq:
     let nU32 = getLE32(src, pos).valueOr: return err(error)
     type ElemT = typeof(val[0])
-    when ElemT is array and sizeof(ElemT) == 0:
+    when isZeroLenArray(ElemT):
       {.error: "cow/codec does not support seq of zero-length arrays (`" & $T & "`)".}
     elif ElemT is byte and ElemT isnot range:
       var n: int
