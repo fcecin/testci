@@ -38,16 +38,10 @@ export results
 
 type
   CowHookPhase* {.pure.} = enum
-    ## Lifecycle or event phase reported to a mux `onError` handler.
+    ## Fallible lifecycle or event phase reported to a mux `onError` handler.
     Attach
     Write
     Append
-    Flush
-    Save
-    Sync
-    SealIndex
-    Drop
-    Crash
     Close
 
   HookId* = uint64
@@ -329,8 +323,24 @@ proc volMuxOnAttach(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, 
         recordVolSlotError(slot, ar.error)
         if not st.onError.isNil:
           st.onError(st.errorCtx, v, slot.id, slot.name.toString(), CowHookPhase.Attach, ar.error)
-        # Roll back every already-attached slot (including any dynamically added
-        # during an earlier slot's `onAttach`) in strict LIFO order.
+        if not slot.critical:
+          # Non-critical slot failed attach: detach & remove it without aborting openVolume.
+          var removedFromList = false
+          withLock st.lock:
+            slot.detached.store(true, moRelease)
+            for k in 0 ..< st.slots.len:
+              if st.slots[k] == slot:
+                for j in k ..< st.slots.len - 1:
+                  st.slots[j] = st.slots[j + 1]
+                dec st.slots.len
+                removedFromList = true
+                break
+          if removedFromList:
+            releaseVolSlot(slot)
+          continue
+        # Critical slot failed attach: roll back every already-attached slot
+        # (including any dynamically added during an earlier slot's `onAttach`)
+        # in strict LIFO order.
         withLock st.lock:
           st.closing = true
           let myOps = tlsCountHookRaw(st)
@@ -1022,6 +1032,21 @@ proc segMuxOnAttach(
         recordSegSlotError(slot, ar.error)
         if not st.onError.isNil:
           st.onError(st.errorCtx, s, slot.id, slot.name.toString(), CowHookPhase.Attach, ar.error)
+        if not slot.critical:
+          # Non-critical slot failed attach: detach & remove it without aborting openSegmentStore.
+          var removedFromList = false
+          withLock st.lock:
+            slot.detached.store(true, moRelease)
+            for k in 0 ..< st.slots.len:
+              if st.slots[k] == slot:
+                for j in k ..< st.slots.len - 1:
+                  st.slots[j] = st.slots[j + 1]
+                dec st.slots.len
+                removedFromList = true
+                break
+          if removedFromList:
+            releaseSegSlot(slot)
+          continue
         withLock st.lock:
           st.closing = true
           let myOps = tlsCountHookRaw(st)
@@ -1478,3 +1503,409 @@ proc chainSegmentHooks*(hooks: varargs[SegmentHooks]): SegmentHooks =
   for h in nonEmpty:
     discard mux.add(h)
   mux.toHooks()
+
+# =============================================================================
+# Built-in Synchronous Policy Profiles (Zero Threads, Zero Extra Dependencies)
+# =============================================================================
+
+func manualFlush*(): VolumeHooks {.inline.} =
+  ## Explicit / deterministic durability profile (the default when `hooks` is
+  ## omitted). Zero overhead, zero hidden I/O: the application controls exact
+  ## `flush()` / `save()` / `commit(flushNow = true)` boundaries and can run
+  ## bit-exact deterministic simulation (`crash()`).
+  default(VolumeHooks)
+
+proc wtSyncWrite(
+    _: pointer, v: Volume, ev: VolumeWriteEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  if ev.pendingOps > 0:
+    let fr = v.flush(sync = true)
+    if fr.isErr:
+      return err(fr.error)
+  ok()
+
+proc wtSyncClose(_: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  if v.tracksWal():
+    let fr = v.flush(sync = true)
+    if fr.isErr:
+      return err(fr.error)
+  ok()
+
+func writeThrough*(): VolumeHooks {.inline.} =
+  ## Strict zero-loss write-through durability profile (zero heap allocations,
+  ## zero threads). Every mutation or atomic `Collection[T]` batch flushes to
+  ## `wal.cow` with `fsync` (`sync = true`) before returning, propagating
+  ## `ENOSPC`/`EIO` directly to the caller.
+  ##
+  ## Pair with `walCompactor(...)` inside a `VolumeMux` (or `autoCompactWalBytes`
+  ## on `openVolume`) so `wal.cow` does not grow without bound.
+  ##
+  ## Consistency note: `onWrite` hooks run *after* the mutation has committed to
+  ## the live RAM B-tree; if `flush()` fails with `ENOSPC`/`EIO`, the mutation
+  ## stays buffered in RAM + `pendingOps` until space is freed or `crash()`/reopen
+  ## discards it. For true atomic rollback of RAM on disk failure, use
+  ## `vol.commit(batch, flushNow = true)` or `col.put(..., flushNow = true)`.
+  VolumeHooks(onWrite: wtSyncWrite, onClose: wtSyncClose)
+
+type
+  CoalescedFlushCtx = object
+    maxOps: int
+    maxBytes: int64
+    sync: bool
+    flushOnClose: bool
+
+proc coalescedOnWrite(
+    ctx: pointer, v: Volume, ev: VolumeWriteEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr CoalescedFlushCtx](ctx)
+  if ev.pendingOps <= 0:
+    return ok()
+  let hitOps = c.maxOps > 0 and ev.pendingOps >= c.maxOps
+  let hitBytes = c.maxBytes > 0'i64 and ev.pendingBytes >= c.maxBytes
+  if hitOps or hitBytes:
+    let fr = v.flush(sync = c.sync)
+    if fr.isErr:
+      return err(fr.error)
+  ok()
+
+proc coalescedOnClose(
+    ctx: pointer, v: Volume
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr CoalescedFlushCtx](ctx)
+  if c.flushOnClose and v.tracksWal():
+    let fr = v.flush(sync = c.sync)
+    if fr.isErr:
+      return err(fr.error)
+  ok()
+
+proc freeSimpleCtx(ctx: pointer) {.nimcall, gcsafe, raises: [].} =
+  cFree(ctx)
+
+proc coalescedFlush*(
+    maxOps = 64,
+    maxBytes: int64 = 64 * 1024,
+    sync = true,
+    flushOnClose = true,
+): VolumeHooks =
+  ## Count- and byte-bounded coalesced durability profile (zero threads,
+  ## **no wall-clock timer**).
+  ##
+  ## Buffers writes in RAM at memory speed, automatically sealing a CRC32 WAL
+  ## frame whenever `pendingOps >= maxOps` (if `maxOps > 0`) OR
+  ## `pendingBytes >= maxBytes` (if `maxBytes > 0`), and draining any trailing
+  ## ops cleanly on `closeChecked()` / `close()` when `flushOnClose = true`.
+  ##
+  ## Important: because this policy spawns zero background threads, it has **no
+  ## wall-clock time bound** — writes below the threshold remain in RAM until
+  ## another write trips the threshold, `v.flush()` is called explicitly, or
+  ## `closeChecked()` drains them. Pair with `walCompactor(...)` (or
+  ## `autoCompactWalBytes`) to bound WAL disk growth, and call `closeChecked()`
+  ## on graceful shutdown so drain errors are never silently discarded.
+  let c = cast[ptr CoalescedFlushCtx](cCalloc(1, sizeof(CoalescedFlushCtx)))
+  c.maxOps = max(0, maxOps)
+  c.maxBytes = max(0'i64, maxBytes)
+  c.sync = sync
+  c.flushOnClose = flushOnClose
+  VolumeHooks(
+    ctx: c,
+    onWrite: coalescedOnWrite,
+    onClose: coalescedOnClose,
+    onDestroy: freeSimpleCtx,
+  )
+
+type
+  WalCompactorErrorProc* = proc(
+    ctx: pointer, v: Volume, err: CowError
+  ) {.nimcall, gcsafe, raises: [].}
+
+  WalCompactorCtx = object
+    maxWalBytes: int64
+    ratio: int
+    compacting: Atomic[bool]
+    failedAtWalBytes: Atomic[int64]
+    onError: WalCompactorErrorProc
+    errorCtx: pointer
+    onErrorDestroy: MuxErrorDestroyProc
+
+proc walCompactorNeedsRun(c: ptr WalCompactorCtx, st: CowStats): bool {.inline, gcsafe.} =
+  var ratioFloor = 0'i64
+  if c.ratio > 0:
+    let r = uint64(c.ratio)
+    if st.liveBytes > uint64(high(int64)) div r:
+      ratioFloor = high(int64)
+    else:
+      ratioFloor = int64(st.liveBytes * r)
+  let threshold = max(c.maxWalBytes, ratioFloor)
+  if st.walBytes < threshold:
+    return false
+  let lastFail = c.failedAtWalBytes.load(moAcquire)
+  if lastFail > 0'i64:
+    let nextRetry =
+      if lastFail > high(int64) - c.maxWalBytes: high(int64)
+      else: lastFail + c.maxWalBytes
+    if st.walBytes < nextRetry:
+      return false
+  true
+
+proc walCompactorOnFlush(
+    ctx: pointer, v: Volume, ev: VolumeFlushEvent
+) {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr WalCompactorCtx](ctx)
+  if c.maxWalBytes <= 0'i64:
+    return
+  # Always check LIVE `v.stats().walBytes` (never stale `ev.walBytes`) so
+  # `vol.save()`'s pre-flush event and racing concurrent flushes never trigger
+  # a redundant second full snapshot!
+  let st = v.stats()
+  if not walCompactorNeedsRun(c, st):
+    return
+  # Prevent re-entrancy and concurrent thundering-herd snapshots across threads.
+  if c.compacting.exchange(true, moAcquireRelease):
+    return
+  defer:
+    c.compacting.store(false, moRelease)
+  let st2 = v.stats()
+  if not walCompactorNeedsRun(c, st2):
+    return
+  let sr = v.save()
+  if sr.isOk:
+    c.failedAtWalBytes.store(0'i64, moRelease)
+  else:
+    c.failedAtWalBytes.store(max(1'i64, st2.walBytes), moRelease)
+    if not c.onError.isNil:
+      c.onError(c.errorCtx, v, sr.error)
+
+proc walCompactorOnSave(
+    ctx: pointer, v: Volume, ev: VolumeSaveEvent
+) {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr WalCompactorCtx](ctx)
+  c.failedAtWalBytes.store(0'i64, moRelease)
+
+proc walCompactorDestroy(ctx: pointer) {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr WalCompactorCtx](ctx)
+  let d = c.onErrorDestroy
+  let ec = c.errorCtx
+  cFree(c)
+  if not d.isNil:
+    d(ec)
+
+proc walCompactor*(
+    maxWalBytes: int64 = 4 * 1024 * 1024,
+    ratio = 2,
+    onError: WalCompactorErrorProc = nil,
+    errorCtx: pointer = nil,
+    onErrorDestroy: MuxErrorDestroyProc = nil,
+): VolumeHooks =
+  ## Priority-composable, re-entrancy-safe WAL compaction policy (runs on `onFlush`).
+  ## Calls `v.save()` whenever `walBytes >= max(maxWalBytes, liveBytes * ratio)`
+  ## (default `ratio = 2` avoids compacting a large live volume on tiny WAL growth;
+  ## pass `ratio = 0` to enforce a strict `maxWalBytes` trigger).
+  ##
+  ## Failure handling: because `onFlush` returns `void`, `VolumeMux`'s `onError`
+  ## does not observe `save()` failures here — always supply `onError` in
+  ## production so `ENOSPC`/`EIO` triggers alerting. After a failed `save()`,
+  ## `walCompactor` backs off until `wal.cow` grows by another `maxWalBytes` (or
+  ## an explicit `save()` succeeds) to avoid retry storms under disk pressure.
+  ##
+  ## Do not enable `openVolume(autoCompactWalBytes = ...)` at the same time.
+  ## Mounting `walCompactor` at `priority = +10` runs compaction AFTER
+  ## lower-priority (`-10`) WAL shippers within the same `onFlush` dispatch; under
+  ## concurrent multi-thread flushes or explicit `vol.save()`, shippers should
+  ## still handle `cowSeqGap` via `exportSnapshot` / `applySnapshot`.
+  let c = cast[ptr WalCompactorCtx](cCalloc(1, sizeof(WalCompactorCtx)))
+  c.maxWalBytes = max(0'i64, maxWalBytes)
+  c.ratio = max(0, ratio)
+  c.onError = onError
+  c.errorCtx = errorCtx
+  c.onErrorDestroy = onErrorDestroy
+  VolumeHooks(
+    ctx: c,
+    onFlush: walCompactorOnFlush,
+    onSave: walCompactorOnSave,
+    onDestroy: walCompactorDestroy,
+  )
+
+type
+  RetentionBudgetCtx = object
+    maxBytes: uint64
+    syncDir: bool
+    reaping: Atomic[bool]
+
+proc retentionOnAppend(
+    ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr RetentionBudgetCtx](ctx)
+  if c.maxBytes == 0'u64 or ev.totalBytes <= c.maxBytes:
+    return ok()
+  # Serialize concurrent reapers so parallel appenders don't redundantly walk
+  # the directory and race on dropping the same oldest segment.
+  if c.reaping.exchange(true, moAcquireRelease):
+    return ok()
+  defer:
+    c.reaping.store(false, moRelease)
+  let segs = s.listSegments()
+  for id in segs:
+    if id >= ev.segId:
+      break
+    if s.totalBytes() <= c.maxBytes:
+      break
+    let dr = s.dropSegment(id, syncDir = c.syncDir)
+    if dr.isErr:
+      return dr
+  ok()
+
+proc retentionBudget*(maxBytes: uint64, syncDir = false): SegmentHooks =
+  ## Soft post-append disk-budget retention policy for `SegmentStore` (zero threads).
+  ## Whenever `totalBytes() > maxBytes` after an append (where `totalBytes()`
+  ## tracks `.dat` + `.idx` files, excluding `.meta` and `.lock`), drops the oldest
+  ## non-active segments in ascending `segId` order (`O(1)` file unlink).
+  ##
+  ## Operational notes:
+  ## * **Soft budget:** runs *after* append and never drops `ev.segId` (the active
+  ##   segment currently being appended to), so transient disk usage can reach up
+  ##   to `maxBytes + activeSegmentSize`. Rotate to new ascending `segId`s
+  ##   periodically (e.g. every 32 MiB) and avoid concurrent appends to multiple
+  ##   active `segId`s under `retentionBudget`.
+  ## * Store-aware `pruneSegments(store, maps, q)` automatically skips dropped
+  ##   segments; prune and re-save persisted `ZoneMap`s periodically on `onDrop`
+  ##   so metadata does not accumulate dead segment entries.
+  let c = cast[ptr RetentionBudgetCtx](cCalloc(1, sizeof(RetentionBudgetCtx)))
+  c.maxBytes = maxBytes
+  c.syncDir = syncDir
+  SegmentHooks(
+    ctx: c,
+    onAppend: retentionOnAppend,
+    onDestroy: freeSimpleCtx,
+  )
+
+type
+  SyncOnRotateCtx = object
+    lock: Lock
+    dirtySegs: CVec[uint64]
+    syncOnClose: bool
+
+proc addDirtySegLocked(c: ptr SyncOnRotateCtx, segId: uint64) {.inline, gcsafe.} =
+  for i in 0 ..< c.dirtySegs.len:
+    if c.dirtySegs[i] == segId:
+      return
+  c.dirtySegs.add(segId)
+
+proc removeDirtySegLocked(c: ptr SyncOnRotateCtx, segId: uint64) {.inline, gcsafe.} =
+  for i in 0 ..< c.dirtySegs.len:
+    if c.dirtySegs[i] == segId:
+      c.dirtySegs[i] = c.dirtySegs[c.dirtySegs.len - 1]
+      dec c.dirtySegs.len
+      return
+
+proc syncOnRotateOnAppend(
+    ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr SyncOnRotateCtx](ctx)
+  var toSync: CVec[uint64]
+  defer:
+    toSync.freeVec()
+  withLock c.lock:
+    if ev.synced:
+      removeDirtySegLocked(c, ev.segId)
+    else:
+      addDirtySegLocked(c, ev.segId)
+    for i in 0 ..< c.dirtySegs.len:
+      if c.dirtySegs[i] != ev.segId:
+        toSync.add(c.dirtySegs[i])
+  # Sync outside lock; only remove from `dirtySegs` AFTER `syncSegment` succeeds
+  # (so a transient `EIO` is never forgotten and will be retried on future rotations/close).
+  var firstErr: CowError
+  var hadErr = false
+  for i in 0 ..< toSync.len:
+    let sr = s.syncSegment(toSync[i])
+    if sr.isOk:
+      withLock c.lock:
+        removeDirtySegLocked(c, toSync[i])
+    elif not hadErr:
+      firstErr = sr.error
+      hadErr = true
+  if hadErr:
+    return err(firstErr)
+  ok()
+
+proc syncOnRotateOnSync(
+    ctx: pointer, s: SegmentStore, segId: uint64
+) {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr SyncOnRotateCtx](ctx)
+  withLock c.lock:
+    removeDirtySegLocked(c, segId)
+
+proc syncOnRotateOnSealIndex(
+    ctx: pointer, s: SegmentStore, segId: uint64, indexBytes: uint64
+) {.nimcall, gcsafe, raises: [].} =
+  # `sealIndex` fsyncs `.dat` before atomically renaming `.idx`, so `segId` is
+  # already durable and needs no redundant `syncSegment` on rotation/close.
+  let c = cast[ptr SyncOnRotateCtx](ctx)
+  withLock c.lock:
+    removeDirtySegLocked(c, segId)
+
+proc syncOnRotateOnDrop(
+    ctx: pointer, s: SegmentStore, segId: uint64, totalBytes: uint64
+) {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr SyncOnRotateCtx](ctx)
+  withLock c.lock:
+    removeDirtySegLocked(c, segId)
+
+proc syncOnRotateOnClose(
+    ctx: pointer, s: SegmentStore
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr SyncOnRotateCtx](ctx)
+  if not c.syncOnClose:
+    return ok()
+  var toSync: CVec[uint64]
+  defer:
+    toSync.freeVec()
+  withLock c.lock:
+    for i in 0 ..< c.dirtySegs.len:
+      toSync.add(c.dirtySegs[i])
+  var firstErr: CowError
+  var hadErr = false
+  for i in 0 ..< toSync.len:
+    let sr = s.syncSegment(toSync[i])
+    if sr.isOk:
+      withLock c.lock:
+        removeDirtySegLocked(c, toSync[i])
+    elif not hadErr:
+      firstErr = sr.error
+      hadErr = true
+  if hadErr:
+    return err(firstErr)
+  ok()
+
+proc syncOnRotateDestroy(ctx: pointer) {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr SyncOnRotateCtx](ctx)
+  withLock c.lock:
+    c.dirtySegs.freeVec()
+  deinitLock(c.lock)
+  cFree(c)
+
+proc syncOnRotate*(syncOnClose = true): SegmentHooks =
+  ## Buffered cold-archive durability policy for `SegmentStore` (zero threads).
+  ## Lets `append(..., sync = false)` run at OS page-cache speed, automatically
+  ## calling `syncSegment(prevSegId)` whenever ingestion rotates to a new
+  ## segment ID (including `segId == 0`, preserving failed segments for retry
+  ## on `EIO`) and syncing remaining dirty segments on `closeChecked()` / `close()`
+  ## when `syncOnClose = true`.
+  ##
+  ## Crash loss window: because this policy has no wall-clock timer, an abrupt
+  ## power cut or `SIGKILL` before rotation or `closeChecked()` can lose up to
+  ## the current unsynced active segment (all previously rotated segments are
+  ## already `fsync`ed). Call `s.syncSegment(activeSegId)` periodically if you
+  ## need a bounded wall-clock crash window on the active segment.
+  let c = cast[ptr SyncOnRotateCtx](cCalloc(1, sizeof(SyncOnRotateCtx)))
+  initLock(c.lock)
+  c.syncOnClose = syncOnClose
+  SegmentHooks(
+    ctx: c,
+    onAppend: syncOnRotateOnAppend,
+    onSync: syncOnRotateOnSync,
+    onSealIndex: syncOnRotateOnSealIndex,
+    onDrop: syncOnRotateOnDrop,
+    onClose: syncOnRotateOnClose,
+    onDestroy: syncOnRotateDestroy,
+  )
