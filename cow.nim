@@ -16,9 +16,9 @@
 ## zero-SQL secondary-index `Collection` + ZigZag intersection, and cold
 ## `SegmentStore` + `ZoneMap` Bloom pruning.
 
-import ./cow/[crc32, types, btree, keyenc, codec, volume, index, segments, zonemap]
+import ./cow/[crc32, types, btree, keyenc, codec, volume, index, segments, zonemap, hooks]
 
-export crc32, types, keyenc, codec, index, segments, zonemap
+export crc32, types, keyenc, codec, index, segments, zonemap, hooks
 export volume except getOrCreateNsLock
 export btree except BTreeOrder, BTreeNodeObj, BTreeNode, BTreeValHook,
   retainNode, releaseNode, releaseNodeCow, clearCow, putCow, delCow,
