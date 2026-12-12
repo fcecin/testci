@@ -322,17 +322,19 @@ proc osWriteAll*(f: OsFile, data: openArray[byte]): Result[void, CowError] =
   else:
     err(cowErr(cowIo, "unsupported platform"))
 
-proc osPreadExact*(
+proc osPreadUpTo*(
     f: OsFile, dst: ptr byte, length: int, offset: int64
-): Result[void, CowError] =
-  ## Reads exactly `length` bytes starting at `offset` (retrying `EINTR` and
-  ## short reads; returns `cowIo` on unexpected EOF or error).
+): Result[int, CowError] =
+  ## Reads up to `length` bytes starting at `offset` (retrying `EINTR` and short
+  ## reads until either `length` bytes are read or EOF is reached). Returns
+  ## `ok(bytesRead)` where `bytesRead < length` strictly indicates EOF (never an
+  ## OS I/O error), and returns `err(CowError)` strictly on OS read errors.
   if not f.open:
     return err(cowErr(cowClosed, "file handle is closed"))
   if length < 0 or offset < 0:
     return err(cowErr(cowInvalidArg, "invalid pread range"))
   if length == 0:
-    return ok()
+    return ok(0)
   when defined(posix):
     let dstArr = cast[ptr UncheckedArray[byte]](dst)
     var got = 0
@@ -341,14 +343,15 @@ proc osPreadExact*(
       if n > 0:
         got += int(n)
       elif n == 0:
-        return err(cowErr(cowIo, "unexpected EOF during pread"))
+        break
       else:
         let e = errno
         if e == EINTR:
           continue
         return err(cowErr(errnoToKind(e), "pread failed (errno=" & $e & ")"))
-    ok()
+    ok(got)
   elif defined(windows):
+    const WinErrorHandleEof = 38'u32
     let dstArr = cast[ptr UncheckedArray[byte]](dst)
     var got = 0
     while got < length:
@@ -361,13 +364,27 @@ proc osPreadExact*(
       var didRead = 0'u32
       if winReadFile(f.handle, addr dstArr[got], chunk, addr didRead, addr ov) == 0:
         let e = winGetLastError()
+        if e == WinErrorHandleEof:
+          break
         return err(cowErr(winErrToKind(e), "ReadFile failed (winerr=" & $e & ")"))
       if didRead == 0'u32:
-        return err(cowErr(cowIo, "unexpected EOF during ReadFile"))
+        break
       got += int(didRead)
-    ok()
+    ok(got)
   else:
     err(cowErr(cowIo, "unsupported platform"))
+
+proc osPreadExact*(
+    f: OsFile, dst: ptr byte, length: int, offset: int64
+): Result[void, CowError] =
+  ## Reads exactly `length` bytes starting at `offset` (retrying `EINTR` and
+  ## short reads; returns `cowIo` on unexpected EOF or error).
+  let r = osPreadUpTo(f, dst, length, offset)
+  if r.isErr:
+    return err(r.error)
+  if r.value < length:
+    return err(cowErr(cowIo, "unexpected EOF during pread"))
+  ok()
 
 proc osReadExact*(f: OsFile, dst: ptr byte, length: int): Result[void, CowError] =
   ## Sequentially reads exactly `length` bytes from `f`'s current offset.
