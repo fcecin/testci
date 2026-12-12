@@ -787,12 +787,19 @@ proc recoverFromBuffersLocked(
     if truncated:
       let w = truncateWalLocked(st, walPath(st.dir.toString()), int64(outValidWalLen), sync = true)
       if w.isErr:
+        # If truncation shrank WAL below `st.durableFrameSeq` and trailing `osSync`
+        # failed before `swapInStateLocked`, poison the WAL so a subsequent `flush()`
+        # cannot write a permanent sequence gap against the stale `durableFrameSeq`.
+        if builtSeq != st.durableFrameSeq:
+          st.walPoisoned = true
         nextEntries.clear()
         nextArena.destroyArena()
         return err(w.error)
     elif snapSeq > 0'u64 and decodedWal.frames.len == 0 and walBuf.len > 0:
       let w = truncateWalToZeroLocked(st, walPath(st.dir.toString()), sync = true)
       if w.isErr:
+        if builtSeq != st.durableFrameSeq:
+          st.walPoisoned = true
         nextEntries.clear()
         nextArena.destroyArena()
         return err(w.error)
@@ -2456,6 +2463,15 @@ proc volErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises:
   ## combines `Opt` with non-zero `range` fields.
   result.eResultPrivate = e
 
+proc podFromSlot[T](src: ptr byte): T {.inline, gcsafe, raises: [].} =
+  ## Copies POD bytes into `result` safely for both fixed-size arrays / `distinct`
+  ## arrays (avoiding Nim 2.4.x C array-assignment codegen errors on closure-captured
+  ## byte buffers) and `{.requiresInit.}` / `Opt`+`range` structs.
+  when T is array or (T is distinct and distinctBase(T) is array):
+    copyMem(addr result, src, sizeof(T))
+  else:
+    result = cast[ptr T](src)[]
+
 proc readVal*[T](v: Volume, h: BlockRef): Result[T, CowError] =
   ## Reads a POD value (`supportsCopyMem(T)`) directly from `h` with zero
   ## intermediate heap allocation.
@@ -2487,7 +2503,7 @@ proc readVal*[T](v: Volume, h: BlockRef): Result[T, CowError] =
     )
     if r.isErr:
       return volErrResult[T](r.error)
-    ok(cast[ptr T](addr slot[0])[])
+    ok(podFromSlot[T](addr slot[0]))
 
 # Handle-only convenience reads (auto-resolve `h.volId` across OS threads!)
 
