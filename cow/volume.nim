@@ -414,7 +414,10 @@ proc appendWalFrameDiskLocked(
   let dirStr = st.dir.toString()
   let path = walPath(dirStr)
   if not st.walFile.open:
-    let existed = fileExists(path)
+    let exRes = fileExistsStrict(path)
+    if exRes.isErr:
+      return err(exRes.error)
+    let existed = exRes.value
     let fRes = openOsFile(path, omAppendCreate)
     if fRes.isErr:
       return err(fRes.error)
@@ -769,13 +772,21 @@ proc recoverFromBuffersLocked(
   )
   ok((st.durableFrameSeq, truncated))
 
+proc flushLocked(
+    st: ptr VolumeState, sync: bool, allowAutoCompact = true
+): Result[uint64, CowError] {.gcsafe.}
+
 proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] {.gcsafe.} =
-  ## Atomically writes a deduplicated snapshot (`tmp -> fsync -> rename`) and
-  ## advances durable RAM sequence immediately upon successful rename (BEFORE
-  ## `fsyncDir` and WAL truncate) so neither a pre-rename ENOSPC nor a
-  ## post-rename `fsyncDir` error can ever cause sequence collision or data loss.
+  ## Atomically writes a deduplicated snapshot (`tmp -> fsync -> rename -> fsyncDir -> truncate WAL`).
+  ## On directory volumes with pending ops (when WAL is not poisoned), flushes pending
+  ## ops to `wal.cow` FIRST so even if `fsyncDir` fails and a subsequent power loss loses
+  ## the snapshot rename, the WAL never has a sequence gap.
   if st.pendingOpCount > 0 and st.durableFrameSeq >= high(uint64) - 1'u64:
     return err(cowErr(cowFull, "WAL sequence space exhausted"))
+  if st.dir.len > 0 and st.trackWal and st.pendingOpCount > 0 and not st.walPoisoned:
+    let fr = flushLocked(st, sync = true, allowAutoCompact = false)
+    if fr.isErr:
+      return err(fr.error)
   let targetSeq =
     if st.pendingOpCount > 0: st.durableFrameSeq + 1'u64
     else: st.durableFrameSeq
@@ -813,24 +824,26 @@ proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] {.gcsafe.} =
     if rn.isErr:
       return err(rn.error)
     # 2. Rename succeeded: snapshot.cow is live at targetSeq on disk! Advance RAM
-    #    sequence & clear pendingOps IMMEDIATELY before fsyncDir so a dir-fsync
-    #    EIO can never make the next flush() reuse targetSeq!
+    #    sequence & clear pendingOps IMMEDIATELY before fsyncDir, and mark
+    #    walDirSynced = false so any later sync flush re-syncs the directory if
+    #    fsyncDir fails here.
     st.durableFrameSeq = targetSeq
     st.walBaseSeq = targetSeq
     st.pendingOpBuf.clear()
     st.pendingOpCount = 0
     st.snapSize = int64(encoded.len)
+    st.walDirSynced = false
     let dr = fsyncDir(dirStr)
     if dr.isErr:
       return err(dr.error)
-    # 3. Now truncate wal.cow to 0 (if this fails, snapshot is STILL valid and
-    #    stale WAL frames <= targetSeq are ignored safely on reopen!).
+    # 3. Now truncate wal.cow to 0 (ignoring cowNotFound only; propagating EIO).
     closeWalHandleLocked(st)
     let wp = walPath(dirStr)
-    if fileExists(wp):
-      let tw = truncateFileInPlace(wp, 0'i64, sync = true)
-      if tw.isErr:
+    let tw = truncateFileInPlace(wp, 0'i64, sync = true)
+    if tw.isErr:
+      if tw.error.kind != cowNotFound:
         return err(tw.error)
+    else:
       st.walDirSynced = true
     st.walSize = 0'i64
     st.walPoisoned = false
@@ -858,7 +871,9 @@ proc shouldAutoCompactLocked(st: ptr VolumeState): bool {.inline, gcsafe.} =
   let threshold = max(int64(st.autoCompactWalBytes), ratioFloor)
   st.walSize >= threshold
 
-proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, CowError] {.gcsafe.} =
+proc flushLocked(
+    st: ptr VolumeState, sync: bool, allowAutoCompact = true
+): Result[uint64, CowError] {.gcsafe.} =
   if not st.trackWal:
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
   if st.pendingOpCount == 0:
@@ -882,7 +897,7 @@ proc flushLocked(st: ptr VolumeState, sync: bool): Result[uint64, CowError] {.gc
   st.durableFrameSeq = nextSeq
   st.pendingOpBuf.clear()
   st.pendingOpCount = 0
-  if shouldAutoCompactLocked(st):
+  if allowAutoCompact and shouldAutoCompactLocked(st):
     # Frame is already durable; best-effort auto-compaction failure must not
     # falsely report that the durable flush failed.
     discard saveLocked(st)
@@ -1038,7 +1053,9 @@ proc openVolume*(
   raw.allowTruncateCorruptMidWal = allowTruncateCorruptMidWal
   raw.arena = initArena(0'u32, maxBytes = maxBytes)
   raw.entries = initBTree[string, LiveEntry]()
-  raw.handleRefs.store(1, moRelaxed)
+  # Keep handleRefs = 0 until file reads and WAL recovery succeed so `volumeById`
+  # can never hand out a handle to a half-opened or failing volume!
+  raw.handleRefs.store(0, moRelaxed)
   initLock(raw.lock)
   discard allocAndRegisterVolume(raw)
 
@@ -1068,6 +1085,7 @@ proc openVolume*(
       destroyState(raw)
       return err(recErr)
 
+  raw.handleRefs.store(1, moRelease)
   ok(Volume(raw: raw))
 
 proc close*(v: Volume, flushFirst: bool): Result[void, CowError] {.discardable.} =
@@ -2612,6 +2630,8 @@ proc applySnapshot*(
       let dirStr = v.raw.dir.toString()
       let tmpP = snapTmpPath(dirStr)
       let finalP = snapPath(dirStr)
+      let wp = walPath(dirStr)
+      let isRollback = decSnap.lastFrameSeq < v.raw.durableFrameSeq
       # 2. Write & fsync snapshot.cow.tmp first (always fsync before rename!).
       let wt = writeAllBytes(tmpP, raw, sync = true)
       if wt.isErr:
@@ -2619,33 +2639,73 @@ proc applySnapshot*(
         nextEntries.clear()
         nextArena.destroyArena()
         return err(wt.error)
-      # 3. Truncate & fsync wal.cow BEFORE renaming snapshot.cow so a crash
-      #    between WAL truncate and rename leaves old snapshot + empty WAL
-      #    (a valid prior state), NEVER new snapshot + old higher-seq WAL!
-      closeWalHandleLocked(v.raw)
-      let wp = walPath(dirStr)
-      if fileExists(wp):
+
+      if not isRollback:
+        # Forward install (`builtSeq >= durableFrameSeq`): rename snapshot FIRST
+        # and truncate WAL AFTER so a rename failure or kill never drops
+        # acknowledged WAL frames (reopen safely ignores stale frames <= builtSeq).
+        let rn = renameFileAtomic(tmpP, finalP)
+        if rn.isErr:
+          nextEntries.clear()
+          nextArena.destroyArena()
+          return err(rn.error)
+        swapInStateLocked(
+          v.raw, nextArena, nextEntries, builtSeq, builtSeq, int64(raw.len), 0'i64
+        )
+        v.raw.walDirSynced = false
+        if sync:
+          let dr = fsyncDir(dirStr)
+          if dr.isErr:
+            return err(dr.error)
+        closeWalHandleLocked(v.raw)
         let tw = truncateFileInPlace(wp, 0'i64, sync = true)
-        if tw.isErr:
+        if tw.isErr and tw.error.kind != cowNotFound:
+          return err(tw.error)
+        if tw.isOk and sync:
+          v.raw.walDirSynced = true
+      else:
+        # Rollback install (`builtSeq < durableFrameSeq`): truncate & fsync WAL
+        # BEFORE renaming snapshot so a crash can never mix the lower-seq snapshot
+        # with older higher-seq WAL frames. If sync or rename fails after WAL
+        # truncation, repair disk back to the live state via `saveLocked`.
+        closeWalHandleLocked(v.raw)
+        let tw = truncateFileInPlace(wp, 0'i64, sync = true)
+        if tw.isErr and tw.error.kind != cowNotFound:
           discard unlinkFileSafe(tmpP, syncDir = false)
           nextEntries.clear()
           nextArena.destroyArena()
+          let rep = saveLocked(v.raw)
+          if rep.isErr:
+            v.raw.walPoisoned = true
+            return err(
+              cowErr(
+                tw.error.kind,
+                $tw.error & " (WAL truncated during rollback repair failure; reopen volume to recover)",
+              )
+            )
           return err(tw.error)
-      # 4. Atomically rename snapshot.cow.tmp -> snapshot.cow.
-      let rn = renameFileAtomic(tmpP, finalP)
-      if rn.isErr:
-        nextEntries.clear()
-        nextArena.destroyArena()
-        return err(rn.error)
-      # 5. Rename succeeded: immediately swap RAM state to match disk!
-      swapInStateLocked(
-        v.raw, nextArena, nextEntries, builtSeq, builtSeq, int64(raw.len), 0'i64
-      )
-      v.raw.walDirSynced = false
-      if sync:
-        let dr = fsyncDir(dirStr)
-        if dr.isErr:
-          return err(dr.error)
+        let rn = renameFileAtomic(tmpP, finalP)
+        if rn.isErr:
+          nextEntries.clear()
+          nextArena.destroyArena()
+          let rep = saveLocked(v.raw)
+          if rep.isErr:
+            v.raw.walPoisoned = true
+            return err(
+              cowErr(
+                rn.error.kind,
+                $rn.error & " (WAL truncated during rollback repair failure; reopen volume to recover)",
+              )
+            )
+          return err(rn.error)
+        swapInStateLocked(
+          v.raw, nextArena, nextEntries, builtSeq, builtSeq, int64(raw.len), 0'i64
+        )
+        v.raw.walDirSynced = false
+        if sync:
+          let dr = fsyncDir(dirStr)
+          if dr.isErr:
+            return err(dr.error)
     else:
       v.raw.ramSnap.clear()
       v.raw.ramSnap.addBytes(raw)
