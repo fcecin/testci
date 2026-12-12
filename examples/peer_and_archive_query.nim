@@ -48,68 +48,87 @@ proc makePeerIndexes(regionIdxVersion: uint32 = 1'u32): seq[IndexDef[PeerInfo]] 
     ),
   ]
 
+proc onCompactError(ctx: pointer, v: Volume, err: CowError) {.nimcall, gcsafe, raises: [].} =
+  # Production services should log/alert here (onFlush returns void, so
+  # VolumeMux.onError does not observe walCompactor save() failures).
+  discard
+
 proc main() =
   let baseDir = getTempDir() / ("cow_example_" & $getCurrentProcessId())
   if dirExists(baseDir): removeDir(baseDir)
   defer:
     if dirExists(baseDir): removeDir(baseDir)
 
-  # Open persistent Volume for hot state
-  let vol = openVolume(dir = baseDir / "peers", createDir = true).get()
-  defer: vol.close()
-
-  # Zero manual encode/decode procs: openCollection uses cow/codec automatically!
-  let peers = openCollection[PeerInfo](
-    vol,
-    namespace = "peers",
-    indexes = makePeerIndexes(regionIdxVersion = 1'u32),
+  # Open persistent Volume with coalesced WAL durability + automatic compaction
+  let volMux = newVolumeMux()
+  discard volMux.add(coalescedFlush(maxOps = 64, maxBytes = 64 * 1024), name = "flusher", priority = 0).get()
+  discard volMux.add(
+    walCompactor(maxWalBytes = 256 * 1024, onError = onCompactError),
+    name = "compactor",
+    priority = 10,
   ).get()
+  let vol = openVolume(dir = baseDir / "peers", createDir = true, hooks = volMux.toHooks()).get()
+  var volClosed = false
+  defer:
+    if not volClosed: vol.close()
 
-  # Populate peers atomically (primary + all 3 secondary indexes commit together!)
-  for i in 0 ..< 300:
-    let pk = fmt"peer-{i:04d}"
-    let reg = if (i mod 3) == 0: "eu" elif (i mod 3) == 1: "us" else: "ap"
-    let online = (i mod 2) == 0
-    var protos = @["/mesh/relay/2"]
-    if i mod 5 == 0: protos.add("/mesh/store/3")
-    if i mod 15 == 0: protos.add("/mesh/filter/2")
-    peers.put(
-      pk,
-      PeerInfo(region: reg, latencyMs: int64(15 + (i * 7) mod 250), online: online, protocols: protos),
+  # Default openCollection uses positional cow/codec (zero boilerplate for demos;
+  # for long-lived production schemas, pass a versioned custom encode/decode pair!).
+  var rebuilt = 0
+  block v1Collection:
+    let peers = openCollection[PeerInfo](
+      vol,
+      namespace = "peers",
+      indexes = makePeerIndexes(regionIdxVersion = 1'u32),
     ).get()
-  discard vol.flush(sync = true).get()
 
-  # Query A: Top 3 lowest-latency EU peers via composite prefix scan!
-  let fastestEu = peers.queryPrefix("by_region_latency", encodeString("eu"), limit = 3).get()
-  doAssert fastestEu.len == 3
-  echo fmt"[Composite index] Fastest EU peer: {fastestEu[0].pk} ({fastestEu[0].val.latencyMs}ms)"
+    # Populate peers atomically (primary + all 3 secondary indexes commit together!)
+    for i in 0 ..< 300:
+      let pk = fmt"peer-{i:04d}"
+      let reg = if (i mod 3) == 0: "eu" elif (i mod 3) == 1: "us" else: "ap"
+      let online = (i mod 2) == 0
+      var protos = @["/mesh/relay/2"]
+      if i mod 5 == 0: protos.add("/mesh/store/3")
+      if i mod 15 == 0: protos.add("/mesh/filter/2")
+      peers.put(
+        pk,
+        PeerInfo(region: reg, latencyMs: int64(15 + (i * 7) mod 250), online: online, protocols: protos),
+      ).get()
+    discard vol.flush(sync = true).get()
 
-  # Query B: ZigZag intersection — online peers supporting BOTH store AND filter, < 120ms!
-  let match = peers.intersect(
-    @[
-      eqTerm("by_online", "1"),
-      eqTerm("by_protocol", "/mesh/store/3"),
-      eqTerm("by_protocol", "/mesh/filter/2"),
-    ],
-    filter = proc(_: string, p: PeerInfo): bool {.gcsafe, raises: [].} =
-      p.latencyMs < 120,
-  ).get()
-  doAssert match.items.len > 0
-  echo fmt"[ZigZag intersect] matched={match.items.len} (seeks={match.stats.seeks}, steps={match.stats.steps})"
+    # Query A: Top 3 lowest-latency EU peers via composite prefix scan!
+    let fastestEu = peers.queryPrefix("by_region_latency", encodeString("eu"), limit = 3).get()
+    doAssert fastestEu.len == 3
+    echo fmt"[Composite index] Fastest EU peer: {fastestEu[0].pk} ({fastestEu[0].val.latencyMs}ms)"
 
-  # Query C: Lock-free MVCC VolumeCursor streaming over the primary namespace!
-  let cur = vol.openPrefixCursor(encodeString("peers") & "d\x00").get()
-  var streamedCount = 0
-  while cur.valid():
-    inc streamedCount
-    discard cur.next()
-  cur.close()
-  doAssert streamedCount == 300
-  echo fmt"[MVCC VolumeCursor] streamed {streamedCount} primary records lock-free"
+    # Query B: ZigZag intersection — online peers supporting BOTH store AND filter, < 120ms!
+    let match = peers.intersect(
+      @[
+        eqTerm("by_online", "1"),
+        eqTerm("by_protocol", "/mesh/store/3"),
+        eqTerm("by_protocol", "/mesh/filter/2"),
+      ],
+      filter = proc(_: string, p: PeerInfo): bool {.gcsafe, raises: [].} =
+        p.latencyMs < 120,
+    ).get()
+    doAssert match.items.len > 0
+    echo fmt"[ZigZag intersect] matched={match.items.len} (seeks={match.stats.seeks}, steps={match.stats.steps})"
 
-  # Maintenance: crash-atomic online rebuildIndex + versioned autoSyncIndexes + forceDelete!
-  let rebuilt = peers.rebuildIndex("by_online", flushNow = true).get()
-  doAssert rebuilt == 150
+    # Query C: Lock-free MVCC VolumeCursor key iteration over the primary collection!
+    let cur = peers.openPrimaryCursor().get()
+    var streamedCount = 0
+    while cur.valid():
+      inc streamedCount
+      discard cur.next()
+    cur.close()
+    doAssert streamedCount == 300
+    echo fmt"[MVCC VolumeCursor] streamed {streamedCount} primary keys lock-free"
+
+    # Maintenance: crash-atomic online rebuildIndex before closing v1 handle
+    rebuilt = peers.rebuildIndex("by_online", flushNow = true).get()
+    doAssert rebuilt == 150
+
+  # Migrate v1 -> v2 after the v1 Collection handle is out of scope!
   let migrated = openCollection[PeerInfo](
     vol,
     namespace = "peers",
@@ -121,10 +140,17 @@ proc main() =
   echo fmt"[Index maintenance] rebuilt={rebuilt}, migrated v1->v2, remaining={migrated.count().get()}"
 
   # --- 2. Cold immutable segment archive with Zone Maps + Bloom pruning ------
-  let segs = openSegmentStore(dir = baseDir / "archive", createDir = true).get()
-  defer: segs.close()
+  let segs = openSegmentStore(
+    dir = baseDir / "archive",
+    createDir = true,
+    hooks = syncOnRotate(syncOnClose = true),
+  ).get()
+  var segsClosed = false
+  defer:
+    if not segsClosed: segs.close()
 
   var maps: seq[SegmentZoneMap]
+  var emptyIdx: array[0, byte]
   for segId in 1'u64 .. 40'u64:
     var zm = initZoneMap(segId, @[(field: "topic", expectedItems: 25, fpRate: 0.01)])
     for j in 0 ..< 25:
@@ -136,7 +162,13 @@ proc main() =
       zm.observeInt(ts)
       zm.observeField("topic", topic)
     maps.add(zm)
+    # Seal rotated segments once closed (even with an empty index body when
+    # querying via ZoneMaps) so openSegmentStore() never CRC-scans cold history!
+    if segId < 40'u64:
+      segs.sealIndex(segId, emptyIdx).get()
 
+  # Sync final active segment BEFORE persisting ZoneMap metadata!
+  segs.syncSegment(40'u64).get()
   segs.saveZoneMaps(maps, sync = true).get()
   let reloaded = segs.loadZoneMaps().get()
 
@@ -146,5 +178,11 @@ proc main() =
   doAssert 25'u64 in candidates
   doAssert candidates.len <= 2
   echo fmt"[ZoneMap pruning] scanned {candidates.len}/{reloaded.len} cold segments ({candidates})"
+
+  # Graceful checked shutdown so any trailing flush/sync errors surface explicitly
+  segs.closeChecked().get()
+  segsClosed = true
+  vol.closeChecked().get()
+  volClosed = true
 
 main()
