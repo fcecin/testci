@@ -17,6 +17,7 @@ import std/[atomics, deques, hashes, heapqueue, locks, math, options, os, rlocks
 import ../cow
 import ../cow/btree
 import ../cow/private/wal
+import ./priv_rtti_helper
 
 type
   HoleyKind = enum
@@ -123,6 +124,18 @@ type
 
   ArrOrderWithOpt = object
     items: array[2, OrderWithOpt]
+
+  PlainRangePod = object
+    qty: Positive
+    x: int
+
+  OrderWithReqPod {.requiresInit.} = object
+    qty: Positive
+    x: int
+
+  OrderWithOptInt = object
+    qty: Positive
+    note: Opt[int]
 
 func hash(o: ObjWithSeqFloat): Hash =
   hash(o.vals) !& hash(o.tag)
@@ -1304,3 +1317,153 @@ suite "nim-cow adversarial regression suite":
     check not compiles(cowDecode[StyleIncomp](@[]))
     check cowDecode[union](cowEncode(union(x: 77))).get().x == 77
     check cowDecode[incompleteStruct](cowEncode(incompleteStruct(y: "ok"))).get().y == "ok"
+
+  test "Pass 6 regressions: per-segment truncGen ABA & cross-seg isolation, RootObj private RTTI, Collection[Opt+range], readVal POD range/Opt, and seq[array[0, E]]":
+    # 1. RAM same-segment torn-tail ABA (exact torn-tail length regrowth, same incarnation)
+    #    must NOT truncate newly committed record!
+    block:
+      let s = openSegmentStore().get()
+      discard s.append(1'u64, newSeq[byte](20), sync = false).get()
+      let goodLen = s.segmentDataBytes(1'u64)
+      s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+      let tornLen = s.segmentDataBytes(1'u64)
+      let tornTailBytes = int(tornLen - goodLen)
+      doAssert tornTailBytes > SegRecordHeaderSize
+      var newPay = newSeq[byte](tornTailBytes - SegRecordHeaderSize)
+      for i in 0 ..< newPay.len: newPay[i] = 0x5A'u8
+      var newLoc: SegmentLoc
+      var didReenter = false
+      let ir = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            if not didReenter:
+              didReenter = true
+              discard s.iterRecords(
+                1'u64,
+                proc(l2: SegmentLoc, d2: openArray[byte]): bool {.gcsafe, raises: [].} = true,
+              ).get()
+              newLoc = s.append(1'u64, newPay, sync = false).get()
+          true,
+      ).get()
+      check didReenter
+      check ir.truncatedTail
+      check s.segmentDataBytes(1'u64) == tornLen
+      check s.read(newLoc).get() == newPay
+      s.close()
+
+    # 2. Cross-segment truncGen isolation & close() must NOT mask mid-segment cowCorrupt!
+    block:
+      let tmpDir = getTempDir() / ("cow_p6_mask_" & $epochTime().int64)
+      removeDir(tmpDir)
+      defer: removeDir(tmpDir)
+      let s = openSegmentStore(dir = tmpDir, deleteData = true).get()
+      discard s.append(1'u64, cowBytes("aaaa"), sync = true).get()
+      let l1 = s.append(1'u64, cowBytes("bbbb"), sync = true).get()
+      discard s.append(1'u64, cowBytes("cccc"), sync = true).get()
+      discard s.append(2'u64, cowBytes("dddd"), sync = true).get()
+      s.crash(corruptSegId = 2'u64, corruptTail = true).get()
+      # Corrupt a byte inside record 1 of segment 1 on disk.
+      let p1 = tmpDir / "seg_0000000000000001.dat"
+      var raw = readFile(p1)
+      raw[int(l1.offset) + SegRecordHeaderSize] =
+        char(uint8(raw[int(l1.offset) + SegRecordHeaderSize]) xor 0xFF'u8)
+      writeFile(p1, raw)
+      # Recovering unrelated seg 2 inside seg 1's onRecord must NOT mask seg 1's cowCorrupt!
+      let rCross = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            discard s.iterRecords(
+              2'u64,
+              proc(l2: SegmentLoc, d2: openArray[byte]): bool {.gcsafe, raises: [].} = true,
+            ).get()
+          true,
+      )
+      check rCross.error.kind == cowCorrupt
+      # Closing the store during onRecord must also NOT mask seg 1's cowCorrupt!
+      let rClose = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            s.close()
+          true,
+      )
+      check rClose.error.kind == cowCorrupt
+
+    # 3. Cross-module private-field `object of RootObj` preserves m_type RTTI (of & method).
+    block:
+      let c1 = makePrivRttiChild(42, "hello")
+      var dec1 = cowDecode[PrivRttiChild](cowEncode(c1)).get()
+      check privRttiVals(dec1) == (42, "hello")
+      check isPrivRttiChild(dec1)
+      check describePrivRtti(dec1) == "child:hello"
+
+      let c2 = makePrivOptRttiChild(7, Opt.some("note"))
+      var dec2 = cowDecode[PrivOptRttiChild](cowEncode(c2)).get()
+      check privOptRttiVals(dec2) == (Positive(7), Opt.some("note"))
+      check isPrivOptRttiChild(dec2)
+
+      let w = makeWrapPrivOptRtti(3, Opt.none(string))
+      var decW = cowDecode[WrapPrivOptRtti](cowEncode(w)).get()
+      check checkWrapPrivOptRtti(decW)
+
+    # 4. Collection[OrderWithOpt] compiles & works across openCollection/put/get/getAt/each/rebuild/del.
+    block:
+      let v = openVolume().get()
+      let col = openCollection[OrderWithOpt](
+        v,
+        "p6_orders",
+        indexes = [
+          indexDef[OrderWithOpt](
+            "qty",
+            proc(o: OrderWithOpt): seq[string] = @[encodeU64(uint64(o.qty))],
+          )
+        ],
+      ).get()
+      let o1 = OrderWithOpt(qty: 5, note: Opt.some("rush"))
+      let o2 = OrderWithOpt(qty: 2, note: Opt.none(string))
+      col.put("k1", o1).get()
+      col.put("k2", o2).get()
+      check col.get("k1").get() == o1
+      check col.get("missing").error.kind == cowNotFound
+      let snap = v.snapshot().get()
+      col.put("k1", OrderWithOpt(qty: 9, note: Opt.none(string))).get()
+      check col.getAt(snap, "k1").get() == o1
+      check col.get("k1").get().qty == 9
+      v.releaseSnapshot(snap).get()
+      var seen = 0
+      check col.eachPrimary(
+        proc(pk: string, val: OrderWithOpt): bool {.gcsafe, raises: [].} =
+          inc seen
+          true
+      ).get() == 2
+      check seen == 2
+      discard col.rebuildIndex("qty").get()
+      check col.del("k2").get()
+      v.close()
+
+    # 5. Volume.readVal[T] compiles & round-trips POD range / requiresInit / Opt+range structs.
+    block:
+      let v = openVolume().get()
+      let pr = PlainRangePod(qty: 4, x: -9)
+      let hr = v.putVal("pr", pr).get()
+      check readVal[PlainRangePod](v, hr).get() == pr
+      check readVal[PlainRangePod](hr).get() == pr
+
+      let rq = OrderWithReqPod(qty: 8, x: 11)
+      let hrq = v.putVal("rq", rq).get()
+      check readVal[OrderWithReqPod](v, hrq).get() == rq
+      check readVal[OrderWithReqPod](hrq).get() == rq
+
+      let oi = OrderWithOptInt(qty: 3, note: Opt.some(77))
+      let hoi = v.putVal("oi", oi).get()
+      check readVal[OrderWithOptInt](v, hoi).get() == oi
+      check readVal[OrderWithOptInt](hoi).get() == oi
+      v.close()
+
+    # 6. seq[array[0, E]] rejected consistently across Nim 2.2.x & 2.4.x.
+    check not compiles(cowEncode(default(seq[array[0, byte]])))
+    check not compiles(cowDecode[seq[array[0, byte]]](@[]))
+    check not compiles(cowEncode(default(seq[array[0, int]])))
+    check not compiles(cowDecode[seq[array[0, int]]](@[]))
