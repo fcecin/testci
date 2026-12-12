@@ -1070,13 +1070,10 @@ proc openVolume*(
 
   ok(Volume(raw: raw))
 
-proc close*(v: Volume, flushFirst = false): Result[void, CowError] {.discardable.} =
+proc close*(v: Volume, flushFirst: bool): Result[void, CowError] {.discardable.} =
   ## Closes `v`, optionally flushing buffered writes first (propagating any
   ## flush error while still releasing the lock and memory), unregisters `v.id`,
   ## and releases all arena blocks and snapshots. Safe to call more than once.
-  ##
-  ## Note: `flushFirst` defaults to `false` (explicit transaction semantics) so
-  ## `defer: vol.close()` never commits partial uncommitted writes on error exit.
   if v.raw.isNil:
     return ok()
   unregisterVolume(v.raw.id)
@@ -1102,6 +1099,17 @@ proc close*(v: Volume, flushFirst = false): Result[void, CowError] {.discardable
   if hadFlushErr:
     return err(flushErr)
   ok()
+
+proc close*(v: Volume) =
+  ## Closes `v` without flushing uncommitted pending writes (`flushFirst = false`),
+  ## releasing its directory lock, snapshots, and arena memory.
+  ##
+  ## Note: intentionally returns `void` and defaults to `flushFirst = false`
+  ## (explicit transaction semantics) so `defer: vol.close()` or tail calls in
+  ## `{.async.}` procs never commit partial work on error exit or trigger
+  ## non-void tail-expression issues. Pass `close(flushFirst = true)` to flush
+  ## and check any flush error.
+  discard close(v, flushFirst = false)
 
 proc stats*(v: Volume): CowStats =
   ## Returns a deterministic snapshot of volume accounting metrics.
