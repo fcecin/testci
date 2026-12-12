@@ -49,15 +49,23 @@ macro codecObjectError(T: typedesc): untyped =
   ## a descriptive error message for `case` objects (including inherited ones),
   ## `{.union.}` / bitfield objects, or unsupported stateful stdlib containers.
   proc hasPragmaIdent(n: NimNode, target: string): bool =
-    if n.kind == nnkIdent and $n == target:
-      return true
-    if n.kind == nnkSym and $n == target:
+    if n.kind in {nnkIdent, nnkSym} and eqIdent(n, target):
       return true
     if n.kind == nnkExprColonExpr and n.len >= 1:
       return hasPragmaIdent(n[0], target)
     for ch in n:
       if hasPragmaIdent(ch, target):
         return true
+    false
+
+  proc hasDeclPragma(nameNode: NimNode, target: string): bool =
+    var cur = nameNode
+    if cur.kind == nnkPragmaExpr and cur.len >= 2:
+      return hasPragmaIdent(cur[1], target)
+    if cur.kind == nnkPostfix and cur.len >= 2:
+      cur = cur[1]
+      if cur.kind == nnkPragmaExpr and cur.len >= 2:
+        return hasPragmaIdent(cur[1], target)
     false
 
   proc inspectNode(n: NimNode, typeName: string, seen: var seq[string]): string =
@@ -67,13 +75,19 @@ macro codecObjectError(T: typedesc): untyped =
     of nnkRecCase:
       return "cow/codec does not support case object variants (`" & typeName & "`); provide custom encode/decode procs"
     of nnkPragmaExpr:
-      if n.len >= 2 and (hasPragmaIdent(n[1], "union") or hasPragmaIdent(n[1], "bitsize")):
+      if n.len >= 2 and (
+          hasPragmaIdent(n[1], "union") or
+          hasPragmaIdent(n[1], "bitsize") or
+          hasPragmaIdent(n[1], "incompleteStruct")
+      ):
         return "cow/codec does not support union or bitfield objects (`" & typeName & "`)"
       for ch in n:
         let r = inspectNode(ch, typeName, seen)
         if r.len > 0: return r
     of nnkPragma:
-      if hasPragmaIdent(n, "union") or hasPragmaIdent(n, "bitsize"):
+      if hasPragmaIdent(n, "union") or
+          hasPragmaIdent(n, "bitsize") or
+          hasPragmaIdent(n, "incompleteStruct"):
         return "cow/codec does not support union or bitfield objects (`" & typeName & "`)"
     of nnkOfInherit:
       if n.len >= 1:
@@ -92,7 +106,7 @@ macro codecObjectError(T: typedesc): untyped =
             seen.add(bKey)
             let bDef = base.getImpl()
             if bDef.kind == nnkTypeDef and bDef.len >= 1:
-              if hasPragmaIdent(bDef[0], "union") or hasPragmaIdent(bDef[0], "incompleteStruct"):
+              if hasDeclPragma(bDef[0], "union") or hasDeclPragma(bDef[0], "incompleteStruct"):
                 return "cow/codec does not support union or bitfield objects (`" & typeName & "`)"
               let rDef = inspectNode(bDef, typeName, seen)
               if rDef.len > 0: return rDef
@@ -168,7 +182,7 @@ macro codecObjectError(T: typedesc): untyped =
       )
     # Check declaration pragmas (e.g. `{.union.}`, `{.bitsize.}`) on every chased TypeDef!
     if def.kind == nnkTypeDef and def.len >= 1:
-      if hasPragmaIdent(def[0], "union") or hasPragmaIdent(def[0], "incompleteStruct"):
+      if hasDeclPragma(def[0], "union") or hasDeclPragma(def[0], "incompleteStruct"):
         return newLit("cow/codec does not support union objects (`" & typeName & "`)")
       var seenDef: seq[string]
       let rDef = inspectNode(def, typeName, seenDef)
@@ -215,15 +229,201 @@ macro assignHoleyEnum(T: typedesc, ordVal: int64, outVal: untyped): untyped =
     )
   result.add(nnkElse.newTree(newLit(false)))
 
-{.push warning[UnsafeDefault]: off.}
+macro codecDistinctBaseType(T: typedesc): typedesc =
+  ## Recovers the exact nominal underlying type of `distinct` type `T`,
+  ## preserving generic instantiations (e.g. `distinct Table[K, V]`,
+  ## `distinct Option[T]`, `distinct Opt[T]`, `distinct Deque[T]`) across Nim 2.2.x & 2.4.x.
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2 and eqIdent(impl[0], "typeDesc"):
+    impl = impl[1]
+  var cur = impl
+  var seen: seq[string]
+  while cur.kind == nnkSym:
+    let key = $cur & ":" & $cur.lineInfoObj().filename & ":" & $cur.lineInfoObj().line
+    if key in seen:
+      break
+    seen.add(key)
+    let def = cur.getImpl()
+    if def.kind == nnkTypeDef and def.len >= 3:
+      if def[2].kind == nnkDistinctTy and def[2].len >= 1:
+        return def[2][0]
+      elif def[2].kind in {nnkSym, nnkBracketExpr}:
+        cur = def[2]
+        continue
+    break
+  let ti = getTypeImpl(cur)
+  if ti.kind == nnkDistinctTy and ti.len >= 1:
+    return ti[0]
+  error("cow/codec: not a distinct type: " & repr(T))
+
+proc initCodecVal[T](): T {.inline, gcsafe.}
+
+proc sanitizeCodecTypeNode(n: NimNode): NimNode {.compileTime.} =
+  ## Rewrites `getTypeImpl`'s `array[0 .. -1, E]` AST back to valid `array[0, E]`
+  ## so spliced type expressions compile across Nim 2.2.x & 2.4.x.
+  if n.isNil:
+    return n
+  if n.kind == nnkBracketExpr and n.len == 3 and
+      n[0].kind in {nnkSym, nnkIdent} and eqIdent(n[0], "array"):
+    let idx = n[1]
+    var isEmptyArr = false
+    if idx.kind == nnkInfix and idx.len == 3 and eqIdent(idx[0], "..") and
+        idx[1].kind in nnkIntLit .. nnkUInt64Lit and
+        idx[2].kind in nnkIntLit .. nnkUInt64Lit and
+        idx[1].intVal > idx[2].intVal:
+      isEmptyArr = true
+    elif idx.kind == nnkRange and idx.len == 2 and
+        idx[0].kind in nnkIntLit .. nnkUInt64Lit and
+        idx[1].kind in nnkIntLit .. nnkUInt64Lit and
+        idx[0].intVal > idx[1].intVal:
+      isEmptyArr = true
+    if isEmptyArr:
+      return nnkBracketExpr.newTree(n[0], newLit(0), sanitizeCodecTypeNode(n[2]))
+  if n.len == 0:
+    return n
+  result = copyNimNode(n)
+  for ch in n:
+    result.add(sanitizeCodecTypeNode(ch))
+
+macro initObjOrTupleExpr(T: typedesc): untyped =
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2:
+    impl = getTypeImpl(impl[1])
+  while impl.kind in {nnkSym, nnkDistinctTy}:
+    impl = getTypeImpl(impl)
+  if impl.kind == nnkTupleTy:
+    result = newNimNode(nnkTupleConstr)
+    for ch in impl:
+      if ch.kind == nnkIdentDefs and ch.len >= 2:
+        let fType = sanitizeCodecTypeNode(ch[^2])
+        for i in 0 ..< ch.len - 2:
+          result.add(nnkExprColonExpr.newTree(
+            ident($ch[i]),
+            newCall(nnkBracketExpr.newTree(bindSym"initCodecVal", fType)),
+          ))
+    return
+  if impl.kind == nnkTupleConstr:
+    result = newNimNode(nnkTupleConstr)
+    for ch in impl:
+      result.add(newCall(nnkBracketExpr.newTree(bindSym"initCodecVal", sanitizeCodecTypeNode(ch))))
+    return
+  proc chName(n: NimNode): string =
+    if n.kind == nnkPostfix and n.len >= 2: $n[1]
+    elif n.kind == nnkPragmaExpr and n.len >= 1: chName(n[0])
+    else: $n
+  proc collectFields(n: NimNode, outF: var seq[(string, NimNode)]) =
+    if n.isNil: return
+    case n.kind
+    of nnkIdentDefs:
+      if n.len >= 2:
+        let fType = sanitizeCodecTypeNode(n[^2])
+        for i in 0 ..< n.len - 2:
+          outF.add((chName(n[i]), fType))
+    of nnkOfInherit:
+      if n.len >= 1:
+        var bImpl = getTypeImpl(n[0])
+        while bImpl.kind in {nnkSym, nnkDistinctTy}:
+          bImpl = getTypeImpl(bImpl)
+        collectFields(bImpl, outF)
+    else:
+      for ch in n:
+        collectFields(ch, outF)
+  var flds: seq[(string, NimNode)]
+  collectFields(impl, flds)
+  result = newNimNode(nnkObjConstr)
+  result.add(T)
+  for (fn, ft) in flds:
+    result.add(nnkExprColonExpr.newTree(
+      ident(fn),
+      newCall(nnkBracketExpr.newTree(bindSym"initCodecVal", ft)),
+    ))
+
+proc optNoneOf[A](_: typedesc[Opt[A]]): Opt[A] {.inline, gcsafe, raises: [].} =
+  ## Zero-initialized `Opt[A]` (`Result[A, void]`) has `oResultPrivate == false`,
+  ## avoiding Nim's `requiresInit` check on inactive `vResultPrivate` when `A`
+  ## combines `Opt` with non-zero `range` fields.
+  discard
+
+proc optionNoneOf[A](_: typedesc[Option[A]]): Option[A] {.inline, gcsafe, raises: [].} =
+  ## Zero-initialized `Option[A]` has `has == false` (`none(A)`), avoiding
+  ## Nim's `requiresInit` check when `A` combines `Opt` with non-zero `range`.
+  discard
+
+proc codecErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
+  ## Zero-initialized `Result[T, CowError]` has `oResultPrivate == false`; assigning
+  ## `eResultPrivate` avoids Nim's `requiresInit` error on inactive `vResultPrivate`
+  ## when `T` combines `Opt` with non-zero `range` fields.
+  result.eResultPrivate = e
+
+proc initCodecArray[I, E](_: typedesc[array[I, E]]): array[I, E] {.inline, gcsafe.} =
+  when len(array[I, E]) > 0:
+    for i in low(I) .. high(I):
+      result[i] = initCodecVal[E]()
+
 proc initCodecVal[T](): T {.inline, gcsafe.} =
   when T is range:
     low(T)
+  elif T is Opt:
+    optNoneOf(T)
+  elif T is Option:
+    optionNoneOf(T)
+  elif T is distinct:
+    T(initCodecVal[codecDistinctBaseType(T)]())
+  elif T is array:
+    initCodecArray(T)
+  elif T is object or T is tuple:
+    when compiles(initObjOrTupleExpr(T)):
+      initObjOrTupleExpr(T)
+    elif sizeof(T) == 0:
+      default(T)
+    else:
+      var slot {.align: alignof(T).}: array[sizeof(T), byte]
+      move(cast[ptr T](addr slot[0])[])
   else:
     default(T)
-{.pop.}
 
-{.push warning[UnsafeDefault]: off.}
+proc minWireBytes[T](): int {.compileTime.}
+
+proc arrayMinWire[I, E](_: typedesc[array[I, E]]): int {.compileTime.} =
+  when len(array[I, E]) == 0:
+    0
+  else:
+    len(array[I, E]) * minWireBytes[E]()
+
+macro sumObjectMinWire(T: typedesc): int =
+  ## Sums `minWireBytes[FieldType]()` across all declared and inherited fields of
+  ## an object/tuple type `T` at compile time without invoking `default(T)`.
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2:
+    impl = getTypeImpl(impl[1])
+  while impl.kind in {nnkSym, nnkDistinctTy}:
+    impl = getTypeImpl(impl)
+  proc collectFieldTypes(n: NimNode, outTypes: var seq[NimNode]) =
+    if n.isNil: return
+    case n.kind
+    of nnkIdentDefs:
+      if n.len >= 2:
+        let fType = sanitizeCodecTypeNode(n[^2])
+        for i in 0 ..< n.len - 2:
+          outTypes.add(fType)
+    of nnkTupleConstr:
+      for ch in n:
+        outTypes.add(sanitizeCodecTypeNode(ch))
+    of nnkOfInherit:
+      if n.len >= 1:
+        var bImpl = getTypeImpl(n[0])
+        while bImpl.kind in {nnkSym, nnkDistinctTy}:
+          bImpl = getTypeImpl(bImpl)
+        collectFieldTypes(bImpl, outTypes)
+    else:
+      for ch in n:
+        collectFieldTypes(ch, outTypes)
+  var fTypes: seq[NimNode]
+  collectFieldTypes(impl, fTypes)
+  result = newLit(0)
+  for ft in fTypes:
+    result = infix(result, "+", newCall(nnkBracketExpr.newTree(bindSym"minWireBytes", ft)))
+
 proc minWireBytes[T](): int {.compileTime.} =
   ## Guaranteed minimum serialized byte length of any valid value of type `T`.
   ## Terminates for recursive `object -> seq[object]` types because variable-
@@ -242,21 +442,52 @@ proc minWireBytes[T](): int {.compileTime.} =
   elif T is Option or T is Opt:
     1
   elif T is array:
-    when len(T) == 0:
-      0
-    else:
-      len(T) * minWireBytes[typeof(default(T)[low(T)])]()
+    arrayMinWire(T)
   elif T is distinct:
-    minWireBytes[distinctBase(T)]()
+    minWireBytes[codecDistinctBaseType(T)]()
   elif T is object or T is tuple:
-    var sum = 0
-    let dummy = default(T)
-    for f in fields(dummy):
-      sum += minWireBytes[typeof(f)]()
-    sum
+    sumObjectMinWire(T)
   else:
     1
-{.pop.}
+
+proc containsNan[T](val: T): bool {.gcsafe, raises: [].} =
+  ## Recursively checks whether `val` contains any IEEE-754 `NaN` float (catching
+  ## `seq[float]` and structs/tuples containing `seq[float]` where Nim's `seq.==`
+  ## short-circuits on pointer identity). Compiles to constant `false` for all
+  ## non-float scalar types.
+  when T is float32 or T is float64:
+    not (val == val)
+  elif T is bool or T is char or T is SomeInteger or T is enum or T is string or T is set:
+    false
+  elif T is seq or T is array:
+    for item in val:
+      if containsNan(item):
+        return true
+    false
+  elif T is Option or T is Opt:
+    if val.isSome:
+      containsNan(val.get())
+    else:
+      false
+  elif T is Table or T is OrderedTable:
+    for k, v in val.pairs:
+      if containsNan(k) or containsNan(v):
+        return true
+    false
+  elif T is HashSet or T is OrderedSet:
+    for item in val.items:
+      if containsNan(item):
+        return true
+    false
+  elif T is distinct:
+    containsNan(codecDistinctBaseType(T)(val))
+  elif T is object or T is tuple:
+    for f in fields(val):
+      if containsNan(f):
+        return true
+    false
+  else:
+    false
 
 proc nextPow2U64(n: uint64): uint64 {.inline.} =
   var p = 8'u64
@@ -475,10 +706,10 @@ proc encodeIntoResultImpl[T](
         break
     dst.putLE32(uint32(val.len))
     for k, v in val.pairs:
-      if not (k == k):
-        return err(cowErr(cowCodec, "codec: NaN key not allowed in table"))
       let rk = encodeIntoResultImpl(dst, k, depth + 1, budget, enforceBudget)
       if rk.isErr: return err(rk.error)
+      if containsNan(k) or not (k == k):
+        return err(cowErr(cowCodec, "codec: NaN key not allowed in table"))
       let rv = encodeIntoResultImpl(dst, v, depth + 1, budget, enforceBudget)
       if rv.isErr: return err(rv.error)
     ok()
@@ -493,10 +724,10 @@ proc encodeIntoResultImpl[T](
         break
     dst.putLE32(uint32(val.len))
     for item in val.items:
-      if not (item == item):
-        return err(cowErr(cowCodec, "codec: NaN element not allowed in hashset"))
       let r = encodeIntoResultImpl(dst, item, depth + 1, budget, enforceBudget)
       if r.isErr: return err(r.error)
+      if containsNan(item) or not (item == item):
+        return err(cowErr(cowCodec, "codec: NaN element not allowed in hashset"))
     ok()
   elif T is CountTable or T is Deque or T is HeapQueue or
        T is Atomic or T is AtomicFlag or
@@ -507,7 +738,7 @@ proc encodeIntoResultImpl[T](
     {.error: "cow/codec does not support stateful container/synchronization type `" & $T &
       "`; use plain data objects or provide custom encode/decode procs".}
   elif T is distinct:
-    encodeIntoResultImpl(dst, distinctBase(val), depth, budget, enforceBudget)
+    encodeIntoResultImpl(dst, codecDistinctBaseType(T)(val), depth, budget, enforceBudget)
   elif T is object:
     const objErr = codecObjectError(T)
     when objErr.len > 0:
@@ -760,7 +991,7 @@ proc decodeFromImpl[T](
   elif T is Option:
     let flag = getU8(src, pos).valueOr: return err(error)
     if flag == 0'u8:
-      val = none(typeof(val.get()))
+      val = optionNoneOf(T)
       return ok()
     elif flag == 1'u8:
       var inner = initCodecVal[typeof(val.get())]()
@@ -774,7 +1005,7 @@ proc decodeFromImpl[T](
   elif T is Opt:
     let flag = getU8(src, pos).valueOr: return err(error)
     if flag == 0'u8:
-      val = Opt.none(typeof(val.get()))
+      val = optNoneOf(T)
       return ok()
     elif flag == 1'u8:
       var inner = initCodecVal[typeof(val.get())]()
@@ -802,7 +1033,7 @@ proc decodeFromImpl[T](
     {.error: "cow/codec does not support stateful container/synchronization type `" & $T &
       "`; use plain data objects or provide custom encode/decode procs".}
   elif T is distinct:
-    var baseVal = initCodecVal[distinctBase(T)]()
+    var baseVal = initCodecVal[codecDistinctBaseType(T)]()
     let r = decodeFromImpl(src, pos, baseVal, depth, budget)
     if r.isErr:
       return err(r.error)
@@ -854,7 +1085,7 @@ proc decodeTableHelper[K, V](
     let rk = decodeFromImpl(src, pos, k, depth + 1, budget)
     if rk.isErr:
       return err(rk.error)
-    if not (k == k):
+    if containsNan(k) or not (k == k):
       return err(cowErr(cowCodec, "codec: NaN key not allowed in table"))
     var v = initCodecVal[V]()
     let rv = decodeFromImpl(src, pos, v, depth + 1, budget)
@@ -892,7 +1123,7 @@ proc decodeOrderedTableHelper[K, V](
     let rk = decodeFromImpl(src, pos, k, depth + 1, budget)
     if rk.isErr:
       return err(rk.error)
-    if not (k == k):
+    if containsNan(k) or not (k == k):
       return err(cowErr(cowCodec, "codec: NaN key not allowed in ordered table"))
     var v = initCodecVal[V]()
     let rv = decodeFromImpl(src, pos, v, depth + 1, budget)
@@ -930,7 +1161,7 @@ proc decodeHashSetHelper[A](
     let r = decodeFromImpl(src, pos, elem, depth + 1, budget)
     if r.isErr:
       return err(r.error)
-    if not (elem == elem):
+    if containsNan(elem) or not (elem == elem):
       return err(cowErr(cowCodec, "codec: NaN element not allowed in hashset"))
     if elem in val:
       return err(cowErr(cowCodec, "codec: duplicate element in hashset"))
@@ -964,7 +1195,7 @@ proc decodeOrderedSetHelper[A](
     let r = decodeFromImpl(src, pos, elem, depth + 1, budget)
     if r.isErr:
       return err(r.error)
-    if not (elem == elem):
+    if containsNan(elem) or not (elem == elem):
       return err(cowErr(cowCodec, "codec: NaN element not allowed in ordered set"))
     if elem in val:
       return err(cowErr(cowCodec, "codec: duplicate element in ordered set"))
@@ -1038,9 +1269,11 @@ proc cowDecode*[T](
   var budget = max(0, maxBytes)
   let r = decodeFromImpl(data, pos, val, 0, budget)
   if r.isErr:
-    return err(r.error)
+    return codecErrResult[T](r.error)
   if pos != data.len:
-    return err(cowErr(cowCodec, "codec: trailing unread bytes (" & $(data.len - pos) & ")"))
+    return codecErrResult[T](
+      cowErr(cowCodec, "codec: trailing unread bytes (" & $(data.len - pos) & ")")
+    )
   ok(val)
 
 proc cowDecode*[T](data: openArray[byte]): Result[T, CowError] {.gcsafe, raises: [].} =
