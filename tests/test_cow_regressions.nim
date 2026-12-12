@@ -137,6 +137,10 @@ type
     qty: Positive
     note: Opt[int]
 
+  DistDigest32 = distinct array[32, byte]
+  DistZeroBytes = distinct array[0, byte]
+  Arr2OfZeroBytes = array[2, array[0, byte]]
+
 func hash(o: ObjWithSeqFloat): Hash =
   hash(o.vals) !& hash(o.tag)
 
@@ -1467,3 +1471,60 @@ suite "nim-cow adversarial regression suite":
     check not compiles(cowDecode[seq[array[0, byte]]](@[]))
     check not compiles(cowEncode(default(seq[array[0, int]])))
     check not compiles(cowDecode[seq[array[0, int]]](@[]))
+
+  test "Pass 7 regressions: monotonic truncGen across crash(), readVal[array/distinct array] on Nim 2.4.x, and seq of distinct/nested zero-len arrays":
+    # 1. crash(corruptTail = false) must NOT reset per-segment truncGen back to 0 (RAM & disk).
+    let tmpCrashAba = getTempDir() / ("cow_p7_crash_aba_" & $epochTime().int64)
+    removeDir(tmpCrashAba)
+    defer: removeDir(tmpCrashAba)
+    for dir in ["", tmpCrashAba]:
+      let s = openSegmentStore(dir = dir, deleteData = dir.len > 0).get()
+      discard s.append(1'u64, newSeq[byte](20), sync = false).get()
+      let goodLen = s.segmentDataBytes(1'u64)
+      s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+      let tornLen = s.segmentDataBytes(1'u64)
+      let tornTailBytes = int(tornLen - goodLen)
+      var newPay = newSeq[byte](tornTailBytes - SegRecordHeaderSize)
+      for i in 0 ..< newPay.len: newPay[i] = 0x3C'u8
+      var newLoc: SegmentLoc
+      var didReenter = false
+      let ir = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            if not didReenter:
+              didReenter = true
+              discard s.iterRecords(
+                1'u64,
+                proc(l2: SegmentLoc, d2: openArray[byte]): bool {.gcsafe, raises: [].} = true,
+              ).get()
+              newLoc = s.append(1'u64, newPay, sync = dir.len > 0).get()
+              s.crash(corruptTail = false).get()
+          true,
+      ).get()
+      check didReenter
+      if dir.len == 0:
+        check ir.truncatedTail
+      check s.segmentDataBytes(1'u64) == tornLen
+      check s.read(newLoc).get() == newPay
+      s.close()
+
+    # 2. Volume.readVal works for array[32, byte] and distinct array[32, byte] on Nim 2.2.x & 2.4.x.
+    block:
+      let v = openVolume().get()
+      var rawArr: array[32, byte]
+      for i in 0 ..< 32: rawArr[i] = byte(i * 7 + 1)
+      let h1 = v.putVal("arr32", rawArr).get()
+      check readVal[array[32, byte]](v, h1).get() == rawArr
+      check readVal[array[32, byte]](h1).get() == rawArr
+      let dArr = DistDigest32(rawArr)
+      let h2 = v.putVal("darr32", dArr).get()
+      check array[32, byte](readVal[DistDigest32](v, h2).get()) == rawArr
+      check array[32, byte](readVal[DistDigest32](h2).get()) == rawArr
+      v.close()
+
+    # 3. seq[distinct array[0, E]] and seq[array[N, array[0, E]]] rejected at compile time.
+    check not compiles(cowEncode(default(seq[DistZeroBytes])))
+    check not compiles(cowDecode[seq[DistZeroBytes]](@[]))
+    check not compiles(cowEncode(default(seq[Arr2OfZeroBytes])))
+    check not compiles(cowDecode[seq[Arr2OfZeroBytes]](@[]))
