@@ -1,0 +1,390 @@
+## Ergonomic sugar layer for `nim-cow` (scoped RAII blocks, map operators, and
+## MVCC iterators).
+##
+## Every operation in `cow/sugar` wraps the non-raising `Result[T, CowError]`
+## core in a typed `CowException` (`err*: CowError`), keeping the core 100%
+## deterministic and `{.raises: [].}` while giving scripts, prototypes, and
+## application code an idiomatic Nim surface:
+##
+## .. code-block:: nim
+##   import cow
+##
+##   withVolume(vol, "barn"):
+##     vol["eggs"] = "6"
+##     vol.sync()
+##
+##   withVolume(vol, "barn"):
+##     echo vol["eggs"]
+
+import std/macros
+import results
+import ./[types, volume, index, segments]
+
+type
+  CowException* = object of CatchableError
+    ## Exception raised by `cow/sugar` helpers when an underlying `Result` fails.
+    ## Inspect `err.kind` (`CowErrorKind`) to handle specific error classes.
+    err*: CowError
+
+proc newCowException*(e: CowError): ref CowException {.noinline, gcsafe, raises: [].} =
+  ## Constructs a `CowException` carrying `e`.
+  result = newException(CowException, $e)
+  result.err = e
+
+proc raiseCow*(e: CowError) {.noinline, gcsafe, raises: [CowException].} =
+  ## Raises `CowException` carrying `e`.
+  raise newCowException(e)
+
+proc unwrapOrRaise*[T](r: Result[T, CowError]): T {.inline, gcsafe, raises: [CowException].} =
+  ## Unwraps `r` or raises `CowException`.
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
+proc unwrapOrRaise*(r: Result[void, CowError]) {.inline, gcsafe, raises: [CowException].} =
+  ## Checks `r` or raises `CowException`.
+  if r.isErr:
+    raiseCow(r.error)
+
+# --- Scoped RAII macros (work at top level and inside procs) -----------------
+
+proc buildScopedStore(
+    volIdent: NimNode,
+    openSym: NimNode,
+    closeSym: NimNode,
+    closeCheckedSym: NimNode,
+    unwrapSym: NimNode,
+    args: NimNode,
+): NimNode =
+  if args.len < 1:
+    error("expected a body block", volIdent)
+  let body = args[^1]
+  var openCall = newCall(openSym)
+  for i in 0 ..< args.len - 1:
+    openCall.add(args[i])
+  let closedOnErr = genSym(nskVar, "closedOnErr")
+  quote do:
+    block:
+      let `volIdent` = `unwrapSym`(`openCall`)
+      var `closedOnErr` = false
+      try:
+        try:
+          `body`
+        except CatchableError:
+          `closedOnErr` = true
+          `closeSym`(`volIdent`)
+          raise
+        except Defect:
+          `closedOnErr` = true
+          `closeSym`(`volIdent`)
+          raise
+      finally:
+        if not `closedOnErr`:
+          `unwrapSym`(`closeCheckedSym`(`volIdent`))
+
+macro withVolume*(vol: untyped, args: varargs[untyped]): untyped =
+  ## Opens a `Volume` bound to `vol`, runs the trailing block, and guarantees
+  ## cleanup on every exit path (normal exit, early `return`/`break`, or
+  ## exception). Any arguments before the block are forwarded to `openVolume`.
+  ##
+  ## .. code-block:: nim
+  ##   withVolume(vol):
+  ##     vol["eggs"] = "6"
+  ##
+  ##   withVolume(vol, "barn", hooks = coalescedFlush()):
+  ##     vol["eggs"] = "6"
+  buildScopedStore(
+    vol,
+    bindSym("openVolume"),
+    bindSym("close"),
+    bindSym("closeChecked"),
+    bindSym("unwrapOrRaise"),
+    args,
+  )
+
+macro withSegmentStore*(segs: untyped, args: varargs[untyped]): untyped =
+  ## Opens a `SegmentStore` bound to `segs`, runs the trailing block, and
+  ## guarantees cleanup on every exit path (`closeChecked()` on normal exit,
+  ## `close()` on exception without masking the body's error). Any arguments
+  ## before the block are forwarded to `openSegmentStore`.
+  buildScopedStore(
+    segs,
+    bindSym("openSegmentStore"),
+    bindSym("close"),
+    bindSym("closeChecked"),
+    bindSym("unwrapOrRaise"),
+    args,
+  )
+
+macro withSnapshot*(vol: typed, snap: untyped, body: untyped): untyped =
+  ## Takes an O(1) Copy-on-Write snapshot bound to `snap`, runs `body`, and
+  ## guarantees `releaseSnapshot(snap)` in `finally`.
+  let vRef = genSym(nskLet, "vRef")
+  let snapSym = bindSym("snapshot")
+  let relSym = bindSym("releaseSnapshot")
+  let unwrapSym = bindSym("unwrapOrRaise")
+  quote do:
+    block:
+      let `vRef` = `vol`
+      let `snap` = `unwrapSym`(`snapSym`(`vRef`))
+      try:
+        `body`
+      finally:
+        discard `relSym`(`vRef`, `snap`)
+
+macro withCursor*(vol: typed, cur: untyped, args: varargs[untyped]): untyped =
+  ## Opens an MVCC `VolumeCursor` bound to `cur`, runs the trailing block, and
+  ## guarantees `cur.close()` in `finally`. Optional arguments before the block
+  ## (e.g., `reverse = true`) are forwarded to `openCursor`.
+  if args.len < 1:
+    error("expected a body block", cur)
+  let body = args[^1]
+  let vRef = genSym(nskLet, "vRef")
+  let openCurSym = bindSym("openCursor")
+  let closeSym = bindSym("close")
+  let unwrapSym = bindSym("unwrapOrRaise")
+  var callNode = newCall(openCurSym, vRef)
+  for i in 0 ..< args.len - 1:
+    callNode.add(args[i])
+  quote do:
+    block:
+      let `vRef` = `vol`
+      let `cur` = `unwrapSym`(`callNode`)
+      try:
+        `body`
+      finally:
+        `closeSym`(`cur`)
+
+macro withPrefixCursor*(
+    vol: typed, prefix: string, cur: untyped, args: varargs[untyped]
+): untyped =
+  ## Opens a prefix-bounded MVCC `VolumeCursor` bound to `cur` and guarantees
+  ## `cur.close()` in `finally`. Optional arguments before the block (e.g.,
+  ## `reverse = true`) are forwarded to `openPrefixCursor`.
+  if args.len < 1:
+    error("expected a body block", cur)
+  let body = args[^1]
+  let vRef = genSym(nskLet, "vRef")
+  let openCurSym = bindSym("openPrefixCursor")
+  let closeSym = bindSym("close")
+  let unwrapSym = bindSym("unwrapOrRaise")
+  var callNode = newCall(openCurSym, vRef, prefix)
+  for i in 0 ..< args.len - 1:
+    callNode.add(args[i])
+  quote do:
+    block:
+      let `vRef` = `vol`
+      let `cur` = `unwrapSym`(`callNode`)
+      try:
+        `body`
+      finally:
+        `closeSym`(`cur`)
+
+macro withBatch*(vol: typed, batch: untyped, args: varargs[untyped]): untyped =
+  ## Creates a `WriteBatch` bound to `batch`, runs the trailing block, and
+  ## commits the batch atomically when the block finishes normally. If the block
+  ## raises or exits early (`return`/`break`), the batch is discarded untouched.
+  ## Optional arguments before the block (e.g., `flushNow = true`, `sync = false`)
+  ## are forwarded to `commit`.
+  if args.len < 1:
+    error("expected a body block", batch)
+  let body = args[^1]
+  let vRef = genSym(nskLet, "vRef")
+  let wbSym = bindSym("WriteBatch")
+  let commitSym = bindSym("commit")
+  let unwrapSym = bindSym("unwrapOrRaise")
+  var callNode = newCall(commitSym, vRef, batch)
+  for i in 0 ..< args.len - 1:
+    callNode.add(args[i])
+  quote do:
+    block:
+      let `vRef` = `vol`
+      var `batch`: `wbSym`
+      if true:
+        `body`
+      `unwrapSym`(`callNode`)
+
+# --- Volume map-like operators & durability helpers --------------------------
+
+proc `[]=`*(v: Volume, key: string, val: string) {.gcsafe, raises: [CowException].} =
+  ## Stores string `val` under `key`, raising `CowException` on error.
+  let r = v.put(key, val)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc `[]=`*(v: Volume, key: uint64, val: string) {.gcsafe, raises: [CowException].} =
+  ## Stores string `val` under big-endian `uint64` `key`, raising `CowException` on error.
+  let r = v.put(key, val)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc `[]=`*(
+    v: Volume, key: string, val: openArray[byte]
+) {.gcsafe, raises: [CowException].} =
+  ## Stores raw byte slice `val` under `key`, raising `CowException` on error.
+  let r = v.put(key, val)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc `[]=`*(
+    v: Volume, key: uint64, val: openArray[byte]
+) {.gcsafe, raises: [CowException].} =
+  ## Stores raw byte slice `val` under big-endian `uint64` `key`.
+  let r = v.put(key, val)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc `[]`*(v: Volume, key: string): string {.gcsafe, raises: [CowException].} =
+  ## Atomically reads `key` as a string (verifying CRC32), raising `CowException`
+  ## if missing or corrupted.
+  let r = v.readString(key)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
+proc `[]`*(v: Volume, key: uint64): string {.gcsafe, raises: [CowException].} =
+  ## Atomically reads big-endian `uint64` `key` as a string.
+  let r = v.readString(key)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
+proc `[]`*(
+    v: Volume, snap: SnapId, key: string
+): string {.gcsafe, raises: [CowException].} =
+  ## Reads `key` as a string from frozen MVCC snapshot `snap`.
+  let h = v.lookupAt(snap, key)
+  if h.isErr:
+    raiseCow(h.error)
+  let s = v.readString(h.value)
+  if s.isErr:
+    raiseCow(s.error)
+  s.value
+
+proc `[]`*(
+    v: Volume, snap: SnapId, key: uint64
+): string {.gcsafe, raises: [CowException].} =
+  ## Reads big-endian `uint64` `key` as a string from frozen MVCC snapshot `snap`.
+  v[snap, cowKey(key)]
+
+proc getOrDefault*(
+    v: Volume, key: string, default = ""
+): string {.gcsafe, raises: [CowException].} =
+  ## Reads `key` as a string, returning `default` if `key` is absent (`cowNotFound`).
+  ## Real errors (`cowBitRot`, `cowClosed`, etc.) still raise `CowException`.
+  let r = v.readString(key)
+  if r.isErr:
+    if r.error.kind == cowNotFound:
+      return default
+    raiseCow(r.error)
+  r.value
+
+proc getOrDefault*(
+    v: Volume, key: uint64, default = ""
+): string {.gcsafe, raises: [CowException].} =
+  ## Reads big-endian `uint64` `key` as a string, returning `default` if absent.
+  v.getOrDefault(cowKey(key), default)
+
+proc contains*(v: Volume, key: string): bool {.inline, gcsafe, raises: [].} =
+  ## Returns `true` if `key` currently exists in `v` (`key in v`).
+  v.exists(key)
+
+proc contains*(v: Volume, key: uint64): bool {.inline, gcsafe, raises: [].} =
+  ## Returns `true` if big-endian `uint64` `key` currently exists in `v`.
+  v.exists(key)
+
+proc len*(v: Volume): int {.inline, gcsafe, raises: [].} =
+  ## Returns the number of live keys in `v`.
+  int(v.stats().liveKeys)
+
+proc delete*(v: Volume, key: string) {.gcsafe, raises: [CowException].} =
+  ## Deletes `key` from `v` (no-op if absent), raising `CowException` on store error.
+  let r = v.del(key)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc delete*(v: Volume, key: uint64) {.gcsafe, raises: [CowException].} =
+  ## Deletes big-endian `uint64` `key` from `v` (no-op if absent).
+  let r = v.del(key)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc sync*(v: Volume) {.gcsafe, raises: [CowException].} =
+  ## Flushes all pending changes into a checksummed WAL frame and fsyncs to disk.
+  let r = v.flush(sync = true)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc compact*(v: Volume) {.gcsafe, raises: [CowException].} =
+  ## Writes a deduplicated atomic `snapshot.cow` and truncates `wal.cow`.
+  let r = v.save()
+  if r.isErr:
+    raiseCow(r.error)
+
+# --- Lock-free MVCC snapshot iterators ---------------------------------------
+
+iterator pairs*(v: Volume): tuple[key, val: string] {.raises: [CowException].} =
+  ## Iterates over all `(key, value)` string pairs in sorted byte order over a
+  ## pinned MVCC snapshot. Automatically closes the cursor even on `break`.
+  let curRes = v.openCursor()
+  if curRes.isErr:
+    raiseCow(curRes.error)
+  let cur = curRes.value
+  try:
+    while cur.valid():
+      let sRes = v.readString(cur.handle())
+      if sRes.isErr:
+        raiseCow(sRes.error)
+      yield (cur.key(), sRes.value)
+      discard cur.next()
+  finally:
+    cur.close()
+
+iterator prefix*(
+    v: Volume, pfx: string
+): tuple[key, val: string] {.raises: [CowException].} =
+  ## Iterates over all `(key, value)` string pairs starting with `pfx` in sorted
+  ## byte order over a pinned MVCC snapshot. Automatically closes the cursor even
+  ## on `break`.
+  let curRes = v.openPrefixCursor(pfx)
+  if curRes.isErr:
+    raiseCow(curRes.error)
+  let cur = curRes.value
+  try:
+    while cur.valid():
+      let sRes = v.readString(cur.handle())
+      if sRes.isErr:
+        raiseCow(sRes.error)
+      yield (cur.key(), sRes.value)
+      discard cur.next()
+  finally:
+    cur.close()
+
+# --- Collection[T] map-like operators ----------------------------------------
+
+proc `[]=`*[T](
+    col: Collection[T], pk: string, val: T
+) {.gcsafe, raises: [CowException].} =
+  ## Stores typed record `val` under primary key `pk`, updating all secondary
+  ## indexes atomically and raising `CowException` on error.
+  let r = col.put(pk, val)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc `[]`*[T](col: Collection[T], pk: string): T {.gcsafe, raises: [CowException].} =
+  ## Atomically reads and decodes typed record `pk`, raising `CowException` if
+  ## absent or corrupted.
+  let r = col.get(pk)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
+proc contains*[T](col: Collection[T], pk: string): bool {.inline, gcsafe, raises: [].} =
+  ## Returns `true` if primary key `pk` exists in `col` (`pk in col`).
+  col.exists(pk)
+
+proc delete*[T](col: Collection[T], pk: string) {.gcsafe, raises: [CowException].} =
+  ## Deletes primary key `pk` and its secondary index entries (no-op if absent).
+  let r = col.del(pk)
+  if r.isErr:
+    raiseCow(r.error)

@@ -134,7 +134,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p build/docs
-          for m in cow.nim cow/types.nim cow/volume.nim cow/btree.nim cow/keyenc.nim cow/codec.nim cow/index.nim cow/segments.nim cow/zonemap.nim cow/crc32.nim; do
+          for m in cow.nim cow/types.nim cow/volume.nim cow/hooks.nim cow/sugar.nim cow/btree.nim cow/keyenc.nim cow/codec.nim cow/index.nim cow/segments.nim cow/zonemap.nim cow/crc32.nim; do
             echo "=== nim doc $m ==="
             nim doc --hints:off --warningAsError:BrokenLink --outdir:build/docs "$m"
           done
