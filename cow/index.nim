@@ -277,6 +277,26 @@ proc maxExistingIndexGenLocked[T](col: Collection[T]): uint64 =
     discard cur.next()
   maxGen
 
+proc deletePrefixesBestEffortLocked[T](
+    col: Collection[T],
+    prefs: openArray[string],
+    flushNow: bool,
+    sync: bool,
+) =
+  ## Best-effort cleanup of partially written shadow-generation prefixes on
+  ## rebuild/migration failure. Falls back to RAM-only delete if `flushNow`
+  ## fails (e.g. disk full) so memory/quota is still reclaimed immediately.
+  if prefs.len == 0:
+    return
+  var batch: WriteBatch
+  for p in prefs:
+    if p.len > 0:
+      batch.delPrefix(p)
+  if batch.ops.len > 0:
+    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    if cr.isErr and flushNow:
+      discard col.vol.commit(batch, flushNow = false, sync = false)
+
 proc buildShadowIndexLocked[T](
     col: Collection[T],
     idxPos: int,
@@ -286,7 +306,8 @@ proc buildShadowIndexLocked[T](
 ): Result[int, CowError] =
   ## Streams all primary records into a fresh shadow generation `newGen` in
   ## bounded `RebuildBatchSize` chunks WITHOUT modifying `catalogKey` or any
-  ## active index generation. On error or power loss, existing indexes stay intact.
+  ## active index generation. On error, scrubs partial shadow keys so no orphan
+  ## entries or quota usage remain behind; on power loss, existing indexes stay intact.
   if flushNow and not col.vol.tracksWal():
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
 
@@ -306,8 +327,10 @@ proc buildShadowIndexLocked[T](
   if cRes.isErr:
     return err(cRes.error)
   let cur = cRes.value
+  var curClosed = false
   defer:
-    cur.close()
+    if not curClosed:
+      cur.close()
 
   var batch: WriteBatch
   var pendingRecs = 0
@@ -316,6 +339,9 @@ proc buildShadowIndexLocked[T](
     let recRes = col.decodeFromHandle(cur.handle())
     if recRes.isErr:
       let e = recRes.unsafeError
+      cur.close()
+      curClosed = true
+      col.deletePrefixesBestEffortLocked([shadowPref], flushNow = flushNow, sync = sync)
       return err(
         cowErr(
           e.kind,
@@ -333,6 +359,9 @@ proc buildShadowIndexLocked[T](
     if pendingRecs >= RebuildBatchSize:
       let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
       if cr.isErr:
+        cur.close()
+        curClosed = true
+        col.deletePrefixesBestEffortLocked([shadowPref], flushNow = flushNow, sync = sync)
         return err(cr.error)
       batch.ops.setLen(0)
       pendingRecs = 0
@@ -341,6 +370,9 @@ proc buildShadowIndexLocked[T](
   if batch.ops.len > 0:
     let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
+      cur.close()
+      curClosed = true
+      col.deletePrefixesBestEffortLocked([shadowPref], flushNow = flushNow, sync = sync)
       return err(cr.error)
   ok(countWritten)
 
@@ -387,6 +419,11 @@ proc shadowBuildAndSwapIndexLocked[T](
     swapBatch.delPrefix(indexGenPrefix(col.idxBasePrefix, def.name, oldGen))
   let finRes = col.vol.commit(swapBatch, flushNow = flushNow, sync = sync)
   if finRes.isErr:
+    col.deletePrefixesBestEffortLocked(
+      [indexGenPrefix(col.idxBasePrefix, def.name, newGen)],
+      flushNow = flushNow,
+      sync = sync,
+    )
     return err(finRes.error)
   cat = nextCat
   ok(builtRes.value)
@@ -528,16 +565,20 @@ proc openCollectionInternal[T](
           return err(pr.error)
       else:
         # Build all shadow generations FIRST; only write catalog once ALL succeed!
+        var createdShadowPrefs: seq[string]
         for i, d in col.indexes:
           inc cat.nextGen
           let newGen = cat.nextGen
           let rr = col.buildShadowIndexLocked(i, newGen, flushNow = false, sync = true)
           if rr.isErr:
+            col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = false, sync = false)
             return err(rr.error)
+          createdShadowPrefs.add(indexGenPrefix(idxBase, d.name, newGen))
           cat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: newGen))
         sortCatalogEntries(cat.entries)
         let pr = vol.put(catalogKey, cowEncode(cat))
         if pr.isErr:
+          col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = false, sync = false)
           return err(pr.error)
       col.cleanupOrphanGenerationsLocked(cat)
     else:
@@ -577,6 +618,7 @@ proc openCollectionInternal[T](
         var nextGen = max(cat.nextGen, col.maxExistingIndexGenLocked())
         var finalCat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: nextGen)
         var oldPrefixesToDrop: seq[string]
+        var createdShadowPrefs: seq[string]
         for i, d in col.indexes:
           let pos = if needsFullRebuild: -1 else: findCatEntry(cat, d.name)
           if pos >= 0 and cat.entries[pos].version == d.version:
@@ -585,8 +627,10 @@ proc openCollectionInternal[T](
             inc nextGen
             let rr = col.buildShadowIndexLocked(i, nextGen, flushNow = false, sync = true)
             if rr.isErr:
-              # Catalog and all old indexes remain 100% untouched for clean rollback!
+              # Catalog and all old indexes remain 100% untouched; scrub prior shadow builds too!
+              col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = false, sync = false)
               return err(rr.error)
+            createdShadowPrefs.add(indexGenPrefix(idxBase, d.name, nextGen))
             finalCat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: nextGen))
             if pos >= 0:
               oldPrefixesToDrop.add(indexGenPrefix(idxBase, d.name, cat.entries[pos].gen))
@@ -603,6 +647,7 @@ proc openCollectionInternal[T](
           swapBatch.delPrefix(p)
         let dr = vol.commit(swapBatch, flushNow = false, sync = true)
         if dr.isErr:
+          col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = false, sync = false)
           return err(dr.error)
         cat = finalCat
       col.cleanupOrphanGenerationsLocked(cat)
@@ -942,6 +987,17 @@ proc dropIndex*[T](
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
   let pref = col.idxBasePrefix & encodeString(idxName)
   withLock col.writeLock[]:
+    let catRes = col.readLiveCatalog()
+    if catRes.isOk:
+      if findCatEntry(catRes.value, idxName) >= 0:
+        return err(
+          cowErr(
+            cowSchemaMismatch,
+            "cannot drop active index `" & idxName & "` listed in live catalog; reopen without it first",
+          )
+        )
+    elif catRes.error.kind != cowNotFound:
+      return err(catRes.error)
     let nRes = col.vol.delPrefix(pref)
     if nRes.isErr:
       return err(nRes.error)
@@ -967,6 +1023,9 @@ proc rebuildIndex*[T](
   if idxPos < 0:
     return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
   withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
     let catRes = col.readLiveCatalog()
     if catRes.isErr:
       return err(catRes.error)
@@ -986,6 +1045,9 @@ proc rebuildAllIndexes*[T](
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
   var total = 0
   withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
     let catRes = col.readLiveCatalog()
     if catRes.isErr:
       return err(catRes.error)
@@ -993,11 +1055,14 @@ proc rebuildAllIndexes*[T](
     var nextGen = max(oldCat.nextGen, col.maxExistingIndexGenLocked())
     var nextCat = IndexCatalog(formatVer: CatalogFormatVersion, nextGen: nextGen)
     var oldPrefs: seq[string]
+    var createdShadowPrefs: seq[string]
     for i, d in col.indexes:
       inc nextGen
       let r = col.buildShadowIndexLocked(i, nextGen, flushNow = flushNow, sync = sync)
       if r.isErr:
+        col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = flushNow, sync = sync)
         return err(r.error)
+      createdShadowPrefs.add(indexGenPrefix(col.idxBasePrefix, d.name, nextGen))
       total += r.value
       nextCat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: nextGen))
       let pos = findCatEntry(oldCat, d.name)
@@ -1011,6 +1076,7 @@ proc rebuildAllIndexes*[T](
       swapBatch.delPrefix(p)
     let sr = col.vol.commit(swapBatch, flushNow = flushNow, sync = sync)
     if sr.isErr:
+      col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = flushNow, sync = sync)
       return err(sr.error)
     col.cleanupOrphanGenerationsLocked(nextCat)
   ok(total)
