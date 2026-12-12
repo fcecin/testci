@@ -667,9 +667,10 @@ proc openCollection*[T](
   ## * If the namespace is empty, initializes the catalog automatically.
   ## * If declared indexes or versions differ from the stored catalog and
   ##   `autoSyncIndexes` is `false` (default), returns `cowSchemaMismatch`.
-  ## * If `autoSyncIndexes = true`, atomically drops removed indexes, shadow-
-  ##   rebuilds added/version-bumped indexes in bounded batches, and updates
-  ##   the catalog per index (recovering safely from corrupt catalogs as well).
+  ## * If `autoSyncIndexes = true`, builds all added/version-bumped indexes into
+  ##   shadow generations in bounded batches first, then atomically publishes the
+  ##   new catalog and drops all removed/replaced indexes in one final `WriteBatch`
+  ##   (all-or-nothing, recovering safely from corrupt catalogs as well).
   openCollectionInternal[T](
     vol,
     namespace,
