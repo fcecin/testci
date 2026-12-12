@@ -234,3 +234,26 @@ template `[]`*[T](v: CVec[T], idx: int): var T =
 
 template `[]=`*[T](v: var CVec[T], idx: int, val: T) =
   v.data[idx] = val
+
+# --- Thread-local active hook/mux re-entrancy stack (zero GC heap) -----------
+
+const MaxTlsHookStack* = 64
+
+var
+  gTlsHookPtrs {.threadvar.}: array[MaxTlsHookStack, pointer]
+  gTlsHookLen {.threadvar.}: int
+
+proc tlsPushHookRaw*(p: pointer) {.inline, gcsafe.} =
+  if gTlsHookLen < MaxTlsHookStack:
+    gTlsHookPtrs[gTlsHookLen] = p
+  inc gTlsHookLen
+
+proc tlsPopHookRaw*() {.inline, gcsafe.} =
+  if gTlsHookLen > 0:
+    dec gTlsHookLen
+
+proc tlsCountHookRaw*(p: pointer): int {.inline, gcsafe.} =
+  let n = min(gTlsHookLen, MaxTlsHookStack)
+  for i in 0 ..< n:
+    if gTlsHookPtrs[i] == p:
+      inc result

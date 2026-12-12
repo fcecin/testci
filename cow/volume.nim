@@ -50,11 +50,95 @@ type
     ns: CBytes
     lock: ptr Lock
 
+  CloseState = enum
+    csOpen
+    csClosing
+    csClosed
+
+  VolumeWriteKind* {.pure.} = enum
+    ## Kind of mutation that triggered `VolumeHooks.onWrite`.
+    Put
+    Patch
+    Clone
+    Del
+    DelRange
+    Commit
+    Link
+
+  VolumeWriteEvent* = object
+    ## Stack-allocated snapshot of volume metrics captured atomically right
+    ## after a mutation commits to RAM (and before `VolumeHooks.onWrite` runs
+    ## outside the volume lock).
+    kind*: VolumeWriteKind
+    opCount*: int          ## Ops added by this call (e.g. `batch.ops.len` for `Commit`).
+    pendingOps*: int       ## Total uncommitted ops buffered for the next `flush()`.
+    pendingBytes*: int64   ## Total uncommitted encoded WAL bytes currently buffered.
+    walBytes*: int64       ## Current `wal.cow` size in bytes.
+    snapshotBytes*: int64  ## Current `snapshot.cow` size in bytes.
+    liveBytes*: uint64     ## Current live RAM arena bytes.
+    maxBytes*: uint64      ## Configured `maxBytes` quota (`0` = unlimited).
+    liveSnapshots*: int    ## Currently pinned `SnapId` snapshots.
+
+  VolumeFlushEvent* = object
+    ## Snapshot of durability metrics emitted right after a WAL frame is sealed
+    ## by `flush()`, `commit(flushNow = true)`, or `save()`'s pre-flush.
+    seqNo*: uint64         ## Durable WAL frame sequence number just sealed.
+    opsFlushed*: int       ## Number of ops committed in this WAL frame.
+    frameBytes*: int64     ## Encoded CRC32 WAL frame length in bytes.
+    walBytes*: int64       ## `wal.cow` byte size immediately after appending this frame.
+    snapshotBytes*: int64  ## Current `snapshot.cow` byte size.
+    synced*: bool          ## `true` if `fsync` was requested and completed.
+
+  VolumeSaveEvent* = object
+    ## Snapshot of compaction metrics emitted right after `save()` (or
+    ## automatic WAL compaction during `flush()`) writes a new snapshot.
+    seqNo*: uint64         ## Durable sequence number captured in `snapshot.cow`.
+    snapshotBytes*: int64  ## New `snapshot.cow` size in bytes.
+    liveKeys*: int         ## Live key count in the compacted snapshot.
+    liveBlocks*: int       ## Live deduplicated block count in the snapshot.
+    liveBytes*: uint64     ## Live RAM arena bytes at snapshot time.
+    autoCompacted*: bool   ## `true` if triggered automatically by `autoCompactWalBytes`.
+
+  Volume* = object
+    ## Copyable, thread-safe handle to a shared persistent Copy-on-Write volume.
+    raw: ptr VolumeState
+
+  VolumeHooks* = object
+    ## Bare-metal Layer 0 POD callback table (`supportsCopyMem == true`, zero
+    ## Nim GC references) attached once at `openVolume`.
+    ##
+    ## Every callback runs **outside** the volume's internal lock, so hooks may
+    ## freely invoke `v.flush()`, `v.save()`, `v.exportFrames()`, `v.stats()`,
+    ## etc. without deadlocking. Compose multiple independent policies with
+    ## `VolumeMux` (`cow/hooks.nim`).
+    ##
+    ## Threading contract: if `onClose` joins a background worker thread owned
+    ## by the hook, that worker thread must exit by dropping its handle copy
+    ## without calling `v.close()` (otherwise the worker would wait on the
+    ## in-progress `close()` that is joining it).
+    ctx*: pointer
+    onAttach*: proc(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].}
+    onWrite*: proc(ctx: pointer, v: Volume, ev: VolumeWriteEvent): Result[void, CowError] {.nimcall, gcsafe, raises: [].}
+    onFlush*: proc(ctx: pointer, v: Volume, ev: VolumeFlushEvent) {.nimcall, gcsafe, raises: [].}
+    onSave*: proc(ctx: pointer, v: Volume, ev: VolumeSaveEvent) {.nimcall, gcsafe, raises: [].}
+    onCrash*: proc(ctx: pointer, v: Volume, recoveredSeq: uint64) {.nimcall, gcsafe, raises: [].}
+    onClose*: proc(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].}
+    onDestroy*: proc(ctx: pointer) {.nimcall, gcsafe, raises: [].}
+
   VolumeState = object
     id: uint32
     dir: CBytes
     dirLock: DirLock
     lock: Lock
+    closeCond: Cond
+    closeState: CloseState
+    closingTid: int
+    activeHookCalls: int
+    hooksClosingDone: bool
+    closeFlushRequested: bool
+    closeHadErr: bool
+    closeErrKind: CowErrorKind
+    closeErrMsg: CBytes
     handleRefs: Atomic[int]
     closed: bool
     verifyOnRead: bool
@@ -83,10 +167,24 @@ type
     nsLocks: CVec[NsLockSlot]
     bitRotDetected: uint64
     crashesSimulated: uint64
+    hooks: VolumeHooks
 
-  Volume* = object
-    ## Copyable, thread-safe handle to a shared persistent Copy-on-Write volume.
-    raw: ptr VolumeState
+static:
+  doAssert supportsCopyMem(VolumeHooks)
+
+func isEmpty*(h: VolumeHooks): bool {.inline.} =
+  ## Returns `true` if `h` has no callbacks and a nil `ctx`.
+  h.ctx.isNil and h.onAttach.isNil and h.onWrite.isNil and h.onFlush.isNil and
+    h.onSave.isNil and h.onCrash.isNil and h.onClose.isNil and h.onDestroy.isNil
+
+proc destroy*(h: var VolumeHooks) {.inline, gcsafe.} =
+  ## Idempotently destroys an unconsumed `VolumeHooks` (e.g. a `mux.toHooks()`
+  ## or `chainVolumeHooks(...)` value aborted before calling `openVolume`).
+  let d = h.onDestroy
+  let c = h.ctx
+  h = default(VolumeHooks)
+  if not d.isNil:
+    d(c)
 
 # --- Arena <-> Persistent CoW BTree value refcount hooks ---------------------
 
@@ -293,6 +391,36 @@ proc appendRawDelRangeOp(b: var CBuf, startKey: string, hasStop: bool, stopKey: 
 
 # --- Lifecycle & handle refcounting ------------------------------------------
 
+proc destroyVolumeHooks(h: var VolumeHooks) {.inline, gcsafe.} =
+  destroy(h)
+
+proc makeWriteEventLocked(
+    st: ptr VolumeState, kind: VolumeWriteKind, opCount: int
+): VolumeWriteEvent {.inline, gcsafe.} =
+  VolumeWriteEvent(
+    kind: kind,
+    opCount: opCount,
+    pendingOps: st.pendingOpCount,
+    pendingBytes: int64(st.pendingOpBuf.len),
+    walBytes: st.walSize,
+    snapshotBytes: st.snapSize,
+    liveBytes: st.arena.liveBytes,
+    maxBytes: st.arena.maxBytes,
+    liveSnapshots: st.liveSnapshotCount,
+  )
+
+proc makeSaveEventLocked(
+    st: ptr VolumeState, autoCompacted: bool
+): VolumeSaveEvent {.inline, gcsafe.} =
+  VolumeSaveEvent(
+    seqNo: st.durableFrameSeq,
+    snapshotBytes: st.snapSize,
+    liveKeys: st.entries.len,
+    liveBlocks: st.arena.liveBlocks,
+    liveBytes: st.arena.liveBytes,
+    autoCompacted: autoCompacted,
+  )
+
 proc closeWalHandleLocked(st: ptr VolumeState) {.gcsafe.} =
   closeOsFile(st.walFile)
 
@@ -300,8 +428,13 @@ proc destroyState(raw: ptr VolumeState) {.gcsafe.} =
   if raw.isNil:
     return
   unregisterVolume(raw.id)
+  var hooksToDestroy: VolumeHooks
   withLock raw.lock:
     raw.closed = true
+    raw.closeState = csClosed
+    raw.hooksClosingDone = true
+    hooksToDestroy = raw.hooks
+    raw.hooks = default(VolumeHooks)
     closeWalHandleLocked(raw)
     releaseDirLock(raw.dirLock)
     raw.entries.clear()
@@ -320,29 +453,133 @@ proc destroyState(raw: ptr VolumeState) {.gcsafe.} =
         deinitLock(raw.nsLocks[i].lock[])
         cFree(raw.nsLocks[i].lock)
     raw.nsLocks.freeVec()
+    freeCBytes(raw.closeErrMsg)
     freeCBytes(raw.dir)
+  deinitCond(raw.closeCond)
   deinitLock(raw.lock)
   cFree(raw)
+  destroyVolumeHooks(hooksToDestroy)
+
+proc closeRawFromDestroy(raw: ptr VolumeState) {.gcsafe.}
+
+proc retainVolumeRef(raw: ptr VolumeState) {.inline, gcsafe.} =
+  if not raw.isNil:
+    discard raw.handleRefs.fetchAdd(1, moRelaxed)
+
+proc dropVolumeRef(raw: ptr VolumeState) {.gcsafe.} =
+  if not raw.isNil:
+    if raw.handleRefs.fetchSub(1, moAcquireRelease) == 1:
+      var needClose = false
+      withLock raw.lock:
+        needClose = raw.closeState == csOpen and not raw.hooks.onClose.isNil
+      if needClose:
+        raw.handleRefs.store(1, moRelease)
+        closeRawFromDestroy(raw)
+        return
+      destroyState(raw)
 
 proc `=destroy`*(v: Volume) =
-  if not v.raw.isNil:
-    if v.raw.handleRefs.fetchSub(1, moAcquireRelease) == 1:
-      destroyState(v.raw)
+  dropVolumeRef(v.raw)
 
 proc `=copy`*(dest: var Volume, src: Volume) =
   if dest.raw == src.raw:
     return
   if not src.raw.isNil:
     discard src.raw.handleRefs.fetchAdd(1, moRelaxed)
-  if not dest.raw.isNil:
-    if dest.raw.handleRefs.fetchSub(1, moAcquireRelease) == 1:
-      destroyState(dest.raw)
+  dropVolumeRef(dest.raw)
   dest.raw = src.raw
 
 proc `=dup`*(src: Volume): Volume =
   if not src.raw.isNil:
     discard src.raw.handleRefs.fetchAdd(1, moRelaxed)
   result.raw = src.raw
+
+proc tryEnterVolHookLocked(st: ptr VolumeState, allowDuringClosing: bool): bool {.inline, gcsafe.} =
+  if st.closeState == csClosed or st.hooksClosingDone:
+    return false
+  if st.closeState == csClosing and not allowDuringClosing:
+    return false
+  inc st.activeHookCalls
+  true
+
+proc leaveVolHook(raw: ptr VolumeState) {.inline, gcsafe.} =
+  tlsPopHookRaw()
+  withLock raw.lock:
+    dec raw.activeHookCalls
+    if raw.closeState == csClosing:
+      broadcast(raw.closeCond)
+
+proc fireWriteHook(v: Volume, ev: VolumeWriteEvent): Result[void, CowError] {.gcsafe.} =
+  let raw = v.raw
+  let fn = raw.hooks.onWrite
+  if fn.isNil:
+    return ok()
+  retainVolumeRef(raw)
+  defer:
+    dropVolumeRef(raw)
+  var entered = false
+  withLock raw.lock:
+    entered = tryEnterVolHookLocked(raw, allowDuringClosing = false)
+  if not entered:
+    return ok()
+  tlsPushHookRaw(raw)
+  defer:
+    leaveVolHook(raw)
+  fn(raw.hooks.ctx, v, ev)
+
+proc fireFlushHook(v: Volume, ev: VolumeFlushEvent) {.gcsafe.} =
+  let raw = v.raw
+  let fn = raw.hooks.onFlush
+  if fn.isNil:
+    return
+  retainVolumeRef(raw)
+  defer:
+    dropVolumeRef(raw)
+  var entered = false
+  withLock raw.lock:
+    entered = tryEnterVolHookLocked(raw, allowDuringClosing = true)
+  if not entered:
+    return
+  tlsPushHookRaw(raw)
+  defer:
+    leaveVolHook(raw)
+  fn(raw.hooks.ctx, v, ev)
+
+proc fireSaveHook(v: Volume, ev: VolumeSaveEvent) {.gcsafe.} =
+  let raw = v.raw
+  let fn = raw.hooks.onSave
+  if fn.isNil:
+    return
+  retainVolumeRef(raw)
+  defer:
+    dropVolumeRef(raw)
+  var entered = false
+  withLock raw.lock:
+    entered = tryEnterVolHookLocked(raw, allowDuringClosing = true)
+  if not entered:
+    return
+  tlsPushHookRaw(raw)
+  defer:
+    leaveVolHook(raw)
+  fn(raw.hooks.ctx, v, ev)
+
+proc fireCrashHook(v: Volume, recoveredSeq: uint64) {.gcsafe.} =
+  let raw = v.raw
+  let fn = raw.hooks.onCrash
+  if fn.isNil:
+    return
+  retainVolumeRef(raw)
+  defer:
+    dropVolumeRef(raw)
+  var entered = false
+  withLock raw.lock:
+    entered = tryEnterVolHookLocked(raw, allowDuringClosing = false)
+  if not entered:
+    return
+  tlsPushHookRaw(raw)
+  defer:
+    leaveVolHook(raw)
+  fn(raw.hooks.ctx, v, recoveredSeq)
 
 func isNil*(v: Volume): bool {.inline.} =
   ## Returns `true` if `v` is an uninitialized `Volume` handle.
@@ -816,11 +1053,31 @@ proc recoverFromBuffersLocked(
   )
   ok((st.durableFrameSeq, truncated))
 
+type
+  FlushHookInfo = object
+    didFlush: bool
+    flushEv: VolumeFlushEvent
+    didAutoSave: bool
+    saveEv: VolumeSaveEvent
+
+  SaveHookInfo = object
+    didPreFlush: bool
+    preFlushEv: VolumeFlushEvent
+    didSave: bool
+    saveEv: VolumeSaveEvent
+
 proc flushLocked(
-    st: ptr VolumeState, sync: bool, allowAutoCompact = true
+    st: ptr VolumeState,
+    sync: bool,
+    allowAutoCompact = true,
+    outInfo: ptr FlushHookInfo = nil,
 ): Result[uint64, CowError] {.gcsafe.}
 
-proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] {.gcsafe.} =
+proc saveLocked(
+    st: ptr VolumeState,
+    autoCompacted = false,
+    outInfo: ptr SaveHookInfo = nil,
+): Result[uint64, CowError] {.gcsafe.} =
   ## Atomically writes a deduplicated snapshot (`tmp -> fsync -> rename -> fsyncDir -> truncate WAL`).
   ## On directory volumes with pending ops (when WAL is not poisoned), flushes pending
   ## ops to `wal.cow` FIRST so even if `fsyncDir` fails and a subsequent power loss loses
@@ -828,9 +1085,13 @@ proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] {.gcsafe.} =
   if st.pendingOpCount > 0 and st.durableFrameSeq >= high(uint64) - 1'u64:
     return err(cowErr(cowFull, "WAL sequence space exhausted"))
   if st.dir.len > 0 and st.trackWal and st.pendingOpCount > 0 and not st.walPoisoned:
-    let fr = flushLocked(st, sync = true, allowAutoCompact = false)
+    var preInfo: FlushHookInfo
+    let fr = flushLocked(st, sync = true, allowAutoCompact = false, outInfo = addr preInfo)
     if fr.isErr:
       return err(fr.error)
+    if not outInfo.isNil and preInfo.didFlush:
+      outInfo.didPreFlush = true
+      outInfo.preFlushEv = preInfo.flushEv
   let targetSeq =
     if st.pendingOpCount > 0: st.durableFrameSeq + 1'u64
     else: st.durableFrameSeq
@@ -877,6 +1138,9 @@ proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] {.gcsafe.} =
     st.pendingOpCount = 0
     st.snapSize = int64(encoded.len)
     st.walDirSynced = false
+    if not outInfo.isNil:
+      outInfo.didSave = true
+      outInfo.saveEv = makeSaveEventLocked(st, autoCompacted = autoCompacted)
     let dr = fsyncDir(dirStr)
     if dr.isErr:
       return err(dr.error)
@@ -896,6 +1160,9 @@ proc saveLocked(st: ptr VolumeState): Result[uint64, CowError] {.gcsafe.} =
     st.pendingOpCount = 0
     st.snapSize = int64(encoded.len)
     st.walSize = 0'i64
+    if not outInfo.isNil:
+      outInfo.didSave = true
+      outInfo.saveEv = makeSaveEventLocked(st, autoCompacted = autoCompacted)
   ok(st.durableFrameSeq)
 
 proc shouldAutoCompactLocked(st: ptr VolumeState): bool {.inline, gcsafe.} =
@@ -911,7 +1178,10 @@ proc shouldAutoCompactLocked(st: ptr VolumeState): bool {.inline, gcsafe.} =
   st.walSize >= threshold
 
 proc flushLocked(
-    st: ptr VolumeState, sync: bool, allowAutoCompact = true
+    st: ptr VolumeState,
+    sync: bool,
+    allowAutoCompact = true,
+    outInfo: ptr FlushHookInfo = nil,
 ): Result[uint64, CowError] {.gcsafe.} =
   if not st.trackWal:
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
@@ -919,9 +1189,10 @@ proc flushLocked(
     return ok(st.durableFrameSeq)
   if st.durableFrameSeq >= high(uint64) - 1'u64:
     return err(cowErr(cowFull, "WAL sequence space exhausted"))
+  let opsFlushed = st.pendingOpCount
   let nextSeq = st.durableFrameSeq + 1'u64
   let frameRes = buildWalFrameFromRawOps(
-    nextSeq, st.pendingOpCount, st.pendingOpBuf.data, st.pendingOpBuf.len
+    nextSeq, opsFlushed, st.pendingOpBuf.data, st.pendingOpBuf.len
   )
   if frameRes.isErr:
     return err(frameRes.error)
@@ -936,10 +1207,25 @@ proc flushLocked(
   st.durableFrameSeq = nextSeq
   st.pendingOpBuf.clear()
   st.pendingOpCount = 0
+  if not outInfo.isNil:
+    outInfo.didFlush = true
+    outInfo.flushEv = VolumeFlushEvent(
+      seqNo: nextSeq,
+      opsFlushed: opsFlushed,
+      frameBytes: int64(frame.len),
+      walBytes: st.walSize,
+      snapshotBytes: st.snapSize,
+      synced: sync,
+    )
   if allowAutoCompact and shouldAutoCompactLocked(st):
     # Frame is already durable; best-effort auto-compaction failure must not
-    # falsely report that the durable flush failed.
-    discard saveLocked(st)
+    # falsely report that the durable flush failed. Report `onSave` whenever
+    # snapshot rename made the new snapshot live (even if trailing fsyncDir/truncate failed).
+    var saveInfo: SaveHookInfo
+    discard saveLocked(st, autoCompacted = true, outInfo = addr saveInfo)
+    if not outInfo.isNil and saveInfo.didSave:
+      outInfo.didAutoSave = true
+      outInfo.saveEv = saveInfo.saveEv
   ok(nextSeq)
 
 # --- Batch pre-validation (ensures true all-or-nothing atomicity) ------------
@@ -1040,6 +1326,7 @@ proc openVolume*(
     autoCompactWalRatio = 2,
     allowTruncateCorruptMidWal = false,
     trackWal = true,
+    hooks: VolumeHooks = default(VolumeHooks),
 ): Result[Volume, CowError] =
   ## Opens a persistent Copy-on-Write shared memory volume.
   ## * `dir = ""`: RAM-backed volume (identical CRC32 WAL & snapshot framing in
@@ -1053,7 +1340,12 @@ proc openVolume*(
   ##   touching unrelated files or bypassing an active lock.
   ## * `autoCompactWalBytes > 0`: automatically runs `save()` after `flush()`
   ##   whenever `walBytes >= max(autoCompactWalBytes, liveBytes * autoCompactWalRatio)`.
+  ## * `hooks`: optional Layer 0 POD callback table (or `VolumeMux.toHooks()`).
+  ##   Ownership transfers immediately on call: if opening or `onAttach` fails,
+  ##   `hooks.onDestroy(hooks.ctx)` is guaranteed to run.
+  var ownedHooks = hooks
   if dir.len > 0 and not trackWal:
+    destroyVolumeHooks(ownedHooks)
     return err(cowErr(cowInvalidArg, "trackWal=false is only valid for RAM-only volumes"))
   var dirLock: DirLock
   if dir.len > 0:
@@ -1063,12 +1355,15 @@ proc openVolume*(
           os.createDir(dir)
           discard fsyncDir(parentDir(dir))
         else:
+          destroyVolumeHooks(ownedHooks)
           return err(cowErr(cowNotFound, "volume directory does not exist: `" & dir & "`"))
     except CatchableError as e:
+      destroyVolumeHooks(ownedHooks)
       return err(cowErr(cowIo, "cannot prepare volume directory `" & dir & "`: " & e.msg))
     # CRITICAL: acquire exclusive lock BEFORE deleteData touches any files!
     let lkRes = acquireDirLock(dir)
     if lkRes.isErr:
+      destroyVolumeHooks(ownedHooks)
       return err(lkRes.error)
     dirLock = lkRes.value
     if deleteData:
@@ -1076,10 +1371,12 @@ proc openVolume*(
         let ur = unlinkFileSafe(path, syncDir = false)
         if ur.isErr:
           releaseDirLock(dirLock)
+          destroyVolumeHooks(ownedHooks)
           return err(ur.error)
       let dr = fsyncDir(dir)
       if dr.isErr:
         releaseDirLock(dirLock)
+        destroyVolumeHooks(ownedHooks)
         return err(dr.error)
 
   let raw = cast[ptr VolumeState](cCalloc(1, sizeof(VolumeState)))
@@ -1090,12 +1387,15 @@ proc openVolume*(
   raw.autoCompactWalBytes = max(0, autoCompactWalBytes)
   raw.autoCompactWalRatio = max(0, autoCompactWalRatio)
   raw.allowTruncateCorruptMidWal = allowTruncateCorruptMidWal
+  raw.hooks = ownedHooks
+  ownedHooks = default(VolumeHooks)
   raw.arena = initArena(0'u32, maxBytes = maxBytes)
   raw.entries = initBTree[string, LiveEntry]()
   # Keep handleRefs = 0 until file reads and WAL recovery succeed so `volumeById`
   # can never hand out a handle to a half-opened or failing volume!
   raw.handleRefs.store(0, moRelaxed)
   initLock(raw.lock)
+  initCond(raw.closeCond)
   discard allocAndRegisterVolume(raw)
 
   if dir.len > 0:
@@ -1125,48 +1425,151 @@ proc openVolume*(
       return err(recErr)
 
   raw.handleRefs.store(1, moRelease)
-  ok(Volume(raw: raw))
+  let vol = Volume(raw: raw)
+  if not raw.hooks.onAttach.isNil:
+    let ar = raw.hooks.onAttach(raw.hooks.ctx, vol)
+    if ar.isErr:
+      # Tear down without invoking `onClose` (attach never succeeded); dropping
+      # `vol` runs `destroyState` -> `onDestroy(ctx)` once `handleRefs` hits 0.
+      unregisterVolume(raw.id)
+      withLock raw.lock:
+        raw.closed = true
+        raw.closeState = csClosed
+        raw.hooksClosingDone = true
+        closeWalHandleLocked(raw)
+        releaseDirLock(raw.dirLock)
+        raw.entries.clear()
+        clearSnapshotsLocked(raw)
+        raw.scratchSlots.clear()
+        raw.pendingOpBuf.clear()
+        raw.pendingOpCount = 0
+        raw.arena.resetAll()
+        broadcast(raw.closeCond)
+      return err(ar.error)
+    var closedInAttach = false
+    withLock raw.lock:
+      closedInAttach = raw.closed or raw.closeState != csOpen
+    if closedInAttach:
+      return err(cowErr(cowClosed, "volume was closed during onAttach"))
+  ok(vol)
 
-proc close*(v: Volume, flushFirst: bool): Result[void, CowError] {.discardable.} =
-  ## Closes `v`, optionally flushing buffered writes first (propagating any
-  ## flush error while still releasing the lock and memory), unregisters `v.id`,
-  ## and releases all arena blocks and snapshots. Safe to call more than once.
+proc close*(v: Volume, flushFirst: bool): Result[void, CowError] {.discardable, gcsafe.} =
+  ## Closes `v`, flushing buffered writes before `onClose` when `flushFirst = true`
+  ## (so durability/replication hooks observe the final `onFlush`/`onSave`),
+  ## waiting for in-flight hook callbacks to drain, invoking `VolumeHooks.onClose`
+  ## while `v` is still live, unregistering `v.id`, and releasing all arena blocks,
+  ## snapshots, and the directory lock.
+  ## Safe to call concurrently or more than once.
   if v.raw.isNil:
     return ok()
-  unregisterVolume(v.raw.id)
+  let raw = v.raw
+  retainVolumeRef(raw)
+  defer:
+    dropVolumeRef(raw)
+  var runOnClose = false
+  var preFlushInfo: FlushHookInfo
   var flushErr: CowError
   var hadFlushErr = false
-  withLock v.raw.lock:
-    if v.raw.closed:
+  withLock raw.lock:
+    if raw.closeState == csClosed:
+      if raw.closeHadErr:
+        return err(cowErr(raw.closeErrKind, raw.closeErrMsg.toString()))
       return ok()
-    if flushFirst and v.raw.trackWal and v.raw.pendingOpCount > 0:
-      let fr = flushLocked(v.raw, sync = true)
+    if raw.closeState == csClosing:
+      if flushFirst:
+        raw.closeFlushRequested = true
+      when compileOption("threads"):
+        if getThreadId() == raw.closingTid:
+          return ok()
+        while raw.closeState != csClosed:
+          wait(raw.closeCond, raw.lock)
+      if raw.closeHadErr:
+        return err(cowErr(raw.closeErrKind, raw.closeErrMsg.toString()))
+      return ok()
+    raw.closeState = csClosing
+    raw.closeFlushRequested = flushFirst
+    when compileOption("threads"):
+      raw.closingTid = getThreadId()
+    let myDepth = tlsCountHookRaw(raw)
+    while raw.activeHookCalls > myDepth:
+      wait(raw.closeCond, raw.lock)
+    if flushFirst and raw.trackWal and raw.pendingOpCount > 0:
+      let fr = flushLocked(raw, sync = true, outInfo = addr preFlushInfo)
       if fr.isErr:
         flushErr = fr.error
         hadFlushErr = true
-    v.raw.closed = true
-    closeWalHandleLocked(v.raw)
-    releaseDirLock(v.raw.dirLock)
-    v.raw.entries.clear()
-    clearSnapshotsLocked(v.raw)
-    v.raw.scratchSlots.clear()
-    v.raw.pendingOpBuf.clear()
-    v.raw.pendingOpCount = 0
-    v.raw.arena.resetAll()
-  if hadFlushErr:
-    return err(flushErr)
+    runOnClose = not raw.hooks.onClose.isNil
+
+  if preFlushInfo.didFlush:
+    fireFlushHook(v, preFlushInfo.flushEv)
+  if preFlushInfo.didAutoSave:
+    fireSaveHook(v, preFlushInfo.saveEv)
+
+  var closeErr: CowError
+  var hadCloseErr = false
+  if runOnClose:
+    let cr = raw.hooks.onClose(raw.hooks.ctx, v)
+    if cr.isErr:
+      closeErr = cr.error
+      hadCloseErr = true
+
+  var finalErr: CowError
+  var hasFinalErr = false
+  withLock raw.lock:
+    raw.hooksClosingDone = true
+    let myDepth = tlsCountHookRaw(raw)
+    while raw.activeHookCalls > myDepth:
+      wait(raw.closeCond, raw.lock)
+    if (flushFirst or raw.closeFlushRequested) and raw.trackWal and raw.pendingOpCount > 0:
+      let fr = flushLocked(raw, sync = true)
+      if fr.isErr and not hadFlushErr:
+        flushErr = fr.error
+        hadFlushErr = true
+    # Never let a hook close error mask a real WAL durability flushFirst error!
+    if hadFlushErr:
+      finalErr = flushErr
+      hasFinalErr = true
+    elif hadCloseErr:
+      finalErr = closeErr
+      hasFinalErr = true
+    if hasFinalErr:
+      raw.closeHadErr = true
+      raw.closeErrKind = finalErr.kind
+      freeCBytes(raw.closeErrMsg)
+      raw.closeErrMsg = initCBytes(finalErr.msg)
+    raw.closed = true
+    closeWalHandleLocked(raw)
+    releaseDirLock(raw.dirLock)
+    raw.entries.clear()
+    clearSnapshotsLocked(raw)
+    raw.scratchSlots.clear()
+    raw.pendingOpBuf.clear()
+    raw.pendingOpCount = 0
+    raw.arena.resetAll()
+
+  unregisterVolume(raw.id)
+  withLock raw.lock:
+    raw.closeState = csClosed
+    broadcast(raw.closeCond)
+
+  if hasFinalErr:
+    return err(finalErr)
   ok()
 
 proc close*(v: Volume) =
-  ## Closes `v` without flushing uncommitted pending writes (`flushFirst = false`),
-  ## releasing its directory lock, snapshots, and arena memory.
+  ## Closes `v` cleanly (`onClose` hooks still run; if no hooks are attached,
+  ## uncommitted pending writes are not flushed), releasing its directory lock,
+  ## snapshots, and arena memory.
   ##
   ## Note: intentionally returns `void` and defaults to `flushFirst = false`
-  ## (explicit transaction semantics) so `defer: vol.close()` or tail calls in
-  ## `{.async.}` procs never commit partial work on error exit or trigger
-  ## non-void tail-expression issues. Pass `close(flushFirst = true)` to flush
-  ## and check any flush error.
+  ## (explicit transaction semantics when unhooked) so `defer: vol.close()` or
+  ## tail calls in `{.async.}` procs never commit partial work on error exit or
+  ## trigger non-void tail-expression issues. Pass `close(flushFirst = true)` to
+  ## guarantee a final flush and check any error.
   discard close(v, flushFirst = false)
+
+proc closeRawFromDestroy(raw: ptr VolumeState) {.gcsafe.} =
+  discard close(Volume(raw: raw), flushFirst = false)
 
 proc stats*(v: Volume): CowStats =
   ## Returns a deterministic snapshot of volume accounting metrics.
@@ -1177,9 +1580,11 @@ proc stats*(v: Volume): CowStats =
       liveKeys: v.raw.entries.len,
       liveBlocks: v.raw.arena.liveBlocks,
       liveBytes: v.raw.arena.liveBytes,
+      maxBytes: v.raw.arena.maxBytes,
       liveSnapshots: v.raw.liveSnapshotCount,
       pinnedScratch: v.raw.scratchSlots.len,
       pendingOps: v.raw.pendingOpCount,
+      pendingBytes: int64(v.raw.pendingOpBuf.len),
       durableFrameSeq: v.raw.durableFrameSeq,
       walBytes: v.raw.walSize,
       snapshotBytes: v.raw.snapSize,
@@ -1201,6 +1606,9 @@ proc putEx*(
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if uint64(key.len) > uint64(high(uint32)):
     return err(cowErr(cowFull, "key exceeds 4GB limit"))
+  var outHandle: BlockRef
+  var outExisted = false
+  var writeEv: VolumeWriteEvent
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -1225,7 +1633,14 @@ proc putEx*(
     if v.raw.trackWal:
       appendRawPutOp(v.raw.pendingOpBuf, key, data)
       inc v.raw.pendingOpCount
-    return ok((h, existed))
+    outHandle = h
+    outExisted = existed
+    if not v.raw.hooks.onWrite.isNil:
+      writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Put, 1)
+  let hr = fireWriteHook(v, writeEv)
+  if hr.isErr:
+    return err(hr.error)
+  ok((outHandle, outExisted))
 
 proc put*(v: Volume, key: string, data: openArray[byte]): Result[BlockRef, CowError] =
   ## Stores `data` under binary `key` (copy-on-write; old snapshots stay frozen)
@@ -1268,6 +1683,8 @@ proc putIfVersion*(
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if uint64(key.len) > uint64(high(uint32)):
     return err(cowErr(cowFull, "key exceeds 4GB limit"))
+  var outMeta: EntryMeta
+  var writeEv: VolumeWriteEvent
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -1301,7 +1718,13 @@ proc putIfVersion*(
       appendRawPutOp(v.raw.pendingOpBuf, key, data)
       inc v.raw.pendingOpCount
     let hdr = v.raw.arena.slots[int(h.slot)].hdr
-    return ok(EntryMeta(handle: h, version: ver, size: hdr.len, crc: hdr.crc))
+    outMeta = EntryMeta(handle: h, version: ver, size: hdr.len, crc: hdr.crc)
+    if not v.raw.hooks.onWrite.isNil:
+      writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Put, 1)
+  let hr = fireWriteHook(v, writeEv)
+  if hr.isErr:
+    return err(hr.error)
+  ok(outMeta)
 
 proc putIfVersion*(
     v: Volume, key: uint64, expectedVersion: uint64, data: openArray[byte]
@@ -1324,6 +1747,8 @@ proc patch*(
     return err(cowErr(cowFull, "patch offset exceeds 4GB limit"))
   if uint64(key.len) > uint64(high(uint32)):
     return err(cowErr(cowFull, "key exceeds 4GB limit"))
+  var outHandle: BlockRef
+  var writeEv: VolumeWriteEvent
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -1334,7 +1759,13 @@ proc patch*(
     if v.raw.trackWal:
       appendRawPatchOp(v.raw.pendingOpBuf, key, uint32(offset), delta)
       inc v.raw.pendingOpCount
-    return ok(r.value)
+    outHandle = r.value
+    if not v.raw.hooks.onWrite.isNil:
+      writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Patch, 1)
+  let hr = fireWriteHook(v, writeEv)
+  if hr.isErr:
+    return err(hr.error)
+  ok(outHandle)
 
 proc patch*(
     v: Volume, key: uint64, offset: int, delta: openArray[byte]
@@ -1349,6 +1780,8 @@ proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, CowError] =
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if uint64(srcKey.len) > uint64(high(uint32)) or uint64(dstKey.len) > uint64(high(uint32)):
     return err(cowErr(cowFull, "key exceeds 4GB limit"))
+  var outHandle: BlockRef
+  var writeEv: VolumeWriteEvent
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -1373,7 +1806,13 @@ proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, CowError] =
     if v.raw.trackWal:
       appendRawCloneOp(v.raw.pendingOpBuf, srcKey, dstKey)
       inc v.raw.pendingOpCount
-    return ok(entryHandle(v.raw.id, srcEnt))
+    outHandle = entryHandle(v.raw.id, srcEnt)
+    if not v.raw.hooks.onWrite.isNil:
+      writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Clone, 1)
+  let hr = fireWriteHook(v, writeEv)
+  if hr.isErr:
+    return err(hr.error)
+  ok(outHandle)
 
 proc clone*(v: Volume, srcKey, dstKey: uint64): Result[BlockRef, CowError] =
   v.clone(cowKey(srcKey), cowKey(dstKey))
@@ -1383,6 +1822,8 @@ proc del*(v: Volume, key: string): Result[bool, CowError] =
   ## the block pinned until that snapshot is released.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
+  var outExisted = false
+  var writeEv: VolumeWriteEvent
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -1395,7 +1836,14 @@ proc del*(v: Volume, key: string): Result[bool, CowError] =
       if v.raw.trackWal:
         appendRawDelOp(v.raw.pendingOpBuf, key)
         inc v.raw.pendingOpCount
-    return ok(existed)
+      if not v.raw.hooks.onWrite.isNil:
+        writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Del, 1)
+    outExisted = existed
+  if outExisted:
+    let hr = fireWriteHook(v, writeEv)
+    if hr.isErr:
+      return err(hr.error)
+  ok(outExisted)
 
 proc del*(v: Volume, key: uint64): Result[bool, CowError] =
   v.del(cowKey(key))
@@ -1415,6 +1863,8 @@ proc delRange*(
   let ek = if hasStop: stopKey.get() else: ""
   if uint64(sk.len) > uint64(high(uint32)) or uint64(ek.len) > uint64(high(uint32)):
     return err(cowErr(cowFull, "key exceeds 4GB limit"))
+  var outCount = 0
+  var writeEv: VolumeWriteEvent
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -1432,7 +1882,14 @@ proc delRange*(
       if v.raw.trackWal:
         appendRawDelRangeOp(v.raw.pendingOpBuf, sk, hasStop, ek)
         inc v.raw.pendingOpCount
-    return ok(count)
+      if not v.raw.hooks.onWrite.isNil:
+        writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.DelRange, 1)
+    outCount = count
+  if outCount > 0:
+    let hr = fireWriteHook(v, writeEv)
+    if hr.isErr:
+      return err(hr.error)
+  ok(outCount)
 
 proc delRange*(v: Volume, startKey, stopKey: string): Result[int, CowError] =
   ## Deletes all keys in bounded half-open byte range `[startKey, stopKey)`.
@@ -1456,6 +1913,8 @@ proc commit*(
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if batch.ops.len == 0:
     return ok()
+  var writeEv: VolumeWriteEvent
+  var flushInfo: FlushHookInfo
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -1474,10 +1933,11 @@ proc commit*(
       defer: batchBuf.freeBuf()
       for op in batch.ops:
         appendEncodedOp(batchBuf, op)
+      let opsFlushed = v.raw.pendingOpCount + batch.ops.len
       let nextSeq = v.raw.durableFrameSeq + 1'u64
       let frameRes = buildWalFrameFromRawOps(
         nextSeq,
-        v.raw.pendingOpCount + batch.ops.len,
+        opsFlushed,
         v.raw.pendingOpBuf.data,
         v.raw.pendingOpBuf.len,
         batchBuf.asOpenArray(),
@@ -1499,18 +1959,47 @@ proc commit*(
         let r = applyOpLocked(v.raw, op)
         if r.isErr:
           return err(r.error)
+      flushInfo.didFlush = true
+      flushInfo.flushEv = VolumeFlushEvent(
+        seqNo: nextSeq,
+        opsFlushed: opsFlushed,
+        frameBytes: int64(frame.len),
+        walBytes: v.raw.walSize,
+        snapshotBytes: v.raw.snapSize,
+        synced: sync,
+      )
       if shouldAutoCompactLocked(v.raw):
-        discard saveLocked(v.raw)
-      return ok()
+        var saveInfo: SaveHookInfo
+        discard saveLocked(v.raw, autoCompacted = true, outInfo = addr saveInfo)
+        if saveInfo.didSave:
+          flushInfo.didAutoSave = true
+          flushInfo.saveEv = saveInfo.saveEv
+      if not v.raw.hooks.onWrite.isNil:
+        writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Commit, batch.ops.len)
+    else:
+      for op in batch.ops:
+        let r = applyOpLocked(v.raw, op)
+        if r.isErr:
+          return err(r.error)
+        if v.raw.trackWal:
+          appendEncodedOp(v.raw.pendingOpBuf, op)
+          inc v.raw.pendingOpCount
+      if not v.raw.hooks.onWrite.isNil:
+        writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Commit, batch.ops.len)
 
-    for op in batch.ops:
-      let r = applyOpLocked(v.raw, op)
-      if r.isErr:
-        return err(r.error)
-      if v.raw.trackWal:
-        appendEncodedOp(v.raw.pendingOpBuf, op)
-        inc v.raw.pendingOpCount
-    return ok()
+  if not v.raw.hooks.isEmpty:
+    let raw = v.raw
+    retainVolumeRef(raw)
+    defer:
+      dropVolumeRef(raw)
+    let hr = fireWriteHook(v, writeEv)
+    if flushInfo.didFlush:
+      fireFlushHook(v, flushInfo.flushEv)
+    if flushInfo.didAutoSave:
+      fireSaveHook(v, flushInfo.saveEv)
+    if hr.isErr:
+      return err(hr.error)
+  ok()
 
 # --- Volatile-to-Durable Promotion (zero-copy ingress -> storage) ------------
 
@@ -1539,6 +2028,8 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if uint64(key.len) > uint64(high(uint32)):
     return err(cowErr(cowFull, "key exceeds 4GB limit"))
+  var outMeta: EntryMeta
+  var writeEv: VolumeWriteEvent
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -1573,7 +2064,13 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
         var empty: array[0, byte]
         appendRawPutOp(v.raw.pendingOpBuf, key, empty)
       inc v.raw.pendingOpCount
-    return ok(EntryMeta(handle: h, version: ver, size: hdr.len, crc: hdr.crc))
+    outMeta = EntryMeta(handle: h, version: ver, size: hdr.len, crc: hdr.crc)
+    if not v.raw.hooks.onWrite.isNil:
+      writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Link, 1)
+  let hr = fireWriteHook(v, writeEv)
+  if hr.isErr:
+    return err(hr.error)
+  ok(outMeta)
 
 proc link*(v: Volume, h: BlockRef, key: uint64): Result[EntryMeta, CowError] =
   v.link(h, cowKey(key))
@@ -2541,10 +3038,22 @@ proc flush*(v: Volume, sync = true): Result[uint64, CowError] =
   ## Seals all buffered writes into one atomic CRC32-protected WAL frame.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
+  var info: FlushHookInfo
+  var res: Result[uint64, CowError]
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
-    return flushLocked(v.raw, sync = sync)
+    res = flushLocked(v.raw, sync = sync, outInfo = addr info)
+  if info.didFlush or info.didAutoSave:
+    let raw = v.raw
+    retainVolumeRef(raw)
+    defer:
+      dropVolumeRef(raw)
+    if info.didFlush:
+      fireFlushHook(v, info.flushEv)
+    if info.didAutoSave:
+      fireSaveHook(v, info.saveEv)
+  res
 
 proc save*(v: Volume): Result[uint64, CowError] =
   ## Compacts the entire current live volume into an atomic, deduplicated CRC32
@@ -2552,10 +3061,22 @@ proc save*(v: Volume): Result[uint64, CowError] =
   ## truncates the WAL only AFTER the snapshot rename is durable.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
+  var info: SaveHookInfo
+  var res: Result[uint64, CowError]
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
-    return saveLocked(v.raw)
+    res = saveLocked(v.raw, autoCompacted = false, outInfo = addr info)
+  if info.didPreFlush or info.didSave:
+    let raw = v.raw
+    retainVolumeRef(raw)
+    defer:
+      dropVolumeRef(raw)
+    if info.didPreFlush:
+      fireFlushHook(v, info.preFlushEv)
+    if info.didSave:
+      fireSaveHook(v, info.saveEv)
+  res
 
 proc exportFrames*(v: Volume, sinceSeq: uint64 = 0'u64): Result[seq[byte], CowError] =
   ## Exports raw CRC32-framed WAL bytes for all durable frames after `sinceSeq`
@@ -2926,6 +3447,7 @@ proc crash*(
   ##    recovers cleanly from the durable snapshot + surviving CRC32 WAL frames.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
+  var res: Result[tuple[recoveredSeq: uint64, truncatedTail: bool], CowError]
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -2970,7 +3492,7 @@ proc crash*(
       if wRes.isErr:
         return err(wRes.error)
       var validWalLen = wRes.value.len
-      return recoverFromBuffersLocked(
+      res = recoverFromBuffersLocked(
         v.raw, sRes.value.exists, sRes.value.data, wRes.value, validWalLen
       )
     else:
@@ -2980,17 +3502,19 @@ proc crash*(
       if extraGarbage.len > 0:
         v.raw.ramWal.addBytes(extraGarbage)
       var validWalLen = v.raw.ramWal.len
-      let rec = recoverFromBuffersLocked(
+      res = recoverFromBuffersLocked(
         v.raw,
         v.raw.ramSnap.len > 0,
         v.raw.ramSnap.asOpenArray(),
         v.raw.ramWal.asOpenArray(),
         validWalLen,
       )
-      if rec.isErr:
+      if res.isErr:
         # Keep ramWal rolled back to pre-garbage length if validation rejected it.
         v.raw.ramWal.setLen(origWalLen)
-        return err(rec.error)
+        return res
       v.raw.ramWal.setLen(validWalLen)
-      return rec
+  if res.isOk:
+    fireCrashHook(v, res.value.recoveredSeq)
+  res
 

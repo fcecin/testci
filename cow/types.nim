@@ -71,9 +71,11 @@ type
     liveKeys*: int
     liveBlocks*: int
     liveBytes*: uint64
+    maxBytes*: uint64
     liveSnapshots*: int
     pinnedScratch*: int
     pendingOps*: int
+    pendingBytes*: int64
     durableFrameSeq*: uint64
     walBytes*: int64
     snapshotBytes*: int64
