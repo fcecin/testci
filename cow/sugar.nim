@@ -388,3 +388,15 @@ proc delete*[T](col: Collection[T], pk: string) {.gcsafe, raises: [CowException]
   let r = col.del(pk)
   if r.isErr:
     raiseCow(r.error)
+
+# --- SegmentStore convenience operators --------------------------------------
+
+proc `[]`*(
+    s: SegmentStore, loc: SegmentLoc
+): string {.gcsafe, raises: [CowException].} =
+  ## Reads the CRC32-verified record at `loc` as a string, raising `CowException`
+  ## on missing segment, bad bounds, or bit-rot.
+  let r = s.readString(loc)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value

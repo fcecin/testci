@@ -1600,6 +1600,12 @@ proc append*(
       return err(hr.error)
   ok(outLoc)
 
+proc append*(
+    s: SegmentStore, segId: uint64, val: string, sync = false
+): Result[SegmentLoc, CowError] =
+  ## String convenience overload for `append`.
+  s.append(segId, val.toOpenArrayByte(0, val.len - 1), sync = sync)
+
 proc syncSegment*(s: SegmentStore, segId: uint64): Result[void, CowError] =
   ## Flushes & fsyncs segment `segId` (whether active or rotated, on both POSIX
   ## and Windows) and syncs its directory entry.
@@ -1760,6 +1766,19 @@ proc read*(
         inc s.raw.bitRotDetected
       return err(cowErr(cowBitRot, "segment checksum mismatch (bit-rot detected)"))
   ok(payload)
+
+proc readString*(
+    s: SegmentStore, loc: SegmentLoc, verifyCrc = true
+): Result[string, CowError] =
+  ## Reads a single record at `loc` via checked `pread` and returns it as a
+  ## Nim `string`.
+  let r = s.read(loc, verifyCrc = verifyCrc)
+  if r.isErr:
+    return err(r.error)
+  var outStr = newString(r.value.len)
+  if r.value.len > 0:
+    copyMem(addr outStr[0], unsafeAddr r.value[0], r.value.len)
+  ok(outStr)
 
 # --- Sidecar index (`.idx`) & atomic manifest metadata (`meta_*.meta`) -------
 

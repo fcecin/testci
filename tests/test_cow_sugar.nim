@@ -217,10 +217,22 @@ suite "nim-cow ergonomic sugar layer (cow/sugar)":
 
     var savedLoc: SegmentLoc
     withSegmentStore(segs, segDir, hooks = syncOnRotate(syncOnClose = true)):
-      savedLoc = segs.append(1'u64, cowBytes("2026-12-12 | rain 4mm")).get()
+      savedLoc = segs.append(1'u64, "2026-12-12 | rain 4mm").get()
 
     withSegmentStore(segs, segDir):
-      check cowString(segs.read(savedLoc).get()) == "2026-12-12 | rain 4mm"
+      check:
+        segs[savedLoc] == "2026-12-12 | rain 4mm"
+        segs.readString(savedLoc).get() == "2026-12-12 | rain 4mm"
+
+    withVolume(vol):
+      vol["eggs"] = "06"
+      let v1 = vol.stat("eggs").get().version
+      discard vol.patch("eggs", 1, "9").get()
+      check vol["eggs"] == "09"
+      let v2 = vol.stat("eggs").get().version
+      check vol.putIfVersion("eggs", v1, "99").isErr
+      discard vol.putIfVersion("eggs", v2, "11").get()
+      check vol["eggs"] == "11"
 
     # SegmentStore close error propagates on normal exit
     var caughtSegClose = false

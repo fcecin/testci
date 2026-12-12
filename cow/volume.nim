@@ -1813,6 +1813,18 @@ proc putIfVersion*(
 ): Result[EntryMeta, CowError] =
   v.putIfVersion(cowKey(key), expectedVersion, data)
 
+proc putIfVersion*(
+    v: Volume, key: string, expectedVersion: uint64, val: string
+): Result[EntryMeta, CowError] =
+  ## String convenience overload for optimistic Compare-And-Swap `putIfVersion`.
+  v.putIfVersion(key, expectedVersion, val.toOpenArrayByte(0, val.len - 1))
+
+proc putIfVersion*(
+    v: Volume, key: uint64, expectedVersion: uint64, val: string
+): Result[EntryMeta, CowError] =
+  ## String convenience overload for `uint64`-keyed `putIfVersion`.
+  v.putIfVersion(cowKey(key), expectedVersion, val.toOpenArrayByte(0, val.len - 1))
+
 proc patch*(
     v: Volume, key: string, offset: int, delta: openArray[byte]
 ): Result[BlockRef, CowError] =
@@ -1856,6 +1868,18 @@ proc patch*(
     v: Volume, key: uint64, offset: int, delta: openArray[byte]
 ): Result[BlockRef, CowError] =
   v.patch(cowKey(key), offset, delta)
+
+proc patch*(
+    v: Volume, key: string, offset: int, delta: string
+): Result[BlockRef, CowError] =
+  ## String convenience overload for Copy-on-Write partial `patch`.
+  v.patch(key, offset, delta.toOpenArrayByte(0, delta.len - 1))
+
+proc patch*(
+    v: Volume, key: uint64, offset: int, delta: string
+): Result[BlockRef, CowError] =
+  ## String convenience overload for `uint64`-keyed Copy-on-Write `patch`.
+  v.patch(cowKey(key), offset, delta.toOpenArrayByte(0, delta.len - 1))
 
 proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, CowError] =
   ## O(1) Copy-on-Write `reflink` clone (`cp --reflink=always`): `dstKey` shares
