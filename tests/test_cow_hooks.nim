@@ -723,10 +723,10 @@ suite "Layer 0 VolumeHooks":
 
       # Crash recovery keeps 100% of writes without a single manual flush()!
       discard vol.crash(corruptTail = true).get()
-      check vol.readString(vol.open("k1").get()).get() == "v9"
-      check vol.readString(vol.open("k1_clone").get()).get() == "v9"
-      check vol.readString(vol.open("k3").get()).get() == "v3"
-      check vol.readString(vol.open("k4").get()).get() == "linked-val"
+      check vol.readString(vol.lookup("k1").get()).get() == "v9"
+      check vol.readString(vol.lookup("k1_clone").get()).get() == "v9"
+      check vol.readString(vol.lookup("k3").get()).get() == "v3"
+      check vol.readString(vol.lookup("k4").get()).get() == "linked-val"
       check not vol.exists("k2")
       check peers.get("p1").get() == PeerRec(ip: "10.0.0.2", port: 9000'u16)
       check peers.queryExact("by_ip", "10.0.0.2").get().len == 1
@@ -811,7 +811,7 @@ suite "Layer 0 VolumeHooks":
     # Verify final write survived via onClose flush!
     let reopened = openVolume(dir = dir).get()
     defer: reopened.close()
-    check reopened.readString(reopened.open("final").get()).get() == "saved-on-close"
+    check reopened.readString(reopened.lookup("final").get()).get() == "saved-on-close"
 
   test "openVolume early errors & onAttach failure guarantee onDestroy and lock release":
     let dir = makeTempDir("l0_fail")
@@ -969,7 +969,7 @@ suite "Layer 1 VolumeMux":
       # Follower must have ALL 10 keys identically!
       for i in 0 ..< 10:
         let k = fmt"peer-{i:02d}"
-        check follower.readString(follower.open(k).get()).get() == fmt"10.0.0.{i}:9000"
+        check follower.readString(follower.lookup(k).get()).get() == fmt"10.0.0.{i}:9000"
 
       let events = log.snapshot()
       let closeDrainIdx = events.find("flusher:close-drain")
@@ -1358,7 +1358,7 @@ when compileOption("threads"):
         for i in 0 ..< 150:
           let k = "t" & $t & "_" & $i
           let want = "val_" & $t & "_" & $i
-          check verify.readString(verify.open(k).get()).get() == want
+          check verify.readString(verify.lookup(k).get()).get() == want
 
 suite "Built-in Policy Profiles & Hardening Regressions":
   test "manualFlush, writeThrough, coalescedFlush, and walCompactor":
@@ -1383,7 +1383,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       check v.stats().pendingOps == 0
       check v.stats().durableFrameSeq == 1'u64
       discard v.crash(corruptTail = true).get()
-      check v.readString(v.open("identity").get()).get() == "ed25519-key"
+      check v.readString(v.lookup("identity").get()).get() == "ed25519-key"
       v.closeChecked().get()
 
     # 3. coalescedFlush + walCompactor + WalShipper composed in VolumeMux
@@ -1420,7 +1420,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
     check seqGaps.load() == 0
     for i in 0 ..< 10:
       let k = fmt"k{i:02d}"
-      check follower.readString(follower.open(k).get()).get() == fmt"val-{i:02d}-payload-padding"
+      check follower.readString(follower.lookup(k).get()).get() == fmt"val-{i:02d}-payload-padding"
 
     # 4. coalescedFlush byte-threshold trigger & destroy() on unconsumed hooks
     block:
@@ -1618,7 +1618,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
 
       let reopened = openVolume(dir = dir, createDir = false).get()
       defer: reopened.close()
-      check reopened.readString(reopened.open("k1").get()).get() == "accepted"
+      check reopened.readString(reopened.lookup("k1").get()).get() == "accepted"
       check not reopened.exists("late")
       check not reopened.exists("late2")
 
@@ -1686,7 +1686,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
         let e5 = leader2.exportFramesEx(sinceSeq = 4'u64).get()
         check e5.lastSeq == 5'u64
         check follower.applyFrames(e5.bytes).get() == 1
-        check follower.readString(follower.open("k5").get()).get() == "val-5"
+        check follower.readString(follower.lookup("k5").get()).get() == "val-5"
         # After save(), old seqs return cowSeqGap while current seq returns empty
         discard leader2.save().get()
         let gapRes = leader2.exportFramesEx(sinceSeq = 3'u64)
@@ -1843,7 +1843,7 @@ suite "Built-in Policy Profiles & Hardening Regressions":
         check rctx.writerSawClosed.load()
         let reopened = openVolume(dir = dir, createDir = false).get()
         defer: reopened.close()
-        check reopened.readString(reopened.open("pre-close").get()).get() == "durable"
+        check reopened.readString(reopened.lookup("pre-close").get()).get() == "durable"
         check not reopened.exists("raced-key")
 
     # 6. flush(sync = false) followed by flush(sync = true) actually fsyncs & fires onFlush(synced=true)

@@ -31,7 +31,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       let v = openVolume(dir = dir).get()
       check:
         v.stats().durableFrameSeq == 2'u64
-        v.readString(v.open(1'u64).get()).get() == "Alpha"
+        v.readString(v.lookup(1'u64).get()).get() == "Alpha"
         not v.exists(2'u64)
         not v.exists(3'u64)
 
@@ -47,9 +47,9 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       let v = openVolume(dir = dir).get()
       check:
         v.stats().durableFrameSeq == 4'u64
-        v.readString(v.open(1'u64).get()).get() == "Alpha"
-        v.readString(v.open(4'u64).get()).get() == "delta"
-        v.readString(v.open(5'u64).get()).get() == "post-save"
+        v.readString(v.lookup(1'u64).get()).get() == "Alpha"
+        v.readString(v.lookup(4'u64).get()).get() == "delta"
+        v.readString(v.lookup(5'u64).get()).get() == "post-save"
       v.close()
 
   test "corrupted garbage tail on disk is truncated cleanly by CRC32 on reopen":
@@ -74,7 +74,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     defer: v2.close()
     check:
       v2.stats().durableFrameSeq == 1'u64
-      v2.readString(v2.open("good").get()).get() == "intact"
+      v2.readString(v2.lookup("good").get()).get() == "intact"
       # Reopening truncated the corrupt tail so subsequent flushes append cleanly!
       v2.put("after", "clean").isOk
       v2.flush(sync = true).get() == 2'u64
@@ -104,19 +104,19 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     let streamAll = leader.exportFrames(sinceSeq = 0'u64).get()
     check follower.applyFrames(streamAll, stopAtSeq = 2'u64).get() == 2
     check:
-      follower.readString(follower.open("acct").get()).get() == "250"
-      follower.readString(follower.open("note").get()).get() == "bonus"
+      follower.readString(follower.lookup("acct").get()).get() == "250"
+      follower.readString(follower.lookup("note").get()).get() == "bonus"
       follower.stats().durableFrameSeq == 2'u64
 
     let tail = leader.exportFrames(sinceSeq = 2'u64).get()
     check follower.applyFrames(tail).get() == 1
     check:
-      follower.readString(follower.open("acct").get()).get() == "0"
+      follower.readString(follower.lookup("acct").get()).get() == "0"
       not follower.exists("note")
       follower.stats().durableFrameSeq == 3'u64
 
     # Point-in-time time-travel to exact frame #1!
     check timeMachine.applyFrames(streamAll, stopAtSeq = 1'u64).get() == 1
     check:
-      timeMachine.readString(timeMachine.open("acct").get()).get() == "100"
+      timeMachine.readString(timeMachine.lookup("acct").get()).get() == "100"
       not timeMachine.exists("note")

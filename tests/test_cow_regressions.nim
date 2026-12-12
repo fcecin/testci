@@ -338,7 +338,7 @@ suite "nim-cow adversarial regression suite":
     when sizeof(int) > 4:
       let hugeOff = int(high(uint32)) + 3
       check v.patch("k", hugeOff, cowBytes("XY")).error.kind == cowFull
-      check v.readString(v.open("k").get()).get() == "hello"
+      check v.readString(v.lookup("k").get()).get() == "hello"
 
       # Batch whose second op has an invalid offset MUST NOT apply op #1!
       var batch: WriteBatch
@@ -503,7 +503,7 @@ suite "nim-cow adversarial regression suite":
     # Follower catches up cleanly via exportSnapshot + applySnapshot!
     let snapImg = leader.exportSnapshot().get()
     check follower.applySnapshot(snapImg).get() == 3'u64
-    check follower.readString(follower.open("c").get()).get() == "3"
+    check follower.readString(follower.lookup("c").get()).get() == "3"
 
   test "SegmentStore sealed refusal, mid-corruption refusal, re-entrant iterRecords, path traversal, and read bounds":
     let dir = getTempDir() / ("nim_cow_reg_seg_" & $getCurrentProcessId())
@@ -738,7 +738,7 @@ suite "nim-cow adversarial regression suite":
     discard smallF.put("keep", "alive").get()
     discard smallF.flush().get()
     check smallF.applySnapshot(bigSnap).error.kind == cowFull
-    check smallF.readString(smallF.open("keep").get()).get() == "alive"
+    check smallF.readString(smallF.lookup("keep").get()).get() == "alive"
 
     # applySnapshot refuses pending local writes AND sequence rollback unless allowRollback = true
     let srcLow = openVolume().get()

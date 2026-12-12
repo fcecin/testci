@@ -167,7 +167,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
     v.commit(batch, flushNow = true).get()
 
     check v.countPrefix("sds/ch1/").get() == 1
-    check v.readString(v.open("sds/ch1/fresh").get()).get() == "after-clear"
+    check v.readString(v.lookup("sds/ch1/fresh").get()).get() == "after-clear"
     check v.exists("sds/ch2/001")
 
     # Auto-compaction keeps WAL bounded on disk!
@@ -183,7 +183,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
     defer:
       v2.close()
     check v2.countPrefix("sds/ch1/").get() == 1
-    check v2.readString(v2.open("sds/ch1/fresh").get()).get() == "after-clear"
+    check v2.readString(v2.lookup("sds/ch1/fresh").get()).get() == "after-clear"
     check v2.countPrefix("spam/").get() == 40
 
     # Verify DelRange WAL replay after crash() (with torn tail) in RAM mode!
@@ -202,7 +202,7 @@ suite "nim-cow BTree and Volume Tier 2 ordered KV ops":
     check not vr.exists("k/1")
     check not vr.exists("k/2")
     check not vr.exists("unflushed")
-    check vr.readString(vr.open("keep").get()).get() == "z"
+    check vr.readString(vr.lookup("keep").get()).get() == "z"
 
   test "Persistent CoW BTree snapshot isolation, exact refcount conservation, and cursor safety after clear":
     proc runCowBTreeTest() =

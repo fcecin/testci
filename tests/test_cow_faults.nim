@@ -43,9 +43,9 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
       # Pre-crash handles MUST fail cleanly as stale!
       vol.readString(hDurable).isErr
       vol.readString(scratch).isErr
-      vol.openAt(snap, 1'u64).isErr
+      vol.lookupAt(snap, 1'u64).isErr
       # Durable state recovered intact!
-      vol.readString(vol.open(1'u64).get()).get() == "safe"
+      vol.readString(vol.lookup(1'u64).get()).get() == "safe"
       not vol.exists(2'u64)
 
   test "injectBitRot is caught immediately on readView/readBytes by per-block IEEE CRC32":
@@ -134,7 +134,7 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
             let item = snapModels[0]
             snapModels.delete(0)
             for sk, sval in item.state.pairs:
-              let sh = vol.openAt(item.id, sk).get()
+              let sh = vol.lookupAt(item.id, sk).get()
               check vol.readBytes(sh).get() == sval
             check vol.releaseSnapshot(item.id).isOk
         of 7: # flush
@@ -154,6 +154,6 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
         check vol.releaseSnapshot(item.id).isOk
       check vol.stats().liveKeys == liveModel.len
       for k, expected in liveModel.pairs:
-        check vol.readBytes(vol.open(k).get()).get() == expected
+        check vol.readBytes(vol.lookup(k).get()).get() == expected
       vol.close()
       check vol.stats().liveBlocks == 0

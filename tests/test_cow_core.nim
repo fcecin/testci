@@ -38,8 +38,8 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     # 3) Binary key with embedded NUL bytes
     let nulKey = "a\0b\0c"
     let h3 = vol.put(nulKey, "nul-safe").get()
-    check vol.readString(vol.open(nulKey).get()).get() == "nul-safe"
-    check h3 == vol.open(nulKey).get()
+    check vol.readString(vol.lookup(nulKey).get()).get() == "nul-safe"
+    check h3 == vol.lookup(nulKey).get()
 
     # 4) Zero-copy sub-slice
     let sub = h1.slice(6, 13).get()
@@ -80,17 +80,17 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
       vol.stats().cowCopies == 1
       vol.readString(h2).get() == "aaBBCCCaaa"
       # Snapshot still sees the frozen pre-patch bytes!
-      vol.readString(vol.openAt(snap, 1'u64).get()).get() == "aaBBaaaaaa"
+      vol.readString(vol.lookupAt(snap, 1'u64).get()).get() == "aaBBaaaaaa"
 
     # Deleting key 1 keeps snapshot block alive until releaseSnapshot!
     check vol.del(1'u64).get() == true
     check:
       not vol.exists(1'u64)
-      vol.readString(vol.openAt(snap, 1'u64).get()).get() == "aaBBaaaaaa"
+      vol.readString(vol.lookupAt(snap, 1'u64).get()).get() == "aaBBaaaaaa"
       vol.stats().liveBlocks == 1
 
     # Releasing snapshot frees the last block and bumps gen so old handles fail!
-    let snapH = vol.openAt(snap, 1'u64).get()
+    let snapH = vol.lookupAt(snap, 1'u64).get()
     check vol.releaseSnapshot(snap).isOk
     check:
       vol.stats().liveBlocks == 0
@@ -114,8 +114,8 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     check:
       patched.slot != src.slot
       vol.stats().liveBlocks == 2
-      vol.readString(vol.open("orig").get()).get() == "0123456789"
-      vol.readString(vol.open("copy").get()).get() == "XXXX456789"
+      vol.readString(vol.lookup("orig").get()).get() == "0123456789"
+      vol.readString(vol.lookup("copy").get()).get() == "XXXX456789"
 
   test "volatile alloc() -> zero-copy link() promotion and release()":
     let vol = openVolume().get()
@@ -142,7 +142,7 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
       meta.handle.gen == s2.gen
       vol.stats().pinnedScratch == 0
       vol.stats().pendingOps == 1
-      vol.readString(vol.open(99'u64).get()).get() == "promote-me"
+      vol.readString(vol.lookup(99'u64).get()).get() == "promote-me"
 
   test "optimistic CAS putIfVersion and atomic WriteBatch":
     let vol = openVolume().get()
@@ -165,8 +165,36 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     batch.del(10'u64)
     check vol.commit(batch, flushNow = true).isOk
     check:
-      vol.readString(vol.open("k1").get()).get() == "One"
-      vol.readString(vol.open("k2").get()).get() == "two"
+      vol.readString(vol.lookup("k1").get()).get() == "One"
+      vol.readString(vol.lookup("k2").get()).get() == "two"
       not vol.exists(10'u64)
       vol.stats().durableFrameSeq == 1'u64
       vol.stats().pendingOps == 0
+
+  test "direct atomic key reads (readString, readBytes, readVal) and lookup":
+    type PointPod = object
+      x, y: int32
+    let vol = openVolume().get()
+    defer: vol.close()
+
+    let hEggs = vol.put("eggs", "6").get()
+    let hNum = vol.put(42'u64, "forty-two").get()
+    discard vol.putVal("pt", PointPod(x: 3, y: 7)).get()
+    discard vol.putVal(7'u64, PointPod(x: -1, y: 9)).get()
+
+    check:
+      vol.lookup("eggs").get() == hEggs
+      vol.lookup(42'u64).get() == hNum
+      vol.readString("eggs").get() == "6"
+      vol.readString(42'u64).get() == "forty-two"
+      vol.readBytes("eggs").get() == cowBytes("6")
+      vol.readBytes(42'u64).get() == cowBytes("forty-two")
+      readVal[PointPod](vol, "pt").get() == PointPod(x: 3, y: 7)
+      readVal[PointPod](vol, 7'u64).get() == PointPod(x: -1, y: 9)
+      vol.readString("missing").error.kind == cowNotFound
+      vol.readBytes(999'u64).error.kind == cowNotFound
+      readVal[PointPod](vol, "eggs").error.kind == cowCodec
+
+    check vol.injectBitRot(hEggs).isOk
+    check vol.readString("eggs").error.kind == cowBitRot
+    check vol.readBytes("eggs").error.kind == cowBitRot

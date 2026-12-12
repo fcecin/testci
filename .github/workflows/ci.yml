@@ -162,7 +162,7 @@ jobs:
             let v = openVolume().get()
             defer: v.close()
             discard v.put("hello", "world").get()
-            doAssert v.readString(v.open("hello").get()).get() == "world"
+            doAssert v.readString("hello").get() == "world"
           main()
           EOF
           PKG_DIR="/tmp/nimble_clean/pkgs2"

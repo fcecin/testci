@@ -60,7 +60,7 @@ proc main() =
   let snap = vol.snapshot().get()
   let h2 = vol.patch(42'u64, 6, cowBytes("IMMUTABLE ")).get()
 
-  echo vol.readString(vol.openAt(snap, 42'u64).get()).get() # "hello persistent cow"
+  echo vol.readString(vol.lookupAt(snap, 42'u64).get()).get() # "hello persistent cow"
   echo vol.readString(h2).get()                              # "hello IMMUTABLE  cow"
 
   vol.releaseSnapshot(snap).get()
@@ -159,7 +159,7 @@ Importing `cow` re-exports all public user-facing modules while keeping internal
 | --- | --- | --- |
 | `snapshot()` / `openCursor()` | **O(1)** | Atomic refcount increment on persistent CoW B-tree root (~38 ns/pair on 100k keys in `-d:release`). |
 | `releaseSnapshot()` / `cursor.close()` | **O(1)** uncontended / **O(M log N)** | Frees only nodes whose refcount reaches 0 (`M` = keys mutated while pinned). |
-| `open()`, `openAt()`, `put()`, `del()`, `patch()` | **O(log N)** | Path-copies shared B-tree nodes only along the modified root-to-leaf path. |
+| `lookup()`, `lookupAt()`, `put()`, `del()`, `patch()` | **O(log N)** | Path-copies shared B-tree nodes only along the modified root-to-leaf path. |
 | `clone(src, dst)` | **O(1)** | Zero-copy physical block sharing in RAM and O(1) `Clone` op in WAL; deduplicated in `save()`. |
 | `link(h, key)` | **O(log N)** RAM / O(len) WAL | Zero-copy physical block promotion in RAM; queues block bytes for the next WAL `flush()`. |
 | `readView(h, visitor)` | **O(1)** lock + **O(len)** unlocked | Acquires `vol.lock` briefly on entry/exit to pin/unpin `readerRefs` (waits behind active `flush`/`save`); CRC32 check and `visitor` run concurrently outside lock. `VolumeCursor` key iteration itself is completely lock-free. |

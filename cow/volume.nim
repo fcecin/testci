@@ -2345,15 +2345,16 @@ proc stat*(v: Volume, key: string): Result[EntryMeta, CowError] =
 proc stat*(v: Volume, key: uint64): Result[EntryMeta, CowError] =
   v.stat(cowKey(key))
 
-proc open*(v: Volume, key: string): Result[BlockRef, CowError] =
-  ## Returns the current immutable `BlockRef` handle for `key`.
+proc lookup*(v: Volume, key: string): Result[BlockRef, CowError] =
+  ## Returns the current immutable `BlockRef` handle for `key` (stateless value, never closed).
   let m = v.stat(key)
   if m.isErr:
     return err(m.error)
   ok(m.value.handle)
 
-proc open*(v: Volume, key: uint64): Result[BlockRef, CowError] =
-  v.open(cowKey(key))
+proc lookup*(v: Volume, key: uint64): Result[BlockRef, CowError] =
+  ## Returns the current immutable `BlockRef` handle for big-endian `uint64` `key`.
+  v.lookup(cowKey(key))
 
 proc takeSnapshotLocked(
     st: ptr VolumeState
@@ -2427,8 +2428,8 @@ proc releaseSnapshot*(v: Volume, snap: SnapId): Result[void, CowError] =
     reclaimSnapshotIfUnusedLocked(v.raw, snap.slot, snap.snap)
     return ok()
 
-proc openAt*(v: Volume, snap: SnapId, key: string): Result[BlockRef, CowError] =
-  ## Opens `key` as it existed inside frozen MVCC snapshot `snap` in O(log K).
+proc lookupAt*(v: Volume, snap: SnapId, key: string): Result[BlockRef, CowError] =
+  ## Looks up `key` as it existed inside frozen MVCC snapshot `snap` in O(log K).
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if snap.isNil or snap.volId != v.raw.id:
@@ -2458,8 +2459,9 @@ proc openAt*(v: Volume, snap: SnapId, key: string): Result[BlockRef, CowError] =
     return ok(entryHandle(vid, cur.val()))
   err(cowErr(cowNotFound, "key not found in snapshot"))
 
-proc openAt*(v: Volume, snap: SnapId, key: uint64): Result[BlockRef, CowError] =
-  v.openAt(snap, cowKey(key))
+proc lookupAt*(v: Volume, snap: SnapId, key: uint64): Result[BlockRef, CowError] =
+  ## Looks up big-endian `uint64` `key` inside frozen MVCC snapshot `snap`.
+  v.lookupAt(snap, cowKey(key))
 
 proc keysAt*(v: Volume, snap: SnapId): Result[seq[string], CowError] =
   ## Returns all keys inside frozen MVCC snapshot `snap` in sorted byte order.
@@ -3060,12 +3062,31 @@ proc readBytes*(v: Volume, h: BlockRef): Result[seq[byte], CowError] =
     return err(r.error)
   ok(outBuf)
 
+proc readBytes*(v: Volume, key: string): Result[seq[byte], CowError] =
+  ## Atomically looks up and reads `key`'s bytes after verifying its CRC32.
+  v.readKeyBytes(key)
+
+proc readBytes*(v: Volume, key: uint64): Result[seq[byte], CowError] =
+  ## Atomically looks up and reads big-endian `uint64` `key`'s bytes.
+  v.readKeyBytes(cowKey(key))
+
 proc readString*(v: Volume, h: BlockRef): Result[string, CowError] =
   ## Reads `h` as raw string bytes after verifying its CRC32.
   let b = v.readBytes(h)
   if b.isErr:
     return err(b.error)
   ok(cowString(b.value))
+
+proc readString*(v: Volume, key: string): Result[string, CowError] =
+  ## Atomically looks up and reads `key` as a string after verifying its CRC32.
+  let b = v.readKeyBytes(key)
+  if b.isErr:
+    return err(b.error)
+  ok(cowString(b.value))
+
+proc readString*(v: Volume, key: uint64): Result[string, CowError] =
+  ## Atomically looks up and reads big-endian `uint64` `key` as a string.
+  v.readString(cowKey(key))
 
 proc volErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
   ## Avoids Nim's `requiresInit` check on inactive `vResultPrivate` when `T`
@@ -3113,6 +3134,58 @@ proc readVal*[T](v: Volume, h: BlockRef): Result[T, CowError] =
     if r.isErr:
       return volErrResult[T](r.error)
     ok(podFromSlot[T](addr slot[0]))
+
+proc readVal*[T](v: Volume, key: string): Result[T, CowError] =
+  ## Atomically looks up `key` and reads a POD value (`supportsCopyMem(T)`)
+  ## without TOCTOU `cowStaleHandle` races under concurrent overwrites.
+  static:
+    doAssert supportsCopyMem(T), "`readVal` requires a POD type (`supportsCopyMem`)"
+  var sizeMismatch = false
+  var gotLen = 0
+  when sizeof(T) == 0:
+    var val: T
+    let r = v.readKeyView(
+      key,
+      proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
+        if bytes.len != 0:
+          sizeMismatch = true
+          gotLen = bytes.len,
+    )
+    if r.isErr:
+      return volErrResult[T](r.error)
+    if sizeMismatch:
+      return volErrResult[T](
+        cowErr(
+          cowCodec,
+          "POD size mismatch: key has " & $gotLen & " bytes, expected 0",
+        )
+      )
+    ok(val)
+  else:
+    var slot {.align: alignof(T).}: array[sizeof(T), byte]
+    let r = v.readKeyView(
+      key,
+      proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
+        if bytes.len != sizeof(T):
+          sizeMismatch = true
+          gotLen = bytes.len
+        else:
+          copyMem(addr slot[0], unsafeAddr bytes[0], sizeof(T)),
+    )
+    if r.isErr:
+      return volErrResult[T](r.error)
+    if sizeMismatch:
+      return volErrResult[T](
+        cowErr(
+          cowCodec,
+          "POD size mismatch: key has " & $gotLen & " bytes, expected " & $sizeof(T),
+        )
+      )
+    ok(podFromSlot[T](addr slot[0]))
+
+proc readVal*[T](v: Volume, key: uint64): Result[T, CowError] =
+  ## Atomically looks up big-endian `uint64` `key` and reads a POD value.
+  readVal[T](v, cowKey(key))
 
 # Handle-only convenience reads (auto-resolve `h.volId` across OS threads!)
 

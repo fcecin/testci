@@ -148,7 +148,7 @@ proc readLiveCatalog[T](col: Collection[T]): Result[IndexCatalog, CowError] =
   decodeCatalogBytes(rawRes.value)
 
 proc readCatalogAt[T](col: Collection[T], snap: SnapId): Result[IndexCatalog, CowError] =
-  let hRes = col.vol.openAt(snap, col.catalogKey)
+  let hRes = col.vol.lookupAt(snap, col.catalogKey)
   if hRes.isErr:
     if hRes.error.kind == cowNotFound:
       return err(cowErr(cowSchemaMismatch, "collection index catalog missing in snapshot"))
@@ -728,7 +728,7 @@ proc getAt*[T](col: Collection[T], snap: SnapId, pk: string): Result[T, CowError
   ## Reads and decodes primary key `pk` from frozen MVCC snapshot `snap`.
   if col.isNil:
     return idxErrResult[T](cowErr(cowInvalidArg, "collection is nil"))
-  let hRes = col.vol.openAt(snap, col.primaryKey(pk))
+  let hRes = col.vol.lookupAt(snap, col.primaryKey(pk))
   if hRes.isErr:
     return idxErrResult[T](hRes.error)
   col.decodeFromHandle(hRes.value)

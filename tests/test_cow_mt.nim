@@ -35,7 +35,7 @@ when compileOption("threads"):
     while not arg.stopFlag[].load(moAcquire) or not signaled:
       # 1) Frozen snapshot MUST ALWAYS return exact pre-mutation bytes!
       for k in 0'u64 ..< 8'u64:
-        let hRes = vol.openAt(arg.snap, k)
+        let hRes = vol.lookupAt(arg.snap, k)
         if hRes.isErr:
           discard arg.errors[].fetchAdd(1, moRelaxed)
           return
@@ -54,7 +54,7 @@ when compileOption("threads"):
 
       # 2) Live key handle may be replaced/deleted concurrently -> MUST either
       #    return intact bytes of SOME valid generation OR fail cleanly with stale handle!
-      let liveH = vol.open(100'u64)
+      let liveH = vol.lookup(100'u64)
       if liveH.isOk:
         var validLive = false
         let lr = readView(
