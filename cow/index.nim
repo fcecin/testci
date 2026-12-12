@@ -739,6 +739,25 @@ proc count*[T](col: Collection[T]): Result[int, CowError] =
     return err(cowErr(cowInvalidArg, "collection is nil"))
   col.vol.countPrefix(col.dataPrefix)
 
+proc openPrimaryCursor*[T](
+    col: Collection[T], reverse = false
+): Result[VolumeCursor, CowError] =
+  ## Opens a lock-free O(1) MVCC `VolumeCursor` over all primary records in `col`.
+  ## Note: `VolumeCursor` is a thread-local Nim `ref` handle; close it on the
+  ## opening thread via `cur.close()`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  col.vol.openPrefixCursor(col.dataPrefix, reverse = reverse)
+
+proc openPrimaryCursorAt*[T](
+    col: Collection[T], snap: SnapId, reverse = false
+): Result[VolumeCursor, CowError] =
+  ## Opens a lock-free `VolumeCursor` over all primary records in `col` pinned
+  ## to existing snapshot `snap`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  col.vol.openPrefixCursorAt(snap, col.dataPrefix, reverse = reverse)
+
 proc keys*[T](col: Collection[T]): Result[seq[string], CowError] =
   ## Lists all live primary keys in `col` in sorted binary order over an O(1) snapshot.
   if col.isNil:

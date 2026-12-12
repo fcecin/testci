@@ -721,104 +721,65 @@ proc tryEnterSegHookLocked(
   inc st.activeHookCalls
   true
 
-proc leaveSegHook(raw: ptr SegmentStoreState) {.inline, gcsafe.} =
+proc reserveSegHookLocked(
+    st: ptr SegmentStoreState, allowDuringClosing: bool
+): bool {.inline, gcsafe.} =
+  ## Atomically reserves an in-flight hook slot + handle reference while `st.lock`
+  ## is STILL held, eliminating any TOCTOU window between releasing `st.lock` and
+  ## a racing `close()` entering `scsClosing`.
+  if tryEnterSegHookLocked(st, allowDuringClosing):
+    retainSegStoreRef(st)
+    return true
+  false
+
+proc finishSegHook(raw: ptr SegmentStoreState) {.inline, gcsafe.} =
   tlsPopHookRaw()
   withLock raw.lock:
     dec raw.activeHookCalls
     if raw.closeState == scsClosing:
       broadcast(raw.closeCond)
+  dropSegStoreRef(raw)
 
-proc fireAppendHook(
+proc fireAppendHookReserved(
     s: SegmentStore, ev: SegmentAppendEvent
-): Result[void, CowError] {.gcsafe.} =
+): Result[void, CowError] {.inline, gcsafe.} =
   let raw = s.raw
-  let fn = raw.hooks.onAppend
-  if fn.isNil:
-    return ok()
-  retainSegStoreRef(raw)
-  defer:
-    dropSegStoreRef(raw)
-  var entered = false
-  withLock raw.lock:
-    entered = tryEnterSegHookLocked(raw, allowDuringClosing = false)
-  if not entered:
-    return ok()
   tlsPushHookRaw(raw)
   defer:
-    leaveSegHook(raw)
-  fn(raw.hooks.ctx, s, ev)
+    finishSegHook(raw)
+  raw.hooks.onAppend(raw.hooks.ctx, s, ev)
 
-proc fireSyncHook(s: SegmentStore, segId: uint64) {.gcsafe.} =
+proc fireSyncHookReserved(s: SegmentStore, segId: uint64) {.inline, gcsafe.} =
   let raw = s.raw
-  let fn = raw.hooks.onSync
-  if fn.isNil:
-    return
-  retainSegStoreRef(raw)
-  defer:
-    dropSegStoreRef(raw)
-  var entered = false
-  withLock raw.lock:
-    entered = tryEnterSegHookLocked(raw, allowDuringClosing = true)
-  if not entered:
-    return
   tlsPushHookRaw(raw)
   defer:
-    leaveSegHook(raw)
-  fn(raw.hooks.ctx, s, segId)
+    finishSegHook(raw)
+  raw.hooks.onSync(raw.hooks.ctx, s, segId)
 
-proc fireSealIndexHook(s: SegmentStore, segId: uint64, indexBytes: uint64) {.gcsafe.} =
+proc fireSealIndexHookReserved(
+    s: SegmentStore, segId: uint64, indexBytes: uint64
+) {.inline, gcsafe.} =
   let raw = s.raw
-  let fn = raw.hooks.onSealIndex
-  if fn.isNil:
-    return
-  retainSegStoreRef(raw)
-  defer:
-    dropSegStoreRef(raw)
-  var entered = false
-  withLock raw.lock:
-    entered = tryEnterSegHookLocked(raw, allowDuringClosing = true)
-  if not entered:
-    return
   tlsPushHookRaw(raw)
   defer:
-    leaveSegHook(raw)
-  fn(raw.hooks.ctx, s, segId, indexBytes)
+    finishSegHook(raw)
+  raw.hooks.onSealIndex(raw.hooks.ctx, s, segId, indexBytes)
 
-proc fireDropHook(s: SegmentStore, segId: uint64, totalBytes: uint64) {.gcsafe.} =
+proc fireDropHookReserved(
+    s: SegmentStore, segId: uint64, totalBytes: uint64
+) {.inline, gcsafe.} =
   let raw = s.raw
-  let fn = raw.hooks.onDrop
-  if fn.isNil:
-    return
-  retainSegStoreRef(raw)
-  defer:
-    dropSegStoreRef(raw)
-  var entered = false
-  withLock raw.lock:
-    entered = tryEnterSegHookLocked(raw, allowDuringClosing = true)
-  if not entered:
-    return
   tlsPushHookRaw(raw)
   defer:
-    leaveSegHook(raw)
-  fn(raw.hooks.ctx, s, segId, totalBytes)
+    finishSegHook(raw)
+  raw.hooks.onDrop(raw.hooks.ctx, s, segId, totalBytes)
 
-proc fireSegCrashHook(s: SegmentStore) {.gcsafe.} =
+proc fireSegCrashHookReserved(s: SegmentStore) {.inline, gcsafe.} =
   let raw = s.raw
-  let fn = raw.hooks.onCrash
-  if fn.isNil:
-    return
-  retainSegStoreRef(raw)
-  defer:
-    dropSegStoreRef(raw)
-  var entered = false
-  withLock raw.lock:
-    entered = tryEnterSegHookLocked(raw, allowDuringClosing = false)
-  if not entered:
-    return
   tlsPushHookRaw(raw)
   defer:
-    leaveSegHook(raw)
-  fn(raw.hooks.ctx, s)
+    finishSegHook(raw)
+  raw.hooks.onCrash(raw.hooks.ctx, s)
 
 func isNil*(s: SegmentStore): bool {.inline.} =
   ## Returns `true` if `s` is an uninitialized `SegmentStore` handle.
@@ -1512,8 +1473,9 @@ proc append*(
     return err(cowErr(cowFull, "record exceeds maximum 4GB segment limit"))
   var outLoc: SegmentLoc
   var appEv: SegmentAppendEvent
+  var reservedAppendHook = false
   withLock s.raw.lock:
-    if s.raw.closed:
+    if s.raw.closeState != scsOpen:
       return err(cowErr(cowClosed, "segment store is closed"))
     if isSegPoisonedLocked(s.raw, segId):
       return err(
@@ -1569,7 +1531,8 @@ proc append*(
       let nextLen = uint64(s.raw.ramData[idx].buf.len)
       setDatSizeLocked(s.raw, segId, nextLen, segInc)
       outLoc = SegmentLoc(segId: segId, offset: off, len: payloadLen, incarnation: segInc)
-      if not s.raw.hooks.onAppend.isNil:
+      if not s.raw.hooks.onAppend.isNil and reserveSegHookLocked(s.raw, allowDuringClosing = false):
+        reservedAppendHook = true
         appEv = SegmentAppendEvent(
           segId: segId,
           loc: outLoc,
@@ -1621,7 +1584,8 @@ proc append*(
       let segInc = s.raw.writeIncarnation
       setDatSizeLocked(s.raw, segId, s.raw.writeSize, segInc)
       outLoc = SegmentLoc(segId: segId, offset: off, len: payloadLen, incarnation: segInc)
-      if not s.raw.hooks.onAppend.isNil:
+      if not s.raw.hooks.onAppend.isNil and reserveSegHookLocked(s.raw, allowDuringClosing = false):
+        reservedAppendHook = true
         appEv = SegmentAppendEvent(
           segId: segId,
           loc: outLoc,
@@ -1630,9 +1594,10 @@ proc append*(
           segmentCount: s.raw.datSizes.len,
           synced: sync,
         )
-  let hr = fireAppendHook(s, appEv)
-  if hr.isErr:
-    return err(hr.error)
+  if reservedAppendHook:
+    let hr = fireAppendHookReserved(s, appEv)
+    if hr.isErr:
+      return err(hr.error)
   ok(outLoc)
 
 proc syncSegment*(s: SegmentStore, segId: uint64): Result[void, CowError] =
@@ -1641,6 +1606,7 @@ proc syncSegment*(s: SegmentStore, segId: uint64): Result[void, CowError] =
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   var didSync = false
+  var reservedSyncHook = false
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
@@ -1669,8 +1635,10 @@ proc syncSegment*(s: SegmentStore, segId: uint64): Result[void, CowError] =
         s.raw.writeDirSynced = true
     else:
       didSync = findRamSegIdx(s.raw.ramData, segId) >= 0
-  if didSync:
-    fireSyncHook(s, segId)
+    if didSync and not s.raw.hooks.onSync.isNil:
+      reservedSyncHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+  if reservedSyncHook:
+    fireSyncHookReserved(s, segId)
   ok()
 
 # --- Bounded-FD random `pread` -----------------------------------------------
@@ -1715,6 +1683,18 @@ proc read*(
   withLock s.raw.lock:
     if s.raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
+    if loc.incarnation != 0'u64:
+      let szIdx = findSizeIdx(s.raw.datSizes, loc.segId)
+      if szIdx < 0:
+        return err(cowErr(cowNotFound, "segment not found: " & $loc.segId))
+      let liveInc = s.raw.datSizes[szIdx].incarnation
+      if liveInc != 0'u64 and liveInc != loc.incarnation:
+        return err(
+          cowErr(
+            cowStaleHandle,
+            "segment " & $loc.segId & " incarnation mismatch (segment was dropped and recreated)",
+          )
+        )
     let dirStr = s.raw.dir.toString()
     if dirStr.len == 0:
       let idx = findRamSegIdx(s.raw.ramData, loc.segId)
@@ -1793,6 +1773,7 @@ proc sealIndex*(
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   let framed = encodeTaggedFrame(SegIdxMagic, idxData)
   var didSeal = false
+  var reservedSealHook = false
   var sealRes: Result[void, CowError] = ok()
   withLock s.raw.lock:
     if s.raw.closed:
@@ -1862,8 +1843,10 @@ proc sealIndex*(
         let dr = fsyncDir(dirStr)
         if dr.isErr:
           sealRes = dr
-  if didSeal:
-    fireSealIndexHook(s, segId, uint64(framed.len))
+    if didSeal and not s.raw.hooks.onSealIndex.isNil:
+      reservedSealHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+  if reservedSealHook:
+    fireSealIndexHookReserved(s, segId, uint64(framed.len))
   sealRes
 
 proc hasIndex*(s: SegmentStore, segId: uint64): bool =
@@ -2472,6 +2455,7 @@ proc dropSegment*(
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   var didDrop = false
+  var reservedDropHook = false
   var totalAfter = 0'u64
   var dropRes: Result[void, CowError] = ok()
   withLock s.raw.lock:
@@ -2541,8 +2525,10 @@ proc dropSegment*(
           dropRes = r4
       if dropRes.isOk and syncDir:
         dropRes = fsyncDir(dirStr)
-  if didDrop:
-    fireDropHook(s, segId, totalAfter)
+    if didDrop and not s.raw.hooks.onDrop.isNil:
+      reservedDropHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+  if reservedDropHook:
+    fireDropHookReserved(s, segId, totalAfter)
   dropRes
 
 proc listSegments*(s: SegmentStore): seq[uint64] =
@@ -2621,8 +2607,9 @@ proc crash*(
   ## exercised cleanly.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
+  var reservedCrashHook = false
   withLock s.raw.lock:
-    if s.raw.closed:
+    if s.raw.closeState != scsOpen:
       return err(cowErr(cowClosed, "segment store is closed"))
     inc s.raw.crashesSimulated
     closeAllFdsLocked(s.raw)
@@ -2677,5 +2664,8 @@ proc crash*(
         dec s.raw.poisonedSegs.len
       else:
         inc i
-  fireSegCrashHook(s)
+    if not s.raw.hooks.onCrash.isNil:
+      reservedCrashHook = reserveSegHookLocked(s.raw, allowDuringClosing = false)
+  if reservedCrashHook:
+    fireSegCrashHookReserved(s)
   ok()

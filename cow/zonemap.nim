@@ -384,11 +384,14 @@ proc isMapStale(s: SegmentStore, zm: SegmentZoneMap): bool {.inline.} =
 proc pruneSegments*(
     s: SegmentStore, maps: openArray[SegmentZoneMap], q: ZoneQuery
 ): seq[uint64] =
-  ## Store-aware pruning: compares each map's `segByteLen` and `segFingerprint`
-  ## against `s` so any segment appended to OR dropped-and-rewritten at the same
-  ## byte length is conservatively included ("must scan"), guaranteeing zero
-  ## false negatives.
+  ## Store-aware pruning: skips segments no longer present in `s` (e.g. already
+  ## reaped by `dropSegment` / `retentionBudget`), and compares each live
+  ## segment's `segByteLen` and `segFingerprint` against `s` so any segment
+  ## appended to OR dropped-and-rewritten at the same byte length is
+  ## conservatively included ("must scan"), guaranteeing zero false negatives.
   for zm in maps:
+    if s.segmentDataBytes(zm.segId) == 0'u64:
+      continue
     if isMapStale(s, zm) or zm.matches(q):
       result.add(zm.segId)
 

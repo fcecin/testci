@@ -52,6 +52,8 @@ type
   WalFrame* = object
     seqNo*: uint64
     ops*: seq[WalOp]
+    fileOffset*: int64
+    frameLen*: int
 
   WalDecodeResult* = object
     frames*: seq[WalFrame]
@@ -535,7 +537,14 @@ proc decodeWalFrames*(
     if seqNo > lastSeenSeq:
       lastSeenSeq = seqNo
     if seqNo > sinceSeq and seqNo <= stopAtSeq:
-      result.frames.add(WalFrame(seqNo: seqNo, ops: ops))
+      result.frames.add(
+        WalFrame(
+          seqNo: seqNo,
+          ops: ops,
+          fileOffset: int64(frameStart),
+          frameLen: frameEnd - frameStart,
+        )
+      )
 
 proc sliceWalFramesAfter*(
     raw: openArray[byte], sinceSeq: uint64
