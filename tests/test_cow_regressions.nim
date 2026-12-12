@@ -13,7 +13,7 @@
 ## * Multi-handle `Collection` concurrent writers, catalog schema check, `forceDelete`, `dropIndex`
 ## * Bounded `scanRange("b", "d")`, big-endian `cowKey`, canonical `NaN`, hardened `codec`, stale ZoneMaps
 
-import std/[atomics, deques, heapqueue, locks, math, options, os, rlocks, sets, strutils, tables, times, unittest]
+import std/[atomics, deques, hashes, heapqueue, locks, math, options, os, rlocks, sets, strutils, tables, times, unittest]
 import ../cow
 import ../cow/btree
 import ../cow/private/wal
@@ -82,6 +82,50 @@ type
 
   ChildBitfield = object of BaseBitfield
     y: int
+
+  DistTable = distinct Table[string, int]
+  DistOption = distinct Option[int]
+  DistOpt = distinct Opt[int]
+  DistHashSet = distinct HashSet[string]
+  DistOrderedTable = distinct OrderedTable[string, int]
+  DistOrderedSet = distinct OrderedSet[string]
+  DistDeque = distinct Deque[int]
+  DistCountTable = distinct CountTable[string]
+  DistHeapQueue = distinct HeapQueue[int]
+  DistAtomic = distinct Atomic[int]
+  DistGenUnion = distinct GenUnion[int64]
+
+  GenBits[T] = object
+    f {.bitsize: 3.}: uint8
+    x: T
+  DistGenBits = distinct GenBits[int64]
+
+  StyleUnion {.uNion.} = object
+    a: int32
+    b: float32
+  StyleBits = object
+    f {.bitSize: 3.}: uint8
+  StyleIncomp {.incompletestruct.} = object
+    x: int
+
+  union = object
+    x: int
+  incompleteStruct = object
+    y: string
+
+  ObjWithSeqFloat = object
+    vals: seq[float64]
+    tag: int
+
+  OrderWithOpt = object
+    qty: Positive
+    note: Opt[string]
+
+  ArrOrderWithOpt = object
+    items: array[2, OrderWithOpt]
+
+func hash(o: ObjWithSeqFloat): Hash =
+  hash(o.vals) !& hash(o.tag)
 
 func `$`(x: RecTree): string = "RecTree(" & $x.kids.len & ")"
 func `$`(x: RecNode): string = "RecNode(" & x.name & "," & $x.kids.len & ")"
@@ -1123,3 +1167,140 @@ suite "nim-cow adversarial regression suite":
     check cowDecode[File](cowEncode(File(path: "/x", size: 9))).get().size == 9
     check cowDecode[Lock](cowEncode(Lock(owner: "n1"))).get().owner == "n1"
     check cowDecode[Thread](cowEncode(Thread(title: "hi"))).get().title == "hi"
+
+  test "Pass 5 regressions: 0-byte .idx rejection, crash() poison persistence & segId=0, distinct generics, seq[float] NaN keys, Opt+range objects, and style-insensitive pragmas":
+    # 1. 0-byte .idx sidecar must be rejected on openSegmentStore with cowCorrupt.
+    let tmpIdx = getTempDir() / ("cow_p5_idx_" & $epochTime().int64)
+    removeDir(tmpIdx)
+    defer: removeDir(tmpIdx)
+    block:
+      let s = openSegmentStore(dir = tmpIdx, deleteData = true).get()
+      discard s.append(1'u64, cowBytes("hello"), sync = true).get()
+      s.sealIndex(1'u64, cowBytes("idx"), sync = true).get()
+      s.close()
+    writeFile(tmpIdx / "seg_0000000000000001.idx", "")
+    check openSegmentStore(dir = tmpIdx).error.kind == cowCorrupt
+
+    # 2. crash() preserves segment poison across subsequent clean crash() calls,
+    #    and crash(corruptSegId = 0, corruptTail = true) targets segId 0 cleanly.
+    let tmpCrash = getTempDir() / ("cow_p5_crash_" & $epochTime().int64)
+    removeDir(tmpCrash)
+    defer: removeDir(tmpCrash)
+    for dir in [tmpCrash, ""]:
+      let s = openSegmentStore(dir = dir, deleteData = dir.len > 0).get()
+      discard s.append(0'u64, cowBytes("rec-zero-0"), sync = true).get()
+      let lenBefore = s.segmentDataBytes(0'u64)
+      s.crash(corruptSegId = 0'u64, corruptTail = true).get()
+      check s.segmentDataBytes(0'u64) > lenBefore
+      check s.append(0'u64, cowBytes("blocked-1"), sync = false).error.kind == cowIo
+      # A second clean crash() must NOT clear poison before torn-tail recovery.
+      s.crash().get()
+      check s.append(0'u64, cowBytes("blocked-2"), sync = false).error.kind == cowIo
+      let ir = s.iterRecords(
+        0'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          true,
+      ).get()
+      check ir.truncatedTail
+      check ir.count == 1
+      # Once recovered, append succeeds cleanly again.
+      check s.append(0'u64, cowBytes("after-rec"), sync = false).isOk
+      s.close()
+
+    # 3. distinct generic stdlib containers encode wire-identically across Nim 2.2.x & 2.4.x
+    #    and disallowed distinct generic types are rejected at compile time.
+    block:
+      var t = initTable[string, int]()
+      t["hello"] = 42
+      let b1 = cowEncode(t)
+      let b2 = cowEncode(DistTable(t))
+      check b1 == b2
+      check Table[string, int](cowDecode[DistTable](b1).get())["hello"] == 42
+
+      let bo1 = cowEncode(some(42))
+      let bo2 = cowEncode(DistOption(some(42)))
+      check bo1 == bo2
+      check Option[int](cowDecode[DistOption](bo1).get()).get() == 42
+
+      let bop1 = cowEncode(Opt.some(99))
+      let bop2 = cowEncode(DistOpt(Opt.some(99)))
+      check bop1 == bop2
+      check Opt[int](cowDecode[DistOpt](bop1).get()).get() == 99
+
+      let hs = toHashSet(["a", "b"])
+      check cowEncode(hs) == cowEncode(DistHashSet(hs))
+      var ot = initOrderedTable[string, int]()
+      ot["k"] = 7
+      check cowEncode(ot) == cowEncode(DistOrderedTable(ot))
+      var os = initOrderedSet[string]()
+      os.incl("z")
+      check cowEncode(os) == cowEncode(DistOrderedSet(os))
+
+      check not compiles(cowEncode(default(DistDeque)))
+      check not compiles(cowDecode[DistDeque](@[]))
+      check not compiles(cowEncode(default(DistCountTable)))
+      check not compiles(cowEncode(default(DistHeapQueue)))
+      check not compiles(cowEncode(default(DistAtomic)))
+      check not compiles(cowEncode(default(DistGenUnion)))
+      check not compiles(cowDecode[DistGenUnion](@[]))
+      check not compiles(cowEncode(default(DistGenBits)))
+      check not compiles(cowDecode[DistGenBits](@[]))
+
+    # 4. NaN keys inside seq[float64] and objects containing seq[float64] are rejected
+    #    on both encode and hostile duplicate-entry decode.
+    block:
+      var tSeq = initTable[seq[float64], int]()
+      tSeq[@[NaN]] = 1
+      check cowEncodeResult(tSeq).error.kind == cowCodec
+      var otSeq = initOrderedTable[seq[float64], int]()
+      otSeq[@[NaN]] = 1
+      check cowEncodeResult(otSeq).error.kind == cowCodec
+      var hsSeq = initHashSet[seq[float64]]()
+      hsSeq.incl(@[NaN])
+      check cowEncodeResult(hsSeq).error.kind == cowCodec
+      var osSeq = initOrderedSet[seq[float64]]()
+      osSeq.incl(@[NaN])
+      check cowEncodeResult(osSeq).error.kind == cowCodec
+      var tObj = initTable[ObjWithSeqFloat, int]()
+      tObj[ObjWithSeqFloat(vals: @[1.0, NaN], tag: 3)] = 1
+      check cowEncodeResult(tObj).error.kind == cowCodec
+
+      var evilTbl: seq[byte]
+      encodeInto(evilTbl, 2'u32)
+      encodeInto(evilTbl, @[NaN])
+      encodeInto(evilTbl, 1)
+      encodeInto(evilTbl, @[NaN])
+      encodeInto(evilTbl, 2)
+      check cowDecode[Table[seq[float64], int]](evilTbl).error.kind == cowCodec
+      check cowDecode[OrderedTable[seq[float64], int]](evilTbl).error.kind == cowCodec
+
+      var evilSet: seq[byte]
+      encodeInto(evilSet, 2'u32)
+      encodeInto(evilSet, @[NaN])
+      encodeInto(evilSet, @[NaN])
+      check cowDecode[HashSet[seq[float64]]](evilSet).error.kind == cowCodec
+      check cowDecode[OrderedSet[seq[float64]]](evilSet).error.kind == cowCodec
+
+    # 5. Objects combining Opt[T] with non-zero range fields compile & round-trip cleanly.
+    block:
+      let o1 = OrderWithOpt(qty: 5, note: Opt.some("rush"))
+      check cowDecode[OrderWithOpt](cowEncode(o1)).get() == o1
+      check cowDecode[OrderWithOpt](@[0'u8]).error.kind == cowCodec
+      let ao = ArrOrderWithOpt(items: [o1, OrderWithOpt(qty: 2, note: Opt.none(string))])
+      check cowDecode[ArrOrderWithOpt](cowEncode(ao)).get() == ao
+      var oo0: Opt[OrderWithOpt]
+      check cowDecode[Opt[OrderWithOpt]](cowEncode(Opt.some(o1))).get().get() == o1
+      check cowDecode[Opt[OrderWithOpt]](cowEncode(oo0)).get().isNone
+      var opt0: Option[OrderWithOpt]
+      check cowDecode[Option[OrderWithOpt]](cowEncode(some(o1))).get().get() == o1
+      check cowDecode[Option[OrderWithOpt]](cowEncode(opt0)).get().isNone
+
+    # 6. Style-insensitive union/bitsize/incompleteStruct pragma rejection + plain user names allowed.
+    check not compiles(cowEncode(default(StyleUnion)))
+    check not compiles(cowDecode[StyleUnion](@[]))
+    check not compiles(cowEncode(default(StyleBits)))
+    check not compiles(cowDecode[StyleBits](@[]))
+    check not compiles(cowEncode(default(StyleIncomp)))
+    check not compiles(cowDecode[StyleIncomp](@[]))
+    check cowDecode[union](cowEncode(union(x: 77))).get().x == 77
+    check cowDecode[incompleteStruct](cowEncode(incompleteStruct(y: "ok"))).get().y == "ok"
