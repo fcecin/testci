@@ -29,6 +29,8 @@
 {.push raises: [].}
 
 import std/[atomics, deques, heapqueue, locks, macros, options, rlocks, sets, strutils, tables, typetraits]
+when compileOption("threads"):
+  import std/typedthreads
 import results
 import ./types
 
@@ -122,6 +124,21 @@ macro codecObjectError(T: typedesc): untyped =
     baseSym = baseSym[0]
   let typeName = repr(T)
 
+  proc normPath(p: string): string =
+    p.replace('\\', '/')
+
+  proc baseName(p: string): string =
+    let s = normPath(p)
+    let idx = s.rfind('/')
+    if idx >= 0: s[idx + 1 .. ^1] else: s
+
+  proc dirName(p: string): string =
+    let s = normPath(p)
+    let idx = s.rfind('/')
+    if idx >= 0: s[0 .. idx] else: ""
+
+  let sysLibDir = dirName(bindSym("RootObj").lineInfoObj().filename)
+
   var curSym = baseSym
   var aliasSeen: seq[string]
   while true:
@@ -135,14 +152,16 @@ macro codecObjectError(T: typedesc): untyped =
     aliasSeen.add(aKey)
     let nm = $curSym
     let def = curSym.getImpl()
-    let defFile = def.lineInfoObj().filename
-    if nm in ["CountTable", "Deque", "HeapQueue", "Atomic", "AtomicFlag",
-              "Lock", "RLock", "Cond", "SysLock", "SysLockObj", "SysCond", "SysCondObj",
-              "Channel", "Thread", "File"] and
-        ("tables.nim" in defFile or "deques.nim" in defFile or "heapqueue.nim" in defFile or
-         "atomics.nim" in defFile or "locks.nim" in defFile or "rlocks.nim" in defFile or
-         "channels.nim" in defFile or "typedthreads.nim" in defFile or "syncio.nim" in defFile or
-         "system.nim" in defFile or "syslocks.nim" in defFile):
+    let defNorm = normPath(def.lineInfoObj().filename)
+    let defBase = baseName(defNorm)
+    let inStdlib = sysLibDir.len > 0 and defNorm.startsWith(sysLibDir)
+    if inStdlib and
+        nm in ["CountTable", "Deque", "HeapQueue", "Atomic", "AtomicFlag",
+               "Lock", "RLock", "Cond", "SysLock", "SysLockObj", "SysCond", "SysCondObj",
+               "Channel", "Thread", "File"] and
+        defBase in ["tables.nim", "deques.nim", "heapqueue.nim", "atomics.nim",
+                    "locks.nim", "rlocks.nim", "channels.nim", "channels_builtin.nim",
+                    "typedthreads.nim", "threads.nim", "syncio.nim", "system.nim", "syslocks.nim"]:
       return newLit(
         "cow/codec does not support stateful container/synchronization type `" & typeName &
         "`; use plain data objects or provide custom encode/decode procs"
@@ -481,7 +500,10 @@ proc encodeIntoResultImpl[T](
     ok()
   elif T is CountTable or T is Deque or T is HeapQueue or
        T is Atomic or T is AtomicFlag or
-       T is Lock or T is Cond or T is RLock:
+       T is Lock or T is Cond or T is RLock or T is system.File:
+    {.error: "cow/codec does not support stateful container/synchronization type `" & $T &
+      "`; use plain data objects or provide custom encode/decode procs".}
+  elif compileOption("threads") and (when compileOption("threads"): T is Thread or (when declared(system.Channel): T is system.Channel else: false) else: false):
     {.error: "cow/codec does not support stateful container/synchronization type `" & $T &
       "`; use plain data objects or provide custom encode/decode procs".}
   elif T is distinct:
@@ -773,7 +795,10 @@ proc decodeFromImpl[T](
     decodeOrderedSetHelper(src, pos, val, depth, budget)
   elif T is CountTable or T is Deque or T is HeapQueue or
        T is Atomic or T is AtomicFlag or
-       T is Lock or T is Cond or T is RLock:
+       T is Lock or T is Cond or T is RLock or T is system.File:
+    {.error: "cow/codec does not support stateful container/synchronization type `" & $T &
+      "`; use plain data objects or provide custom encode/decode procs".}
+  elif compileOption("threads") and (when compileOption("threads"): T is Thread or (when declared(system.Channel): T is system.Channel else: false) else: false):
     {.error: "cow/codec does not support stateful container/synchronization type `" & $T &
       "`; use plain data objects or provide custom encode/decode procs".}
   elif T is distinct:
