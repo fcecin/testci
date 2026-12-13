@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chapter 3: Ordered scans · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="prev" href="ch2-syncing.html" />
+    <link rel="next" href="ch4-snapshots.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Part I · Chapter 3</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="chapter-break" id="ch-3">
+        <p class="chapter-num">Chapter 3</p>
+        <h1 class="chapter-title">Ordered scans</h1>
+      </div>
+
+      <div class="chapter-art">
+        <img src="assets/ch3-rows.png" width="960" height="490" alt="Clara walking past three tidy raised garden beds of oats, apple saplings, and pear trees with a clipboard" />
+      </div>
+
+      <p>
+        A hash table scatters keys in random order. Inside a <code>Volume</code>, keys live in a Copy-on-Write
+        <a href="https://en.wikipedia.org/wiki/B-tree">B-tree</a> sorted byte by byte, so walking the whole
+        volume or walking every key that shares a prefix like <code>"plot:"</code> visits keys in predictable
+        sorted order.
+      </p>
+
+      <h2 id="walking-keys-prefixes-and-ranges">Walking keys, prefixes, and ranges</h2>
+
+      <p>
+        <code>for key, val in vol:</code> visits every live key in ascending byte order, and
+        <code>for key, crop in vol.prefix("plot:"):</code> narrows that walk to keys starting with
+        <code>"plot:"</code>. Both loops freeze a point-in-time B-tree snapshot automatically and release their
+        cursor when the loop ends or breaks early.
+      </p>
+
+      <p>
+        When you need reverse order or explicit stepping,
+        <code>vol.withPrefixCursor("plot:", cur, reverse = true)</code> opens a scoped cursor bound to
+        <code>cur</code>.
+      </p>
+
+      <p>
+        Inside the block, <code>cur.valid()</code> reports whether the cursor sits on an entry,
+        <code>cur.key()</code> returns the current key, and <code>cur.next()</code> advances one step (returning
+        whether another entry exists, which the <code>while cur.valid():</code> loop discards).
+      </p>
+
+      <p>
+        To walk a bounded half-open <code>[start, stop)</code> slice, pass both bounds to
+        <code>vol.withCursor(cur, "plot:01", "plot:03")</code>. On any open cursor, <code>cur.seek("plot:02")</code>
+        jumps straight to the first key greater than or equal to <code>"plot:02"</code> in logarithmic time,
+        returning <code>true</code> if a matching key exists.
+      </p>
+
+      <p>
+        To prune a bounded slice of sorted keys in one step, <code>vol.delRange("plot:01", "plot:03").get()</code>
+        deletes every key from <code>"plot:01"</code> up to (but not including) <code>"plot:03"</code>, and
+        <code>vol.countPrefix("plot:").get()</code> counts how many keys remain under that prefix.
+      </p>
+
+      <pre><code>import cow
+
+withVolume(vol):
+  vol["plot:01"] = "oats"
+  vol["plot:02"] = "apples"
+  vol["plot:03"] = "pears"
+  vol["barn:eggs"] = "6"
+
+  echo "all keys:"
+  for key, val in vol:
+    echo "  ", key, " = ", val
+
+  echo "plot prefix:"
+  for key, crop in vol.prefix("plot:"):
+    echo "  ", key, " -&gt; ", crop
+
+  echo "reverse plots:"
+  vol.withPrefixCursor("plot:", cur, reverse = true):
+    while cur.valid():
+      echo "  ", cur.key()
+      discard cur.next()
+
+  echo "range [plot:01, plot:03):"
+  vol.withCursor(cur, "plot:01", "plot:03"):
+    while cur.valid():
+      echo "  ", cur.key()
+      discard cur.next()
+
+  echo "seek plot:02:"
+  vol.withCursor(cur):
+    if cur.seek("plot:02"):
+      echo "  ", cur.key()
+
+  let pruned = vol.delRange("plot:01", "plot:03").get()
+  echo "pruned range: ", pruned
+  echo "plots left: ", vol.countPrefix("plot:").get()</code></pre>
+
+      <p>
+        Save the program as <code>barn_scan.nim</code> and run <code>nim c -r barn_scan.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>all keys:
+  barn:eggs = 6
+  plot:01 = oats
+  plot:02 = apples
+  plot:03 = pears
+plot prefix:
+  plot:01 -&gt; oats
+  plot:02 -&gt; apples
+  plot:03 -&gt; pears
+reverse plots:
+  plot:03
+  plot:02
+  plot:01
+range [plot:01, plot:03):
+  plot:01
+  plot:02
+seek plot:02:
+  plot:02
+pruned range: 2
+plots left: 1</code></pre>
+
+      <p>
+        Because every cursor walks a pinned Copy-on-Write snapshot (just like Clara holding her original farm card
+        while Mateo writes on a new one), live writes arriving halfway through your loop never cause duplicate
+        keys, skipped keys, or iterator invalidation. Chapter 4 shows how to pin snapshots directly for your own
+        reads.
+      </p>
+
+<figure class="tv" id="cursor-tv" aria-label="Animated diagram of a pinned cursor scan while a live write arrives">
+        <div class="story-bars" id="cursor-bars">
+          <div class="story-bar" data-beat="0" title="Open cursor on plot:"></div>
+          <div class="story-bar" data-beat="1" title="Visit plot:01"></div>
+          <div class="story-bar" data-beat="2" title="Visit plot:02"></div>
+          <div class="story-bar" data-beat="3" title="Visit plot:03 &amp; close"></div>
+        </div>
+        <svg id="cursor-svg" viewBox="0 0 608 232" role="img" aria-label="Pinned cursor snapshot versus live B-tree writes"></svg>
+        <div class="tv-foot">
+          <figcaption id="cursor-caption"></figcaption>
+          <button type="button" class="tv-btn" id="cursor-insert">
+            <span class="dot-accent" aria-hidden="true"></span>
+            <span>Insert plot:02b</span>
+          </button>
+        </div>
+      </figure>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 2</span><a href="ch2-syncing.html">Automatic syncing and compaction</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 4 →</span><a href="ch4-snapshots.html">Snapshots, handles, and safe edits</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <span class="trail-current" aria-current="page" title="Chapter 3: Ordered scans">3</span>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/book.js?v=c5cf8128"></script>
+  </body>
+</html>

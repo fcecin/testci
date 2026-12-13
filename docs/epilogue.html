@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Epilogue: Memory in the open · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="prev" href="ch9-storms.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Epilogue</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="part-break" id="epilogue">
+        <p class="part-num">Epilogue</p>
+        <h1 class="part-title">Memory in the open</h1>
+      </div>
+
+      <p>
+        For decades, memory was scarce and fragile. A server held megabytes of RAM and gigabytes of spinning
+        disk, so software settled into a two-house arrangement: the program ran in memory, and a separate
+        relational database server guarded state on disk.
+      </p>
+
+      <p>
+        Around 2001, an older question broke open on the
+        <a href="https://wiki.c2.com/?PrevalenceLayer">C2 Wiki</a> and around
+        <a href="https://prevayler.org/">Prevayler</a>, Klaus Wuestefeld's library for
+        <a href="https://en.wikipedia.org/wiki/System_prevalence">system prevalence</a>. RAM had grown cheap and
+        abundant.
+      </p>
+
+      <p>
+        Prevayler kept an entire object graph live in RAM, wrote deterministic transaction commands that mutated
+        multiple objects atomically into a sequential journal on disk, and took periodic snapshots.
+      </p>
+
+      <p>
+        In a few hundred lines of code, Prevayler delivered ACID persistence, ran queries
+        <a href="https://prevayler.org/old_wiki/Welcome.html">orders of magnitude faster</a> than disk-bound
+        servers, and eliminated object-relational mapping altogether.
+      </p>
+
+      <p>
+        The early wiki debates stayed lively because both sides saw something real. Central databases offered a
+        familiar safety net, even if living inside one could feel like eating the same plain bowl of
+        <a href="https://prevayler.org/old_wiki/NoMorePorridge.html">porridge</a> every day.
+      </p>
+
+      <p>
+        Early prevalence libraries, for all the speed and simplicity they achieved, ran into real ceilings of
+        their own: a single locked heap that stalled readers during writes, a hard wall once history outgrew RAM,
+        and ad-hoc scans when multi-field queries got richer.
+      </p>
+
+      <p>
+        Over the next twenty years, the missing pieces emerged across different corners of systems work.
+        <a href="https://sqlite.org/">SQLite</a> proved that zero-server embedded storage belongs directly inside
+        ordinary programs.
+      </p>
+
+      <p>
+        <a href="https://redis.io/">Redis</a> carried RAM-first data structures, append-only logs
+        (<code>AOF</code>), and point-in-time snapshots (<code>RDB</code>) into mainstream production, though
+        still across a network socket as a separate daemon.
+      </p>
+
+      <p>
+        <a href="https://en.wikipedia.org/wiki/Lightning_Memory-Mapped_Database">LMDB</a> showed how Copy-on-Write
+        B-trees let readers walk frozen snapshots with zero locks. Meanwhile, append-only segment engines like
+        <a href="https://en.wikipedia.org/wiki/Bitcask">Bitcask</a> showed how immutable log files stay simple and
+        crash-safe, while columnar formats like <a href="https://parquet.apache.org/">Parquet</a> showed how
+        zone maps let the operating system's page cache serve cold datasets far larger than RAM.
+      </p>
+
+      <p>
+        Even so, an unspoken binary lingered: either keep a small program self-contained on one box, or surrender
+        your data to a centralized industrial stack the moment real scale arrives. Small working farms were
+        assumed to be charming; serious production was assumed to require a central silo.
+      </p>
+
+      <p>
+        <code>nim-cow</code> branches from that lineage with a deliberate trade: instead of replaying serialized
+        application commands (which couples old journals to old code), <code>nim-cow</code> journals data
+        mutations and atomic multi-key <code>WriteBatch</code> frames in self-describing binary logs.
+      </p>
+
+      <p>
+        Copy-on-Write off-GC memory lets readers walk frozen snapshots across OS threads while writes proceed,
+        and sorted B-tree cursors with ZigZag multi-index intersections answer structured queries right inside
+        your process.
+      </p>
+
+      <p>
+        When history grows larger than RAM, append-only cold segments and zone maps hand the heavy files to the
+        operating system's page cache, while checksummed WAL streams let independent nodes replicate straight to
+        their neighbors across the ridge.
+      </p>
+
+      <p>
+        A small program can own its own memory, keep its own books on disk, cooperate with its neighbors, and
+        grow as far as the work demands.
+      </p>
+
+      <div class="epilogue-art">
+        <img
+          src="assets/epilogue-meadow.png"
+          width="1080"
+          height="602"
+          alt="Mateo napping against a leafy apple tree beside Clara on a picnic blanket with apples, a stoneware jug, and a closed notebook tied with twine, while the spotted cow rests peacefully beside them in the clover"
+        />
+      </div>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 9</span><a href="ch9-storms.html">Storms, observers, and replication</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Source</span><a href="https://github.com/fcecin/nim-cow">GitHub repository</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <span class="trail-current" aria-current="page" title="Epilogue: Memory in the open">Epilogue</span>
+      </div>
+    </main>
+    <script src="assets/book.js?v=c5cf8128"></script>
+  </body>
+</html>

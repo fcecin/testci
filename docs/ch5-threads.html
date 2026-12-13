@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chapter 5: Multiple threads and shared memory · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="prev" href="ch4-snapshots.html" />
+    <link rel="next" href="ch6-indexes.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Part II · Chapter 5</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="chapter-break" id="ch-5">
+        <p class="chapter-num">Chapter 5</p>
+        <h1 class="chapter-title">Multiple threads and shared memory</h1>
+      </div>
+
+      <div class="chapter-art">
+        <img src="assets/ch5-workbench.png" width="960" height="656" alt="Clara reading a shared barn ledger stand while Mateo ties a harvest parcel beside an open timber window with two sparrows" />
+      </div>
+
+      <p>
+        Once a program runs work across multiple operating system threads, sharing state usually means locking a
+        mutable table or copying values across thread heaps. A <code>Volume</code> lets worker threads share one
+        live store directly, whether backed by disk or kept purely in RAM.
+      </p>
+
+      <h2 id="sharing-a-volume-across-os-threads">Sharing a volume across OS threads</h2>
+
+      <p>
+        Because a <code>Volume</code> stores its B-tree and value blocks in C memory outside Nim's thread-local
+        heap, multiple OS threads can read the same volume at the same time without copying the volume or
+        fighting over garbage-collected pointers.
+      </p>
+
+      <p>
+        Every open volume has a <code>uint32</code> identifier returned by <code>vol.id()</code>, and every
+        snapshot is a plain value type (<code>SnapId</code>).
+      </p>
+
+      <p>
+        You spawn a Nim OS thread with <code>createThread</code>, pass the <code>(vol.id(), snap)</code> tuple to
+        a <code>{.thread.}</code> procedure, resolve the volume inside the worker with
+        <code>volumeById(job.volId).get()</code>, and read freely while the main thread keeps writing.
+      </p>
+
+      <pre><code>import cow
+
+type ReaderJob = tuple[volId: uint32, snap: SnapId]
+
+proc tallyWorker(job: ReaderJob) {.thread.} =
+  let vol = volumeById(job.volId).get()
+  echo "worker sees: ", vol[job.snap, "eggs"]
+
+withVolume(vol):
+  vol["eggs"] = "6"
+  vol.withSnapshot(snap):
+    var t: Thread[ReaderJob]
+    createThread(t, tallyWorker, (vol.id(), snap))
+    vol["eggs"] = "12"
+    joinThread(t)
+    echo "main sees: ", vol["eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_threads.nim</code> and compile with threading enabled:
+        <code>nim c --threads:on -r barn_threads.nim</code>. The program prints:
+      </p>
+
+      <pre class="output"><code>worker sees: 6
+main sees: 12</code></pre>
+
+      <p>
+        <code>joinThread(t)</code> waits for the worker to finish before <code>withSnapshot</code> exits,
+        guaranteeing that <code>snap</code> stays pinned for the entire lifetime of the worker read.
+      </p>
+
+      <h2 id="ephemeral-shared-memory">Ephemeral shared memory</h2>
+
+      <p>
+        Sometimes you do not want persistence on disk at all. You only want fast, off-GC Copy-on-Write shared
+        memory in RAM that multiple OS threads can read through snapshots, handles, and sorted cursors.
+      </p>
+
+      <p>
+        An ordinary in-memory <code>withVolume(vol)</code> still keeps a pending write-ahead log buffer in RAM so
+        flushing, compaction, and WAL export (Chapter 9) work identically without touching disk. If a long-running
+        program uses that default volume and never calls <code>vol.sync()</code>, the pending log buffer grows
+        with every write.
+      </p>
+
+      <p>
+        <code>withEphemeralVolume(vol)</code> opens a RAM-only volume with WAL tracking disabled
+        (<code>trackWal = false</code>) and the default null flush policy. Nothing touches disk, no pending WAL
+        entries accumulate, and calling <code>vol.sync()</code> raises an error immediately instead of pretending
+        to persist.
+      </p>
+
+      <p>
+        In the program below, <code>vol.tracksWal()</code> confirms WAL tracking is off, and
+        <code>vol.stats().pendingOps</code> shows that ten thousand overwrites leave zero pending log entries in
+        RAM.
+      </p>
+
+      <pre><code>import cow
+
+withEphemeralVolume(vol):
+  for i in 1 .. 10_000:
+    vol["tick"] = $i
+  echo "live tick: ", vol["tick"]
+  echo "tracks WAL: ", vol.tracksWal()
+  echo "pending WAL ops: ", vol.stats().pendingOps</code></pre>
+
+      <p>
+        Save the program as <code>barn_ephemeral.nim</code> and run <code>nim c -r barn_ephemeral.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>live tick: 10000
+tracks WAL: false
+pending WAL ops: 0</code></pre>
+
+      <p>
+        Snapshots, <code>BlockRef</code> handles, <code>clone</code>, <code>patch</code>, sorted scans, and the
+        typed collections and secondary indexes in Chapter 6 all work identically on an ephemeral volume across OS
+        threads.
+      </p>
+
+      <figure class="tv" id="threads-tv" aria-label="Animated diagram of two OS threads sharing one off-GC Volume with optional ephemeral zero-WAL mode">
+        <div class="story-bars" id="threads-bars">
+          <div class="story-bar" data-beat="0" title="Main writes eggs = 6"></div>
+          <div class="story-bar" data-beat="1" title="Pass (vol.id(), snap) to worker"></div>
+          <div class="story-bar" data-beat="2" title="Concurrent write and snapshot read"></div>
+          <div class="story-bar" data-beat="3" title="Join thread &amp; release snap"></div>
+        </div>
+        <svg id="threads-svg" viewBox="0 0 608 250" role="img" aria-label="Main thread and worker thread sharing one off-GC C-memory Volume"></svg>
+        <div class="tv-foot">
+          <figcaption id="threads-caption"></figcaption>
+          <label class="tv-switch">
+            <input type="checkbox" id="threads-mode" />
+            <span class="tv-switch-track" aria-hidden="true"></span>
+            <span>withEphemeralVolume</span>
+          </label>
+        </div>
+      </figure>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 4</span><a href="ch4-snapshots.html">Snapshots, handles, and safe edits</a></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 6 →</span><a href="ch6-indexes.html">Typed records and secondary indexes</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <span class="trail-current" aria-current="page" title="Chapter 5: Multiple threads and shared memory">5</span> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/book.js?v=c5cf8128"></script>
+  </body>
+</html>

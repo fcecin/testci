@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="next" href="ch1-getting-started.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html" aria-current="page">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Introduction</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <header>
+        <h1>nim-cow</h1>
+        <p class="subtitle">Persistent Copy-on-Write memory for Nim.</p>
+      </header>
+
+      <div class="vignette">
+        <img src="assets/cow-gate.png" width="960" height="553" alt="A cow stepping through an open wooden pasture gate" />
+      </div>
+
+      <p>
+        In a Nim program, you put values into a <code>Table</code> or a <code>seq</code>, read them back, and
+        pass them to procedures. Then the process exits, and everything in memory vanishes.
+      </p>
+
+      <p>
+        Usually, keeping state across restarts means stepping outside your program's memory: writing a file
+        format by hand, or setting up a database and translating your Nim types into rows and queries. Both work
+        well, and for some problems a database is the right tool.
+      </p>
+
+      <p>
+        For a lot of programs, though, all you really wanted was for your in-memory data to still be there when
+        the process starts up again.
+      </p>
+
+      <p>
+        <code>nim-cow</code> keeps your working data right in RAM and writes changes safely to a directory on
+        disk.
+      </p>
+
+      <p>
+        The <code>cow</code> in <code>nim-cow</code> stands for
+        <a href="https://en.wikipedia.org/wiki/Copy-on-write">Copy-on-Write</a>. While data is only being read,
+        readers share the same bytes without duplicating them. When someone wants to change a value, a fresh copy
+        is written beside the original and only the changed part on the new copy is altered.
+      </p>
+
+      <figure class="comic" aria-label="Three-panel illustration of Copy-on-Write on farm cards">
+        <img
+          src="assets/cow-comic.png"
+          width="1307"
+          height="433"
+          alt="Three pen-and-ink panels on a wooden table: two hands reading one shared farm card (Cows: 4, Hens: 12, Eggs: 6); a pencil copying the list onto a fresh card beside the untouched original; the new card altered to Eggs: 9 while the original card still reads Eggs: 6."
+        />
+        <figcaption class="comic-captions">
+          <p><em>1. Share while reading</em>Clara and Mateo read the same farm card: <code>Cows: 4</code>, <code>Hens: 12</code>, <code>Eggs: 6</code>. Nothing needs to be copied.</p>
+          <p><em>2. Copy when writing</em>Mateo wants to update the egg count. Instead of erasing on Clara's card, he copies the list onto a fresh card beside the original.</p>
+          <p><em>3. Alter only the bit you want</em>Mateo writes <code>Eggs: 9</code> on the new card. Clara's original card still reads <code>Eggs: 6</code>, clean and untouched.</p>
+        </figcaption>
+      </figure>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"></div>
+        <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 1 →</span><a href="ch1-getting-started.html">Getting started</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <span class="trail-current" aria-current="page" title="Introduction">Intro</span>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/book.js?v=c5cf8128"></script>
+  </body>
+</html>
