@@ -1797,6 +1797,14 @@ proc removeDirtySegLocked(c: ptr SyncOnRotateCtx, segId: uint64) {.inline, gcsaf
       dec c.dirtySegs.len
       return
 
+proc refreshDirtySegLocked(c: ptr SyncOnRotateCtx, s: SegmentStore, segId: uint64) =
+  # Callbacks run after the store lock is released. A newer write may already
+  # have landed, even from an earlier hook in this same dispatch.
+  if s.segmentNeedsSync(segId):
+    addDirtySegLocked(c, segId)
+  else:
+    removeDirtySegLocked(c, segId)
+
 proc syncOnRotateOnAppend(
     ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
@@ -1805,10 +1813,7 @@ proc syncOnRotateOnAppend(
   defer:
     toSync.freeVec()
   withLock c.lock:
-    if ev.synced:
-      removeDirtySegLocked(c, ev.segId)
-    else:
-      addDirtySegLocked(c, ev.segId)
+    refreshDirtySegLocked(c, s, ev.segId)
     for i in 0 ..< c.dirtySegs.len:
       if c.dirtySegs[i] != ev.segId:
         toSync.add(c.dirtySegs[i])
@@ -1820,7 +1825,7 @@ proc syncOnRotateOnAppend(
     let sr = s.syncSegment(toSync[i])
     if sr.isOk:
       withLock c.lock:
-        removeDirtySegLocked(c, toSync[i])
+        refreshDirtySegLocked(c, s, toSync[i])
     elif not hadErr:
       firstErr = sr.error
       hadErr = true
@@ -1833,23 +1838,18 @@ proc syncOnRotateOnSync(
 ) {.nimcall, gcsafe, raises: [].} =
   let c = cast[ptr SyncOnRotateCtx](ctx)
   withLock c.lock:
-    removeDirtySegLocked(c, segId)
+    refreshDirtySegLocked(c, s, segId)
 
 proc syncOnRotateOnSealIndex(
     ctx: pointer, s: SegmentStore, segId: uint64, indexBytes: uint64
 ) {.nimcall, gcsafe, raises: [].} =
-  # `sealIndex` fsyncs `.dat` before atomically renaming `.idx`, so `segId` is
-  # already durable and needs no redundant `syncSegment` on rotation/close.
-  let c = cast[ptr SyncOnRotateCtx](ctx)
-  withLock c.lock:
-    removeDirtySegLocked(c, segId)
+  # sealIndex(sync = false) still needs a later sync on rotation or close.
+  syncOnRotateOnSync(ctx, s, segId)
 
 proc syncOnRotateOnDrop(
     ctx: pointer, s: SegmentStore, segId: uint64, totalBytes: uint64
 ) {.nimcall, gcsafe, raises: [].} =
-  let c = cast[ptr SyncOnRotateCtx](ctx)
-  withLock c.lock:
-    removeDirtySegLocked(c, segId)
+  syncOnRotateOnSync(ctx, s, segId)
 
 proc syncOnRotateOnClose(
     ctx: pointer, s: SegmentStore
@@ -1869,7 +1869,7 @@ proc syncOnRotateOnClose(
     let sr = s.syncSegment(toSync[i])
     if sr.isOk:
       withLock c.lock:
-        removeDirtySegLocked(c, toSync[i])
+        refreshDirtySegLocked(c, s, toSync[i])
     elif not hadErr:
       firstErr = sr.error
       hadErr = true

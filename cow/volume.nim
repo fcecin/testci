@@ -24,7 +24,7 @@ import ./private/[arena, cmem, fsops, wal]
 export types, crc32
 export btree except BTreeOrder, BTreeNodeObj, BTreeNode, BTreeValHook,
   retainNode, releaseNode, releaseNodeCow, clearCow, putCow, delCow,
-  ensurePathUniqueCow, initBorrowedCursor
+  ensurePathUniqueCow, initBorrowedCursor, tryGetCow
 
 type
   LiveEntry = object
@@ -126,11 +126,6 @@ type
     onClose*: proc(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].}
     onDestroy*: proc(ctx: pointer) {.nimcall, gcsafe, raises: [].}
 
-  WalFrameIndexEntry = object
-    seqNo: uint64
-    offset: int64
-    length: int
-
   VolumeState = object
     id: uint32
     dir: CBytes
@@ -168,6 +163,7 @@ type
     durableFrameSeq: uint64
     walBaseSeq: uint64
     snapSize: int64
+    snapCrc: uint32
     walSize: int64
     ramSnap: CBuf
     ramWal: CBuf
@@ -600,42 +596,89 @@ proc rollbackWalDiskLocked(st: ptr VolumeState, path: string, preSize: int64) {.
   if truncateFileInPlace(path, preSize, sync = true).isErr:
     st.walPoisoned = true
 
-proc appendWalFrameDiskLocked(
-    st: ptr VolumeState, frame: openArray[byte], sync: bool
+proc checkSnapshotBaseLocked(
+    st: ptr VolumeState, path: string
+): Result[void, CowError] =
+  # Recovery skips frames covered by a snapshot, so its absence matters too.
+  # Check the stored checksum here and the full image on recovery and export.
+  let opened = openOsFile(path, omRead)
+  if opened.isErr:
+    if st.snapSize == 0 and opened.error.kind == cowNotFound:
+      return ok()
+    return err(opened.error)
+  var f = opened.value
+  defer: closeOsFile(f)
+  if st.snapSize == 0:
+    return err(cowErr(cowCorrupt, "unexpected snapshot at " & path))
+  let size = osFileSize(f)
+  if size.isErr:
+    return err(size.error)
+  if size.value != st.snapSize:
+    return err(cowErr(cowCorrupt, "snapshot size changed at " & path))
+  var footer: array[4, byte]
+  let read = osPreadExact(f, addr footer[0], footer.len, st.snapSize - footer.len)
+  if read.isErr:
+    return read
+  if storedSnapshotCrc(footer) != st.snapCrc:
+    return err(cowErr(cowCorrupt, "snapshot changed at " & path))
+  ok()
+
+func walRecoveryError(): CowError =
+  cowErr(cowIo, "WAL needs recovery. Call save() or reopen the volume")
+
+proc checkWalFileLocked(
+    st: ptr VolumeState, dirStr: string, forAppend: bool
 ): Result[void, CowError] {.gcsafe.} =
+  ## A descriptor can still accept writes and fsync after a rename or unlink.
+  ## Open existing logs without creating a replacement for a lost prefix.
   if st.walPoisoned:
-    return err(
-      cowErr(
-        cowIo,
-        "WAL file is poisoned after a failed rollback; call save() or reopen volume to recover",
-      )
-    )
-  let dirStr = st.dir.toString()
+    return err(walRecoveryError())
+  let base = checkSnapshotBaseLocked(st, snapPath(dirStr))
+  if base.isErr:
+    return base
   let path = walPath(dirStr)
   if not st.walFile.open:
-    let exRes = fileExistsStrict(path)
-    if exRes.isErr:
-      return err(exRes.error)
-    let existed = exRes.value
-    let fRes = openOsFile(path, omAppendCreate)
+    let canCreate = forAppend and st.walSize == 0
+    let fRes = openOsFile(path, if canCreate: omAppendCreate else: omAppendExisting)
     if fRes.isErr:
       return err(fRes.error)
     st.walFile = fRes.value
-    if not existed:
+    if canCreate:
       st.walDirSynced = false
 
-  let preSize = st.walSize
-  let curSz = osFileSize(st.walFile)
-  if curSz.isErr or curSz.value != preSize:
-    st.walPoisoned = true
-    closeWalHandleLocked(st)
-    return err(
-      cowErr(
-        cowIo,
-        "WAL file size diverged from tracked offset; reopen volume to recover",
-      )
-    )
+  let curSz = osFileSize(st.walFile, path)
+  if curSz.isErr:
+    return err(curSz.error)
+  if curSz.value != st.walSize:
+    return err(cowErr(cowCorrupt, "WAL file size diverged from tracked offset"))
+  if st.walFrameIndex.len > 0:
+    let last = st.walFrameIndex[st.walFrameIndex.len - 1]
+    var header: array[WalHeaderSize, byte]
+    let read = osPreadExact(st.walFile, addr header[0], header.len, last.offset)
+    if read.isErr:
+      return read
+    if not matchesWalHeader(header, last):
+      return err(cowErr(cowCorrupt, "last WAL frame changed at " & path))
+    when defined(windows):
+      # Reading on a synchronous Windows handle changes its file position.
+      if forAppend:
+        return st.walFile.seekAppendEnd()
+  ok()
 
+proc appendWalFrameDiskLocked(
+    st: ptr VolumeState, frame: openArray[byte], sync: bool
+): Result[void, CowError] {.gcsafe.} =
+  let dirStr = st.dir.toString()
+  let path = walPath(dirStr)
+  let checked = checkWalFileLocked(st, dirStr, forAppend = true)
+  if checked.isErr:
+    if checked.error.kind in {cowCorrupt, cowNotFound}:
+      # Do not append behind a lost prefix. Explicit save can still recover
+      # the live state, including any pending operations.
+      st.walPoisoned = true
+      closeWalHandleLocked(st)
+    return checked
+  let preSize = st.walSize
   let wRes = osWriteAll(st.walFile, frame)
   if wRes.isErr:
     rollbackWalDiskLocked(st, path, preSize)
@@ -663,6 +706,14 @@ func entryHandle(volId: uint32, ent: LiveEntry): BlockRef {.inline.} =
     offset: 0'u32,
     len: ent.size,
   )
+
+proc verifyBlockLocked(st: ptr VolumeState, hdr: ptr BlockHeader): Result[void, CowError] =
+  # A write must never give damaged bytes a new checksum, even with
+  # verifyOnRead disabled.
+  if crc32(dataPtr(hdr), int(hdr.len)) != hdr.crc:
+    inc st.bitRotDetected
+    return err(cowErr(cowBitRot, "checksum mismatch (bit-rot detected)"))
+  ok()
 
 proc applyOpTo(
     arena: var BlockArena,
@@ -838,9 +889,12 @@ proc buildStateFromDecoded(
   ok()
 
 proc recordWalFrameOffsetLocked(
-    st: ptr VolumeState, seqNo: uint64, offset: int64, length: int
+    st: ptr VolumeState, seqNo: uint64, offset: int64, frame: openArray[byte]
 ) {.inline, gcsafe.} =
-  st.walFrameIndex.add(WalFrameIndexEntry(seqNo: seqNo, offset: offset, length: length))
+  st.walFrameIndex.add(WalFrameIndexEntry(
+    seqNo: seqNo, offset: offset, payloadLen: uint32(frame.len - WalHeaderSize),
+    frameCrc: walFrameChecksum(frame)
+  ))
 
 proc findWalOffsetLocked(
     st: ptr VolumeState, targetSeq: uint64, outOffset: var int64
@@ -865,7 +919,7 @@ proc swapInStateLocked(
     nextEntries: var BTree[string, LiveEntry],
     newSeq: uint64,
     newWalBaseSeq: uint64,
-    newSnapSize: int64,
+    newSnap: openArray[byte],
     newWalSize: int64,
 ) {.gcsafe.} =
   ## Atomically installs a fully-built `(nextArena, nextEntries)` into `st`,
@@ -882,7 +936,8 @@ proc swapInStateLocked(
   st.entries = move(nextEntries)
   st.durableFrameSeq = newSeq
   st.walBaseSeq = newWalBaseSeq
-  st.snapSize = newSnapSize
+  st.snapSize = int64(newSnap.len)
+  st.snapCrc = storedSnapshotCrc(newSnap)
   st.walSize = newWalSize
   st.walPoisoned = false
   st.walSynced = true
@@ -1047,12 +1102,14 @@ proc recoverFromBuffersLocked(
     nextEntries,
     builtSeq,
     snapSeq,
-    int64(snapBuf.len),
+    snapBuf,
     int64(outValidWalLen),
   )
   for f in decodedWal.frames:
     if f.fileOffset + int64(f.frameLen) <= int64(outValidWalLen):
-      recordWalFrameOffsetLocked(st, f.seqNo, f.fileOffset, f.frameLen)
+      let start = int(f.fileOffset)
+      recordWalFrameOffsetLocked(st, f.seqNo, f.fileOffset,
+        walBuf.toOpenArray(start, start + f.frameLen - 1))
   ok((st.durableFrameSeq, truncated))
 
 type
@@ -1116,6 +1173,10 @@ proc saveLocked(
       var data = newSeq[byte](int(hdr.len))
       if hdr.len > 0'u32:
         copyMem(addr data[0], dataPtr(hdr), int(hdr.len))
+      # Never replace a good WAL with a new checksum over damaged bytes.
+      if crc32(data) != hdr.crc:
+        inc st.bitRotDetected
+        return err(cowErr(cowBitRot, "block checksum mismatch during snapshot"))
       snapBlocks.add(data)
     snapEntries.add(SnapEntry(key: k, version: ent.version, blockIdx: bIdx))
 
@@ -1144,6 +1205,7 @@ proc saveLocked(
     st.pendingOpBuf.clear()
     st.pendingOpCount = 0
     st.snapSize = int64(encoded.len)
+    st.snapCrc = storedSnapshotCrc(encoded)
     st.walDirSynced = false
     if not canPreFlush:
       # Pre-flush was skipped because pendingOpBuf exceeded 4 GiB; poison WAL
@@ -1172,6 +1234,7 @@ proc saveLocked(
     st.pendingOpBuf.clear()
     st.pendingOpCount = 0
     st.snapSize = int64(encoded.len)
+    st.snapCrc = storedSnapshotCrc(encoded)
     st.walSize = 0'i64
     if not outInfo.isNil:
       outInfo.didSave = true
@@ -1190,6 +1253,16 @@ proc shouldAutoCompactLocked(st: ptr VolumeState): bool {.inline, gcsafe.} =
   let threshold = max(int64(st.autoCompactWalBytes), ratioFloor)
   st.walSize >= threshold
 
+proc hasVolatileFramesLocked(st: ptr VolumeState): bool {.inline.} =
+  # RAM replay with persist=false advances the replay position but leaves the
+  # snapshot and the WAL index at the last recoverable frame.
+  st.dir.len == 0 and st.durableFrameSeq > st.walBaseSeq and
+    (st.walFrameIndex.len == 0 or
+     st.walFrameIndex[st.walFrameIndex.len - 1].seqNo < st.durableFrameSeq)
+
+func volatileFrameGap(): CowError =
+  cowErr(cowSeqGap, "volatile replay is ahead of the WAL; save() or crash() before persisting frames")
+
 proc flushLocked(
     st: ptr VolumeState,
     sync: bool,
@@ -1198,29 +1271,19 @@ proc flushLocked(
 ): Result[uint64, CowError] {.gcsafe.} =
   if not st.trackWal:
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
+  if hasVolatileFramesLocked(st):
+    return err(volatileFrameGap())
   if st.pendingOpCount == 0:
+    if st.walPoisoned:
+      return err(walRecoveryError())
     if sync and st.dir.len > 0 and not st.walSynced:
-      if st.walPoisoned:
-        return err(
-          cowErr(
-            cowIo,
-            "WAL file is poisoned after a failed rollback; call save() or reopen volume to recover",
-          )
-        )
       let dirStr = st.dir.toString()
-      if st.walFile.open:
-        let sr = osSync(st.walFile)
-        if sr.isErr:
-          return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
-      else:
-        let wp = walPath(dirStr)
-        let exRes = fileExistsStrict(wp)
-        if exRes.isErr:
-          return err(exRes.error)
-        if exRes.value:
-          let sr = syncPath(wp)
-          if sr.isErr:
-            return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
+      let checked = checkWalFileLocked(st, dirStr, forAppend = false)
+      if checked.isErr:
+        return err(checked.error)
+      let sr = osSync(st.walFile)
+      if sr.isErr:
+        return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
       if not st.walDirSynced:
         let dr = fsyncDir(dirStr)
         if dr.isErr:
@@ -1260,7 +1323,7 @@ proc flushLocked(
     st.ramWal.addBytes(frame)
   st.walSize += int64(frame.len)
   st.durableFrameSeq = nextSeq
-  recordWalFrameOffsetLocked(st, nextSeq, frameOff, frame.len)
+  recordWalFrameOffsetLocked(st, nextSeq, frameOff, frame)
   st.pendingOpBuf.clear()
   st.pendingOpCount = 0
   if not outInfo.isNil:
@@ -1297,21 +1360,62 @@ proc validateOpsBatchLocked(
   var totalOpCount =
     if includePendingWal: uint64(st.pendingOpCount)
     else: 0'u64
-  var worstAddBytes = 0'u64
-  # Track simulated key state: size >= 0 means key exists with that size; -1 means deleted.
-  var simSizes = initTable[string, int64]()
+  # Track only touched keys. Clones share one descriptor, so we can check the
+  # original CRC and model peak allocation before committing any of the ops.
+  type SimBlock = ref object
+    size: uint64
+    owners: int
+    base: ptr BlockHeader
+  let quota = st.arena.maxBytes
+  var used = st.arena.activeBytes()
+  var simulated = initTable[string, SimBlock]() # nil means deleted
+  var originals = initTable[uint32, SimBlock]()
   var deletedRanges: seq[tuple[startKey: string, hasStop: bool, stopKey: string]]
 
-  proc keySimSize(k: string): int64 =
-    if k in simSizes:
-      return simSizes.getOrDefault(k)
+  proc currentEntry(k: string): SimBlock =
+    if k in simulated:
+      return simulated.getOrDefault(k)
     for dr in deletedRanges:
       if k >= dr.startKey and (not dr.hasStop or k < dr.stopKey):
-        return -1'i64
+        return nil
     var ent: LiveEntry
-    if st.entries.tryGet(k, ent):
-      return int64(ent.size)
-    -1'i64
+    var shared = false
+    let found =
+      if quota > 0 and st.liveSnapshotCount > 0:
+        st.entries.tryGetCow(k, ent, shared)
+      else:
+        st.entries.tryGet(k, ent)
+    if not found:
+      return nil
+    result = originals.getOrDefault(ent.slot)
+    if result.isNil:
+      let hdr = st.arena.slots[int(ent.slot)].hdr
+      result = SimBlock(size: uint64(ent.size), owners: int(hdr.logicalRefs), base: hdr)
+      originals[ent.slot] = result
+    # The arena only sees the snapshot's reference once the path is copied.
+    if shared:
+      inc result.owners
+    simulated[k] = result
+
+  proc dropOwner(old: SimBlock) =
+    if not old.isNil:
+      dec old.owners
+      if old.owners == 0:
+        used -= old.size
+
+  proc replace(k: string, value: SimBlock) =
+    if quota > 0:
+      dropOwner(currentEntry(k))
+    simulated[k] = value
+
+  proc allocate(k: string, size: uint64): bool =
+    # Like the arena, allocate before dropping the old reference.
+    if quota > 0:
+      if size > quota or used > quota - size:
+        return false
+      used += size
+    replace(k, SimBlock(size: size, owners: 1))
+    true
 
   for op in ops:
     inc totalOpCount
@@ -1330,44 +1434,57 @@ proc validateOpsBatchLocked(
       let need = uint64(op.data.len)
       if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
         return err(cowErr(cowFull, "block exceeds maximum 4GB size"))
-      worstAddBytes += need
-      simSizes[op.key] = int64(need)
+      if not allocate(op.key, need):
+        return err(cowErr(cowFull, "volume full (ENOSPC)"))
     of CowOpKind.Patch:
       if op.offset < 0'i64:
         return err(cowErr(cowInvalidArg, "negative patch offset"))
       if op.offset > int64(high(uint32)):
         return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
-      let curSz = keySimSize(op.key)
-      let baseLen = if curSz >= 0'i64: uint64(curSz) else: 0'u64
+      let cur = currentEntry(op.key)
+      let baseLen = if cur.isNil: 0'u64 else: cur.size
       let endPos = uint64(op.offset) + uint64(op.data.len)
       let newLen = max(baseLen, endPos)
       if newLen > uint64(high(uint32)) or newLen + uint64(sizeof(BlockHeader)) > uint64(high(int)):
         return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
-      worstAddBytes += newLen
-      simSizes[op.key] = int64(newLen)
+      if not cur.isNil and not cur.base.isNil:
+        let verified = verifyBlockLocked(st, cur.base)
+        if verified.isErr:
+          return err(verified.error)
+      # Only unshared blocks with no pinned readers can be patched in place.
+      if not cur.isNil and cur.owners == 1 and newLen == cur.size and
+          (cur.base.isNil or cur.base.readerRefs == 0):
+        cur.base = nil
+      elif not allocate(op.key, newLen):
+        return err(cowErr(cowFull, "volume full (ENOSPC)"))
     of CowOpKind.Clone:
-      let srcSz = keySimSize(op.key)
-      if srcSz < 0'i64:
+      let src = currentEntry(op.key)
+      if src.isNil:
         return err(cowErr(cowNotFound, "source key not found"))
-      simSizes[cowString(op.data)] = srcSz
+      inc src.owners
+      replace(cowString(op.data), src)
     of CowOpKind.Del:
-      simSizes[op.key] = -1'i64
+      replace(op.key, nil)
     of CowOpKind.DelRange:
       let hasStop = op.offset != 0'i64
       let stopKey = if hasStop: cowString(op.data) else: ""
-      deletedRanges.add((op.key, hasStop, stopKey))
-      var toMark: seq[string]
-      for k in simSizes.keys:
+      if quota > 0:
+        # Include original keys that have not appeared in the batch yet.
+        var cur = initBorrowedCursor(st.entries.root)
+        discard cur.seek(op.key)
+        while cur.valid:
+          let k = cur.key()
+          if hasStop and k >= stopKey:
+            break
+          discard currentEntry(k)
+          discard cur.next()
+      else:
+        deletedRanges.add((op.key, hasStop, stopKey))
+      for k, entry in simulated.mpairs:
         if k >= op.key and (not hasStop or k < stopKey):
-          toMark.add(k)
-      for k in toMark:
-        simSizes[k] = -1'i64
-
-  if st.arena.maxBytes > 0'u64:
-    # Check quota against current active bytes (excluding retired reader pins).
-    let curActive = st.arena.activeBytes()
-    if worstAddBytes > st.arena.maxBytes or curActive > st.arena.maxBytes - worstAddBytes:
-      return err(cowErr(cowFull, "volume full (ENOSPC)"))
+          if quota > 0:
+            dropOwner(entry)
+          entry = nil
   ok()
 
 # --- Public constructors & lifecycle -----------------------------------------
@@ -1511,6 +1628,10 @@ proc openVolume*(
       return err(cowErr(cowClosed, "volume was closed during onAttach"))
   ok(vol)
 
+func needsCloseFlush(st: ptr VolumeState): bool {.inline.} =
+  st.trackWal and (st.pendingOpCount > 0 or st.walPoisoned or
+    (st.dir.len > 0 and not st.walSynced))
+
 proc close*(v: Volume, flushFirst: bool): Result[void, CowError] {.discardable, gcsafe.} =
   ## Closes `v`, flushing buffered writes before `onClose` when `flushFirst = true`
   ## (so durability/replication hooks observe the final `onFlush`/`onSave`),
@@ -1552,8 +1673,7 @@ proc close*(v: Volume, flushFirst: bool): Result[void, CowError] {.discardable, 
     let myDepth = tlsCountHookRaw(raw)
     while raw.activeHookCalls > myDepth:
       wait(raw.closeCond, raw.lock)
-    if flushFirst and raw.trackWal and
-        (raw.pendingOpCount > 0 or (raw.dir.len > 0 and not raw.walSynced)):
+    if flushFirst and needsCloseFlush(raw):
       let fr = flushLocked(raw, sync = true, outInfo = addr preFlushInfo)
       if fr.isErr:
         flushErr = fr.error
@@ -1587,8 +1707,7 @@ proc close*(v: Volume, flushFirst: bool): Result[void, CowError] {.discardable, 
     let myDepth = tlsCountHookRaw(raw)
     while raw.activeHookCalls > myDepth:
       wait(raw.closeCond, raw.lock)
-    if (flushFirst or raw.closeFlushRequested) and raw.trackWal and
-        (raw.pendingOpCount > 0 or (raw.dir.len > 0 and not raw.walSynced)):
+    if (flushFirst or raw.closeFlushRequested) and needsCloseFlush(raw):
       let fr = flushLocked(raw, sync = true)
       if fr.isErr and not hadFlushErr:
         flushErr = fr.error
@@ -1847,6 +1966,11 @@ proc patch*(
   withLock v.raw.lock:
     if v.raw.closeState != csOpen:
       return err(cowErr(cowClosed, "volume is closed"))
+    var oldEnt: LiveEntry
+    if v.raw.entries.tryGet(key, oldEnt):
+      let verified = verifyBlockLocked(v.raw, v.raw.arena.slots[int(oldEnt.slot)].hdr)
+      if verified.isErr:
+        return err(verified.error)
     let op = WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offset), data: @delta)
     let r = applyOpLocked(v.raw, op)
     if r.isErr:
@@ -2040,6 +2164,8 @@ proc commit*(
       return err(cowErr(cowClosed, "volume is closed"))
     if flushNow and not v.raw.trackWal:
       return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
+    if flushNow and hasVolatileFramesLocked(v.raw):
+      return err(volatileFrameGap())
 
     let valRes = validateOpsBatchLocked(v.raw, batch.ops, includePendingWal = v.raw.trackWal)
     if valRes.isErr:
@@ -2077,7 +2203,7 @@ proc commit*(
         v.raw.ramWal.addBytes(frame)
       v.raw.walSize += int64(frame.len)
       v.raw.durableFrameSeq = nextSeq
-      recordWalFrameOffsetLocked(v.raw, nextSeq, frameOff, frame.len)
+      recordWalFrameOffsetLocked(v.raw, nextSeq, frameOff, frame)
       v.raw.pendingOpBuf.clear()
       v.raw.pendingOpCount = 0
       for op in batch.ops:
@@ -2153,10 +2279,21 @@ proc alloc*(v: Volume, data: openArray[byte]): Result[BlockRef, CowError] =
 proc alloc*(v: Volume, text: string): Result[BlockRef, CowError] =
   v.alloc(cowBytes(text))
 
+proc liveKeyForSlotLocked(st: ptr VolumeState, slot: uint32): Opt[string] =
+  # Only needed when re-linking an existing handle without its source key.
+  # Avoid copying keys while scanning for a matching slot.
+  var cur = initBorrowedCursor(st.entries.root)
+  discard cur.seekFirst()
+  while cur.valid:
+    if cur.val().slot == slot:
+      return Opt.some(cur.key())
+    discard cur.next()
+  Opt.none(string)
+
 proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
-  ## Promotes a volatile `alloc()`ed block `h` into the persistent KV map under
-  ## `key` with ZERO byte copy in RAM, releasing the scratch pin and queueing
-  ## a WAL `Put` for the next `flush()`.
+  ## Promotes a verified block without copying it in RAM. Consumes the scratch
+  ## pin on success. Re-linking a live block scans for a source key to log a
+  ## WAL `Clone` and preserve sharing on replay. Prefer `clone` if the key is known.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if uint64(key.len) > uint64(high(uint32)):
@@ -2173,8 +2310,15 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
     if h.offset != 0'u32 or h.len != hdrRes.value.len:
       return err(cowErr(cowInvalidArg, "cannot link a sub-slice; link the full BlockRef"))
     let hdr = hdrRes.value
-    # Transfer ownership from scratch pin if present; otherwise retain 1 new ref.
+    let verified = verifyBlockLocked(v.raw, hdr)
+    if verified.isErr:
+      return err(verified.error)
+    # Scratch and snapshot-only blocks need a Put. A live alias needs a Clone
+    # so recovery never has to allocate a second block under the same quota.
+    var source = Opt.none(string)
     if not scratchExclLocked(v.raw, h.slot):
+      if v.raw.trackWal:
+        source = liveKeyForSlotLocked(v.raw, h.slot)
       v.raw.arena.retainSlot(h.slot)
     var oldEnt: LiveEntry
     let existed = v.raw.entries.tryGet(key, oldEnt)
@@ -2191,8 +2335,10 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
     if didReplace:
       v.raw.arena.releaseSlot(replacedEnt.slot)
     if v.raw.trackWal:
-      let dp = dataPtr(hdr)
-      if hdr.len > 0'u32:
+      if source.isSome:
+        appendRawCloneOp(v.raw.pendingOpBuf, source.get(), key)
+      elif hdr.len > 0'u32:
+        let dp = dataPtr(hdr)
         appendRawPutOp(v.raw.pendingOpBuf, key, dp.toOpenArray(0, int(hdr.len) - 1))
       else:
         var empty: array[0, byte]
@@ -3316,12 +3462,7 @@ proc exportFramesEx*(
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
     if v.raw.walPoisoned:
-      return err(
-        cowErr(
-          cowIo,
-          "WAL is poisoned after a failed rollback; call save() or reopen to heal before exporting frames",
-        )
-      )
+      return err(walRecoveryError())
     if sinceSeq < v.raw.walBaseSeq:
       return err(
         cowErr(
@@ -3341,6 +3482,8 @@ proc exportFramesEx*(
       return ok((newSeq[byte](), v.raw.durableFrameSeq))
 
     let targetEndSeq = v.raw.durableFrameSeq
+    template frameIndex(): untyped =
+      v.raw.walFrameIndex.data.toOpenArray(0, v.raw.walFrameIndex.len - 1)
     var startOff = 0'i64
     let haveFastRange =
       v.raw.walFrameIndex.len > 0 and
@@ -3363,15 +3506,16 @@ proc exportFramesEx*(
           var tailBuf = newSeq[byte](int(endOff - startOff))
           let pr = osPreadExact(rf, addr tailBuf[0], tailBuf.len, startOff)
           if pr.isOk:
-            let sliced = sliceWalFramesAfter(tailBuf, sinceSeq)
+            let sliced = sliceWalFramesAfter(tailBuf, sinceSeq, frameIndex())
             if sliced.bytes.len > 0 and sliced.slicedFirstSeq == sinceSeq + 1'u64 and
                 sliced.lastSeq == targetEndSeq:
               return ok((sliced.bytes, sliced.lastSeq))
       let wRes = readAllBytes(wp)
       if wRes.isErr:
         return err(wRes.error)
-      let sliced = sliceWalFramesAfter(wRes.value, sinceSeq)
-      if sliced.bytes.len == 0 or sliced.slicedFirstSeq != sinceSeq + 1'u64:
+      let sliced = sliceWalFramesAfter(wRes.value, sinceSeq, frameIndex())
+      if sliced.bytes.len == 0 or sliced.slicedFirstSeq != sinceSeq + 1'u64 or
+          sliced.lastSeq != targetEndSeq:
         return err(
           cowErr(
             cowSeqGap,
@@ -3386,13 +3530,14 @@ proc exportFramesEx*(
       let endOff = lastEntry.offset + int64(lastEntry.length)
       if startOff >= 0'i64 and endOff > startOff and endOff <= int64(v.raw.ramWal.len):
         let sliced = sliceWalFramesAfter(
-          v.raw.ramWal.data.toOpenArray(int(startOff), int(endOff) - 1), sinceSeq
+          v.raw.ramWal.data.toOpenArray(int(startOff), int(endOff) - 1), sinceSeq, frameIndex()
         )
         if sliced.bytes.len > 0 and sliced.slicedFirstSeq == sinceSeq + 1'u64 and
             sliced.lastSeq == targetEndSeq:
           return ok((sliced.bytes, sliced.lastSeq))
-    let sliced = sliceWalFramesAfter(v.raw.ramWal.asOpenArray(), sinceSeq)
-    if sliced.bytes.len == 0 or sliced.slicedFirstSeq != sinceSeq + 1'u64:
+    let sliced = sliceWalFramesAfter(v.raw.ramWal.asOpenArray(), sinceSeq, frameIndex())
+    if sliced.bytes.len == 0 or sliced.slicedFirstSeq != sinceSeq + 1'u64 or
+        sliced.lastSeq != targetEndSeq:
       return err(
         cowErr(
           cowSeqGap,
@@ -3413,7 +3558,8 @@ proc exportFrames*(v: Volume, sinceSeq: uint64 = 0'u64): Result[seq[byte], CowEr
 
 proc exportSnapshot*(v: Volume): Result[seq[byte], CowError] =
   ## Exports the latest durable CRC32 snapshot bytes (call `save()` first to
-  ## include recent WAL frames).
+  ## include recent WAL frames). A missing or changed on-disk image is an
+  ## error once a snapshot has been installed.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
@@ -3421,11 +3567,18 @@ proc exportSnapshot*(v: Volume): Result[seq[byte], CowError] =
       return err(cowErr(cowClosed, "volume is closed"))
     if v.raw.dir.len > 0:
       let sp = snapPath(v.raw.dir.toString())
-      let sRes = readAllBytesEx(sp)
+      let sRes = readAllBytesEx(sp, expectedSize = v.raw.snapSize)
       if sRes.isErr:
         return err(sRes.error)
       if not sRes.value.exists:
+        if v.raw.snapSize != 0:
+          return err(cowErr(cowCorrupt, "missing snapshot at " & sp))
         return ok(newSeq[byte]())
+      let checked = verifySnapshotCrc(sRes.value.data)
+      if checked.isErr:
+        return err(checked.error)
+      if checked.value != v.raw.snapCrc:
+        return err(cowErr(cowCorrupt, "snapshot changed at " & sp))
       return ok(sRes.value.data)
     return ok(v.raw.ramSnap.toSeq())
 
@@ -3520,7 +3673,7 @@ proc applySnapshot*(
         let oldWalSize = v.raw.walSize
         let oldWalPoisoned = v.raw.walPoisoned
         swapInStateLocked(
-          v.raw, nextArena, nextEntries, builtSeq, builtSeq, int64(raw.len), oldWalSize
+          v.raw, nextArena, nextEntries, builtSeq, builtSeq, raw, oldWalSize
         )
         v.raw.walPoisoned = oldWalPoisoned
         v.raw.walDirSynced = false
@@ -3570,7 +3723,7 @@ proc applySnapshot*(
             )
           return err(rn.error)
         swapInStateLocked(
-          v.raw, nextArena, nextEntries, builtSeq, builtSeq, int64(raw.len), 0'i64
+          v.raw, nextArena, nextEntries, builtSeq, builtSeq, raw, 0'i64
         )
         v.raw.walDirSynced = false
         if sync:
@@ -3582,7 +3735,7 @@ proc applySnapshot*(
       v.raw.ramSnap.addBytes(raw)
       v.raw.ramWal.clear()
       swapInStateLocked(
-        v.raw, nextArena, nextEntries, builtSeq, builtSeq, int64(raw.len), 0'i64
+        v.raw, nextArena, nextEntries, builtSeq, builtSeq, raw, 0'i64
       )
     return ok(builtSeq)
 
@@ -3597,6 +3750,9 @@ proc applyFrames*(
   ## each WAL frame (stopping at `stopAtSeq` for point-in-time recovery),
   ## returning the number of frames applied. Each frame is individually atomic;
   ## if a disk I/O error occurs mid-stream, the follower stays at an intact prefix.
+  ## On RAM volumes, `persist = false` replays without recording the frames.
+  ## Before resuming durable writes, use `save()` to keep the replayed state
+  ## or `crash()` to return to the last durable state.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   withLock v.raw.lock:
@@ -3620,6 +3776,8 @@ proc applyFrames*(
       )
     if raw.len == 0:
       return ok(0)
+    if persist and hasVolatileFramesLocked(v.raw):
+      return err(volatileFrameGap())
 
     # Decode EVERY frame in the incoming stream (sinceSeq = 0) so we can detect
     # out-of-order, duplicate, or gapped sequence numbers before applying anything!
@@ -3685,11 +3843,11 @@ proc applyFrames*(
           return err(a.error)
         v.raw.walSynced = true
         v.raw.walSize += int64(enc.len)
-        recordWalFrameOffsetLocked(v.raw, frame.seqNo, frameOff, enc.len)
+        recordWalFrameOffsetLocked(v.raw, frame.seqNo, frameOff, enc)
       elif persist:
         v.raw.ramWal.addBytes(enc)
         v.raw.walSize = int64(v.raw.ramWal.len)
-        recordWalFrameOffsetLocked(v.raw, frame.seqNo, frameOff, enc.len)
+        recordWalFrameOffsetLocked(v.raw, frame.seqNo, frameOff, enc)
       for op in frame.ops:
         let r = applyOpLocked(v.raw, op)
         if r.isErr:

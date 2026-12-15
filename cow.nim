@@ -18,8 +18,9 @@
 
 import ./cow/[crc32, types, btree, keyenc, codec, volume, index, segments, zonemap, hooks, sugar]
 
-export crc32, types, keyenc, codec, index, segments, zonemap, hooks, sugar
+export crc32, types, keyenc, codec, index, zonemap, hooks, sugar
+export segments except segmentDataSnapshot, segmentNeedsSync
 export volume except getOrCreateNsLock
 export btree except BTreeOrder, BTreeNodeObj, BTreeNode, BTreeValHook,
   retainNode, releaseNode, releaseNodeCow, clearCow, putCow, delCow,
-  ensurePathUniqueCow, initBorrowedCursor
+  ensurePathUniqueCow, initBorrowedCursor, tryGetCow

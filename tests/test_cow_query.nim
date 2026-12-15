@@ -93,7 +93,59 @@ proc makePeerIndexes(): seq[IndexDef[PeerRec]] =
     ),
   ]
 
+type CatalogFault = object
+  armed: bool
+  previous: BlockRef
+
+proc failAfterCatalogWrite(
+    ctx: pointer, vol: Volume, ev: VolumeWriteEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  let fault = cast[ptr CatalogFault](ctx)
+  if fault.armed:
+    let h = vol.lookup(encodeString("catalog-test") & "m\x00")
+    if h.isOk and h.value != fault.previous:
+      fault.armed = false
+      return err(cowErr(cowIo, "hook failed after catalog write"))
+  ok()
+
 suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone maps)":
+
+  test "cleanup after a write hook error keeps newly published indexes":
+    for operation in ["rebuild", "all", "migrate", "missing"]:
+      var fault: CatalogFault
+      let vol = openVolume(hooks = VolumeHooks(
+        ctx: addr fault, onWrite: failAfterCatalogWrite
+      )).get()
+      defer: vol.close()
+      var idx = makePeerIndexes()[0]
+      let col = openCollection[PeerRec](vol, "catalog-test", [idx]).get()
+      col.put("peer", PeerRec(region: "eu")).get()
+      let catalog = encodeString("catalog-test") & "m\x00"
+      if operation == "missing":
+        discard vol.del(catalog).get()
+      else:
+        fault.previous = vol.lookup(catalog).get()
+      discard vol.flush().get()
+      fault.armed = true
+      case operation
+      of "rebuild":
+        let r = col.rebuildIndex(idx.name, flushNow = true)
+        check r.isErr and r.error.kind == cowIo
+      of "all":
+        let r = col.rebuildAllIndexes()
+        check r.isErr and r.error.kind == cowIo
+      else:
+        inc idx.version
+        let r = openCollection[PeerRec](vol, "catalog-test", [idx], autoSyncIndexes = true)
+        check r.isErr and r.error.kind == cowIo
+      check not fault.armed
+      for recover in [false, true]:
+        if recover:
+          discard vol.flush().get()
+          discard vol.crash().get()
+        let active = openCollection[PeerRec](vol, "catalog-test", [idx]).get()
+        check active.count().get() == 1
+        check active.queryExact(idx.name, "eu").get().mapIt(it.pk) == @["peer"]
 
   test "1) cow/keyenc strict order isomorphism & round-trip across adversarial binary inputs":
     # Signed int64 / int32 ascending and descending order
@@ -508,6 +560,86 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     check:
       emptyRes.items.len == 0
       emptyRes.stats.seeks + emptyRes.stats.steps < 60
+
+  test "store-aware pruning scans segments added since the last zone map save":
+    let dir = getTempDir() / ("nim_cow_unmapped_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    for location in ["", dir]:
+      let store = openSegmentStore(location).get()
+      defer: store.close()
+      var zm = initZoneMap(1)
+      zm.observeLoc(store.append(1, "low").get())
+      zm.observeInt(1)
+      store.saveZoneMaps([zm]).get()
+      discard store.append(2, "high").get()
+      store.sealIndex(2, []).get()
+      discard store.append(0, "high").get()
+      let loaded = store.loadZoneMaps().get()
+      let q = ZoneQuery(hasMinInt: true, minInt: 10)
+      check:
+        pruneSegments(loaded, q).len == 0
+        store.pruneSegments(loaded, q) == @[0'u64, 2]
+        store.pruneSegments([], q) == @[0'u64, 1, 2]
+      store.dropSegment(0).get()
+      store.dropSegment(1).get()
+      check store.pruneSegments(loaded, q) == @[2'u64]
+
+  test "observing a later record cannot hide gaps in a zone map":
+    let dir = getTempDir() / ("nim_cow_zone_gaps_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let q = ZoneQuery(hasMinInt: true, minInt: 10)
+    for location in ["", dir]:
+      let store = openSegmentStore(location).get()
+      defer: store.close()
+      var original = initZoneMap(1)
+      original.observeLoc(store.append(1, "1").get())
+      original.observeInt(1)
+      store.saveZoneMaps([original]).get()
+      check store.pruneSegments([original], q).len == 0
+
+      discard store.append(1, "10").get()
+      let loaded = store.loadZoneMaps().get()[0]
+      check loaded.stale
+      let last = store.append(1, "2").get()
+      for start in [original, loaded, initZoneMap(1)]:
+        var zm = start
+        zm.observeLoc(last)
+        zm.observeInt(2)
+        check zm.stale
+        check store.pruneSegments([zm], q) == @[1'u64]
+        check pruneSegments(decodeZoneMaps(encodeZoneMaps([zm])).get(), q) == @[1'u64]
+        store.saveZoneMaps([zm]).get()
+        let saved = store.loadZoneMaps().get()
+        check saved[0].stale
+        check pruneSegments(saved, q) == @[1'u64]
+        check store.pruneSegments(saved, q) == @[1'u64]
+
+  test "adjacent locations must belong to the same segment incarnation":
+    let store = openSegmentStore().get()
+    defer: store.close()
+    let q = ZoneQuery(hasMinInt: true, minInt: 10)
+    var zm = initZoneMap(0)
+    zm.observeLoc(store.append(0, "01").get())
+    zm.observeInt(1)
+    store.saveZoneMaps([zm]).get()
+    var contiguous = store.loadZoneMaps().get()[0]
+    contiguous.observeLoc(store.append(0, "").get())
+    contiguous.observeInt(2)
+    check not contiguous.stale
+    check store.pruneSegments([contiguous], q).len == 0
+
+    store.dropSegment(0).get()
+    discard store.append(0, "10").get()
+    let next = store.append(0, "02").get()
+    check uint64(next.offset) == zm.segByteLen
+    zm.observeLoc(next)
+    zm.observeInt(2)
+    check zm.stale
+    check store.pruneSegments([zm], q) == @[0'u64]
+    store.saveZoneMaps([zm]).get()
+    check store.pruneSegments(store.loadZoneMaps().get(), q) == @[0'u64]
 
   test "5) cow/zonemap per-segment zone maps + Bloom filters: zero false negatives & >90% pruning":
     let dir = getTempDir() / ("cow_test_zm_" & $getCurrentProcessId())

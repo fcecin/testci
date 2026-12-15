@@ -293,9 +293,18 @@ proc deletePrefixesBestEffortLocked[T](
   ## fails (e.g. disk full) so memory/quota is still reclaimed immediately.
   if prefs.len == 0:
     return
+  # A failing onWrite hook can report an error after the catalog swap has
+  # committed. Never scrub a generation the live catalog now points to.
+  let catalog = col.readLiveCatalog()
+  var active = initHashSet[string]()
+  if catalog.isOk:
+    for e in catalog.value.entries:
+      active.incl(indexGenPrefix(col.idxBasePrefix, e.name, e.gen))
+  elif catalog.error.kind != cowNotFound:
+    return
   var batch: WriteBatch
   for p in prefs:
-    if p.len > 0:
+    if p.len > 0 and p notin active:
       batch.delPrefix(p)
   if batch.ops.len > 0:
     let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
@@ -1041,7 +1050,8 @@ proc rebuildIndex*[T](
   ## Crash-atomically rebuilds index `idxName` into a fresh shadow generation
   ## in bounded `RebuildBatchSize` chunks, swapping the catalog and removing
   ## the previous generation in the final atomic `WriteBatch`.
-  ## On error or power loss mid-rebuild, the previous index stays 100% intact.
+  ## Failures before publication preserve the old index. If an onWrite hook
+  ## fails after publication, the new index remains active.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   let idxPos = col.findIndex(idxName)

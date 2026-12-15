@@ -17,7 +17,7 @@
 
 {.push raises: [].}
 
-import std/[math, sets]
+import std/[math, sets, tables]
 import results
 import ./[segments, types]
 
@@ -26,6 +26,9 @@ export results
 const
   ZoneMapMagic = [byte('C'), byte('Z'), byte('M'), byte('1')]
   ZoneMapVersion = 1'u32
+  # Segment offsets are 32-bit. Mark incomplete maps in the unused high bit
+  # of the length so older readers also see a size mismatch and force a scan.
+  StaleLengthBit = 1'u64 shl 63
   MaxBloomBits* = 1 shl 28
     ## Upper bound (256 Mbit = 32 MiB) preventing integer wrap/OOM.
   MaxBloomHashes* = 16'u8
@@ -58,7 +61,7 @@ type
     minKey*: string
     maxKey*: string
     blooms*: seq[FieldBloom]
-    stale*: bool ## Set by `loadZoneMaps` if the segment's `.dat` size or fingerprint diverged; forces scan.
+    stale*: bool ## Incomplete or outdated statistics force a scan until the map is rebuilt.
 
   ZoneFieldClause* = object
     ## Single `field IN values` Bloom predicate (matches if ANY value may exist).
@@ -217,14 +220,15 @@ proc observeRecord*(zm: var SegmentZoneMap) {.inline.} =
   inc zm.recordCount
 
 proc observeLoc*(zm: var SegmentZoneMap, loc: SegmentLoc) {.inline.} =
-  ## Records the byte extent AND segment incarnation fingerprint of an appended
-  ## `SegmentLoc` on `zm.segByteLen` and `zm.segFingerprint` so even unsaved
-  ## in-memory zone maps detect same-size dropped-and-rewritten segments.
-  let endByte = uint64(loc.offset) + uint64(SegRecordHeaderSize) + uint64(loc.len)
-  if endByte > zm.segByteLen:
-    zm.segByteLen = endByte
-  if loc.incarnation != 0'u64:
-    zm.segFingerprint = mixSegmentFingerprint(loc.incarnation, zm.segByteLen)
+  ## Observe each record in append order, starting at the segment header.
+  ## A gap or a change of segment makes the map stale until it is rebuilt.
+  let next = if zm.segByteLen == 0: uint64(SegHeaderSize) else: zm.segByteLen
+  if loc.segId != zm.segId or loc.incarnation == 0 or uint64(loc.offset) != next or
+      zm.segFingerprint != mixSegmentFingerprint(loc.incarnation, zm.segByteLen):
+    zm.stale = true
+    return
+  zm.segByteLen = next + uint64(SegRecordHeaderSize) + uint64(loc.len)
+  zm.segFingerprint = mixSegmentFingerprint(loc.incarnation, zm.segByteLen)
 
 proc stamp*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
   ## Records the current `.dat` byte size AND content fingerprint of `zm.segId` from `s`.
@@ -370,30 +374,28 @@ func pruneSegments*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[uint64] 
     if zm.matches(q):
       result.add(zm.segId)
 
-proc isMapStale(s: SegmentStore, zm: SegmentZoneMap): bool {.inline.} =
-  if zm.stale:
-    return true
-  let liveSize = s.segmentDataBytes(zm.segId)
-  if zm.segByteLen != liveSize:
-    return true
-  let liveFp = s.segmentFingerprint(zm.segId)
-  if liveFp != 0'u64 and zm.segFingerprint != liveFp:
-    return true
-  false
+func isMapStale(zm: SegmentZoneMap, liveSize, liveFp: uint64): bool {.inline.} =
+  zm.stale or zm.segByteLen != liveSize or
+    (liveFp != 0'u64 and zm.segFingerprint != liveFp)
 
 proc pruneSegments*(
     s: SegmentStore, maps: openArray[SegmentZoneMap], q: ZoneQuery
 ): seq[uint64] =
-  ## Store-aware pruning: skips segments no longer present in `s` (e.g. already
-  ## reaped by `dropSegment` / `retentionBudget`), and compares each live
-  ## segment's `segByteLen` and `segFingerprint` against `s` so any segment
-  ## appended to OR dropped-and-rewritten at the same byte length is
-  ## conservatively included ("must scan"), guaranteeing zero false negatives.
+  ## Skips dropped segments and includes stale or missing maps conservatively.
+  ## Mapped candidates retain input order. Unmapped segments follow in ID order.
+  let live = s.segmentDataSnapshot()
+  var remaining = initTable[uint64, int](live.len)
+  for i, entry in live:
+    remaining[entry.segId] = i
   for zm in maps:
-    if s.segmentDataBytes(zm.segId) == 0'u64:
+    var i: int
+    if not remaining.pop(zm.segId, i):
       continue
-    if isMapStale(s, zm) or zm.matches(q):
+    if zm.isMapStale(live[i].size, live[i].fingerprint) or zm.matches(q):
       result.add(zm.segId)
+  for entry in live:
+    if entry.segId in remaining:
+      result.add(entry.segId)
 
 func pruneZoneMaps*(maps: openArray[SegmentZoneMap], q: ZoneQuery): seq[SegmentZoneMap] =
   ## Returns the subset of `maps` that cannot be ruled out by `q`.
@@ -465,7 +467,7 @@ proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
   result.appendU32LE(uint32(maps.len))
   for zm in maps:
     result.appendU64LE(zm.segId)
-    result.appendU64LE(zm.segByteLen)
+    result.appendU64LE(if zm.stale: zm.segByteLen or StaleLengthBit else: zm.segByteLen)
     result.appendU64LE(zm.segFingerprint)
     result.appendU32LE(zm.recordCount)
     var flags = 0'u8
@@ -529,7 +531,8 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
       return err(cowErr(cowCorrupt, "unknown flag bits in zone map"))
     var zm = SegmentZoneMap(
       segId: segIdRes.value,
-      segByteLen: segLenRes.value,
+      segByteLen: segLenRes.value and not StaleLengthBit,
+      stale: (segLenRes.value and StaleLengthBit) != 0,
       segFingerprint: segFpRes.value,
       recordCount: recCountRes.value,
       hasIntRange: (flagsRes.value and 1'u8) != 0'u8,
@@ -642,6 +645,9 @@ proc saveZoneMaps*(
   for zm in maps:
     var copyZm = zm
     let liveLen = s.segmentDataBytes(copyZm.segId)
+    if copyZm.stale:
+      stamped.add(copyZm)
+      continue
     if copyZm.segByteLen == 0'u64 and copyZm.segFingerprint == 0'u64:
       copyZm.segByteLen = liveLen
       copyZm.segFingerprint = s.segmentFingerprint(copyZm.segId)
@@ -662,6 +668,7 @@ proc loadZoneMaps*(
     return err(raw.error)
   var maps = decodeZoneMaps(raw.value).valueOr: return err(error)
   for i in 0 ..< maps.len:
-    if isMapStale(s, maps[i]):
+    let id = maps[i].segId
+    if maps[i].isMapStale(s.segmentDataBytes(id), s.segmentFingerprint(id)):
       maps[i].stale = true
   ok(maps)

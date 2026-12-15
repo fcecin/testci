@@ -1,5 +1,9 @@
 import std/[os, unittest]
 import ../cow
+from ../cow/private/fsops import renameFileAtomic
+
+proc scanAll(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+  true
 
 proc runSegmentSuite(dir: string) =
   let s = openSegmentStore(dir = dir, createDir = true, deleteData = dir.len > 0).get()
@@ -72,6 +76,274 @@ proc runSegmentSuite(dir: string) =
   s.close()
 
 suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1) drop, crash DST":
+  test "sealIndex needs a segment and reopen checks sealed data headers":
+    let dir = getTempDir() / ("nim_cow_sealed_header_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    for location in ["", dir]:
+      let s = openSegmentStore(location).get()
+      defer: s.close()
+      let missing = s.sealIndex(3, cowBytes("index"))
+      check missing.isErr and missing.error.kind == cowNotFound
+      check not s.hasIndex(3)
+      check s.totalBytes() == 0
+      discard s.append(1, "payload").get()
+      s.sealIndex(1, cowBytes("index")).get()
+
+    let path = dir / "seg_0000000000000001.dat"
+    let good = readFile(path)
+    var damaged = good
+    damaged[10] = char(uint8(damaged[10]) xor 1'u8)
+    for data in [damaged, good[0 ..< SegHeaderSize - 1], ""]:
+      writeFile(path, data)
+      let opened = openSegmentStore(dir)
+      check opened.isErr and opened.error.kind == cowCorrupt
+      check readFile(path) == data
+      if opened.isOk: opened.get().close()
+    removeFile(path)
+    let absent = openSegmentStore(dir)
+    check absent.isErr and absent.error.kind == cowCorrupt
+    if absent.isOk: absent.get().close()
+    writeFile(path, good)
+    let reopened = openSegmentStore(dir).get()
+    defer: reopened.close()
+    check reopened.readIndex(1).get() == cowBytes("index")
+
+  test "rotation cannot hide a torn record, replaced header or missing file":
+    let dir = getTempDir() / ("nim_cow_rotated_data_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let path = dir / "seg_0000000000000001.dat"
+    for change in ["short", "header", "replaced", "missing"]:
+      for action in ["append", "seal", "async seal"]:
+        let s = openSegmentStore(dir, deleteData = true).get()
+        defer: s.close()
+        let loc = s.append(1, "first").get()
+        discard s.append(2, "other").get()
+        var data = readFile(path)
+        case change
+        of "short": data.setLen(data.len - 1)
+        of "header": data[10] = char(uint8(data[10]) xor 1'u8)
+        of "replaced": data = readFile(dir / "seg_0000000000000002.dat")
+        else: discard
+        if change == "missing": removeFile(path)
+        else: writeFile(path, data)
+        if action == "append":
+          check s.append(1, "more").isErr
+        else:
+          check s.sealIndex(1, [], sync = action == "seal").isErr
+          check not s.hasIndex(1)
+        if change == "missing":
+          check not fileExists(path)
+        else:
+          check readFile(path) == data
+        if change == "header":
+          s.crash().get()
+          let read = s.read(loc)
+          check read.isErr and read.error.kind == cowCorrupt
+
+  test "sync and rotation report changed files and retry outstanding data":
+    let dir = getTempDir() / ("nim_cow_sync_changed_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let path = dir / "seg_0000000000000001.dat"
+    proc onSync(ctx: pointer, s: SegmentStore, id: uint64) {.nimcall, gcsafe, raises: [].} =
+      inc cast[ptr int](ctx)[]
+    for rotated in [false, true]:
+      for change in ["short", "header", "replaced", "missing"]:
+        var syncs = 0
+        let s = openSegmentStore(dir, deleteData = true, hooks = chainSegmentHooks(
+          SegmentHooks(ctx: addr syncs, onSync: onSync), syncOnRotate()
+        )).get()
+        defer: s.close()
+        s.syncSegment(99).get()
+        discard s.append(0, "removed").get()
+        s.dropSegment(0).get()
+        s.syncSegment(0).get()
+        check syncs == 0
+        discard s.append(2, "other", sync = true).get()
+        discard s.append(1, "first").get()
+        if rotated:
+          discard s.iterRecords(1, scanAll).get() # closes the active writer
+        let good = readFile(path)
+        case change
+        of "short": writeFile(path, good[0 ..< good.high])
+        of "header":
+          var damaged = good
+          damaged[10] = char(uint8(damaged[10]) xor 1'u8)
+          writeFile(path, damaged)
+        of "replaced": writeFile(path, readFile(dir / "seg_0000000000000002.dat"))
+        else: moveFile(path, dir / "saved")
+        check s.syncSegment(1).isErr
+        check syncs == 0
+        check s.append(3, "rotate", sync = true).isErr
+        check syncs == 0
+        if change == "missing":
+          check not fileExists(path)
+          check s.closeChecked().isErr
+          moveFile(dir / "saved", path)
+        else:
+          writeFile(path, good)
+          s.closeChecked().get()
+          check syncs == 1
+
+  test "an active writer refuses a changed header or detached descriptor":
+    let dir = getTempDir() / ("nim_cow_active_changed_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let path = dir / "seg_0000000000000001.dat"
+    proc onAppend(
+        ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+    ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+      inc cast[ptr int](ctx)[]
+      ok()
+    for change in ["header", "replaced", "missing", "copy"]:
+      var appends = 0
+      let s = openSegmentStore(dir, deleteData = true,
+        hooks = SegmentHooks(ctx: addr appends, onAppend: onAppend)).get()
+      defer: s.close()
+      discard s.append(2, "other").get()
+      discard s.append(1, "first").get()
+      let before = s.totalBytes()
+      let good = readFile(path)
+      var data = good
+      case change
+      of "header": data[10] = char(uint8(data[10]) xor 1'u8)
+      of "replaced": data = readFile(dir / "seg_0000000000000002.dat")
+      else: moveFile(path, dir / "old")
+      if change != "missing": writeFile(path, data)
+      check s.append(1, "after", sync = true).isErr
+      check s.totalBytes() == before
+      check appends == 2
+      if change == "missing": check not fileExists(path)
+      else: check readFile(path) == data
+      if change in ["missing", "copy"]:
+        check readFile(dir / "old") == good
+        removeFile(dir / "old")
+
+  test "read and scan detect missing, shortened and replaced live segments":
+    let dir = getTempDir() / ("nim_cow_read_changed_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let path = dir / "seg_0000000000000001.dat"
+    for sealed in [false, true]:
+      for change in ["short", "empty", "long", "header", "replaced", "missing"]:
+        let s = openSegmentStore(dir, deleteData = true).get()
+        defer: s.close()
+        discard s.append(2, "other").get()
+        discard s.append(2, "final").get()
+        let first = s.append(1, "first").get()
+        let last = s.append(1, "final").get()
+        if sealed: s.sealIndex(1, []).get()
+        check s.readString(first).get() == "first" # populate the descriptor cache
+        var data = readFile(path)
+        case change
+        of "short": data.setLen(int(last.offset))
+        of "empty": data.setLen(0)
+        of "long": data.add("more")
+        of "header": data[10] = char(uint8(data[10]) xor 1'u8)
+        of "replaced": data = readFile(dir / "seg_0000000000000002.dat")
+        else: moveFile(path, dir / "old")
+        if change != "missing": writeFile(path, data)
+        let cached = s.read(first)
+        check cached.isErr and cached.error.kind == cowCorrupt
+        let fresh = s.read(first, verifyCrc = false)
+        check fresh.isErr and fresh.error.kind == cowCorrupt
+        var visited = 0
+        let scan = s.iterRecords(1,
+          proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+            inc visited
+            true)
+        check scan.isErr and scan.error.kind == cowCorrupt
+        check visited == 0
+        if change == "missing":
+          check not fileExists(path)
+          moveFile(dir / "old", path)
+        else:
+          check readFile(path) == data
+        s.dropSegment(1).get()
+        check s.iterRecords(1, scanAll).get().count == 0
+        check s.iterRecords(99, scanAll).get().count == 0
+
+  test "losing an index does not reopen a sealed segment for writes or tail repair":
+    let dir = getTempDir() / ("nim_cow_lost_index_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let s = openSegmentStore(dir).get()
+    defer: s.close()
+    discard s.append(1, "first").get()
+    discard s.append(1, "final").get()
+    s.sealIndex(1, []).get()
+    let path = dir / "seg_0000000000000001.dat"
+    removeFile(dir / "seg_0000000000000001.idx")
+    var data = readFile(path)
+    check s.append(1, "more").isErr
+    check readFile(path) == data
+    data[^1] = char(uint8(data[^1]) xor 1'u8)
+    writeFile(path, data)
+    let scan = s.iterRecords(1, scanAll, allowTruncateCorruptMid = true)
+    check scan.isErr and scan.error.kind == cowCorrupt
+    check readFile(path) == data
+
+  test "tail repair refuses a file replaced during the scan":
+    let dir = getTempDir() / ("nim_cow_scan_swap_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    proc runSwap(dir, change: string) =
+      let path = dir / "seg_0000000000000001.dat"
+      let saved = dir / "saved"
+      let swap = dir / "swap"
+      let s = openSegmentStore(dir, deleteData = true).get()
+      defer: s.close()
+      discard s.append(1, "first").get()
+      s.crash(corruptSegId = 1, corruptTail = true).get()
+      let torn = readFile(path)
+      discard s.append(2, newSeq[byte](torn.len - SegHeaderSize - SegRecordHeaderSize)).get()
+      var replacement = readFile(dir / "seg_0000000000000002.dat")
+      if change == "same header":
+        replacement[0 ..< SegHeaderSize] = torn[0 ..< SegHeaderSize]
+      elif change == "empty":
+        replacement.setLen(0)
+      if change != "missing": writeFile(swap, replacement)
+      var swapped = false
+      let scan = s.iterRecords(1,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          swapped = renameFileAtomic(path, saved).isOk and
+            (change == "missing" or renameFileAtomic(swap, path).isOk)
+          swapped)
+      require swapped
+      check scan.isErr and scan.error.kind == cowCorrupt
+      check readFile(saved) == torn
+      if change == "missing":
+        check not fileExists(path)
+      else:
+        check readFile(path) == replacement
+        removeFile(path)
+      moveFile(saved, path)
+      check s.iterRecords(1, scanAll).get().truncatedTail
+    for change in ["different", "same header", "empty", "missing"]:
+      runSwap(dir, change)
+
+  test "sync waits for recovery of a known torn tail":
+    let dir = getTempDir() / ("nim_cow_sync_torn_" & $getCurrentProcessId())
+    defer:
+      if dirExists(dir): removeDir(dir)
+    proc onSync(ctx: pointer, s: SegmentStore, id: uint64) {.nimcall, gcsafe, raises: [].} =
+      inc cast[ptr int](ctx)[]
+    for location in ["", dir]:
+      var syncs = 0
+      let s = openSegmentStore(location, hooks = chainSegmentHooks(
+        SegmentHooks(ctx: addr syncs, onSync: onSync), syncOnRotate()
+      )).get()
+      defer: s.close()
+      discard s.append(1, "first").get()
+      s.crash(corruptTail = true).get()
+      check s.syncSegment(1).isErr
+      check syncs == 0
+      check s.iterRecords(1, scanAll).get().truncatedTail
+      s.closeChecked().get()
+      check syncs == 1
+
   test "RAM virtual-disk mode":
     runSegmentSuite("")
 

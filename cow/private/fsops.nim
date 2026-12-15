@@ -22,6 +22,7 @@ when defined(posix):
   import std/posix
 elif defined(windows):
   import std/widestrs
+  from std/winlean import BY_HANDLE_FILE_INFORMATION, getFileInformationByHandle
 
 when defined(posix):
   const
@@ -148,6 +149,7 @@ type
     omRead             ## Existing file, read-only.
     omReadWrite        ## Existing file, read+write.
     omReadWriteCreate  ## Create if missing, read+write (do not truncate).
+    omAppendExisting   ## Append to an existing file, fail if missing.
     omAppendCreate     ## Create if missing, write/append (seek to end).
     omWriteTruncCreate ## Create or truncate to 0, write-only.
 
@@ -202,6 +204,14 @@ proc syncFileHandle*(f: File): Result[void, CowError] =
       return err(cowErr(cowIo, "flushFile failed: " & e.msg))
   fsyncFd(cint(f.getFileHandle()))
 
+when defined(windows):
+  proc seekAppendEnd*(f: OsFile): Result[void, CowError] =
+    var newPos = 0'i64
+    if winSetFilePointerEx(f.handle, 0'i64, addr newPos, FileEnd) == 0:
+      let e = winGetLastError()
+      return err(cowErr(winErrToKind(e), "cannot seek to end of file (winerr=" & $e & ")"))
+    ok()
+
 proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
   ## Opens a raw OS file descriptor (`O_CLOEXEC` on POSIX, shared read/write on Windows).
   when defined(posix):
@@ -210,6 +220,7 @@ proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
       of omRead: O_RDONLY or cOCloexec
       of omReadWrite: O_RDWR or cOCloexec
       of omReadWriteCreate: O_RDWR or O_CREAT or cOCloexec
+      of omAppendExisting: O_RDWR or O_APPEND or cOCloexec
       of omAppendCreate: O_RDWR or O_CREAT or O_APPEND or cOCloexec
       of omWriteTruncCreate: O_WRONLY or O_CREAT or O_TRUNC or cOCloexec
     while true:
@@ -226,10 +237,10 @@ proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
       case mode
       of omRead: GenericRead
       of omWriteTruncCreate: GenericWrite
-      of omReadWrite, omReadWriteCreate, omAppendCreate: GenericRead or GenericWrite
+      of omReadWrite, omReadWriteCreate, omAppendExisting, omAppendCreate: GenericRead or GenericWrite
     let disp =
       case mode
-      of omRead, omReadWrite: OpenExisting
+      of omRead, omReadWrite, omAppendExisting: OpenExisting
       of omReadWriteCreate, omAppendCreate: OpenAlways
       of omWriteTruncCreate: CreateAlways
     let share = FileShareRead or FileShareWrite or FileShareDelete
@@ -245,13 +256,13 @@ proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
       winSleep(uint32(5 * (attempt + 1)))
     if h == InvalidHandleValue:
       return err(cowErr(winErrToKind(lastErr), "cannot open `" & path & "` (winerr=" & $lastErr & ")"))
-    if mode == omAppendCreate:
-      var newPos = 0'i64
-      if winSetFilePointerEx(h, 0'i64, addr newPos, FileEnd) == 0:
-        let e = winGetLastError()
+    let file = OsFile(open: true, handle: h)
+    if mode in {omAppendExisting, omAppendCreate}:
+      let seek = file.seekAppendEnd()
+      if seek.isErr:
         discard winCloseHandle(h)
-        return err(cowErr(winErrToKind(e), "cannot seek to end of `" & path & "` (winerr=" & $e & ")"))
-    ok(OsFile(open: true, handle: h))
+        return err(seek.error)
+    ok(file)
   else:
     err(cowErr(cowIo, "unsupported platform"))
 
@@ -268,7 +279,9 @@ proc closeOsFile*(f: var OsFile) =
       discard winCloseHandle(f.handle)
       f.handle = nil
 
-proc osFileSize*(f: OsFile): Result[int64, CowError] =
+proc osFileSize*(f: OsFile, expectedPath = ""): Result[int64, CowError] =
+  ## For cached descriptors also check that the directory entry still names
+  ## this file. A removed or replaced file can still accept writes and fsync.
   if not f.open:
     return err(cowErr(cowClosed, "file handle is closed"))
   when defined(posix):
@@ -276,8 +289,29 @@ proc osFileSize*(f: OsFile): Result[int64, CowError] =
     if fstat(f.fd, st) != 0:
       let e = errno
       return err(cowErr(errnoToKind(e), "fstat failed (errno=" & $e & ")"))
+    if expectedPath.len > 0:
+      var named: Stat
+      if posix.stat(expectedPath.cstring, named) != 0:
+        let e = errno
+        return err(cowErr(errnoToKind(e), "cannot stat `" & expectedPath & "` (errno=" & $e & ")"))
+      if st.st_dev != named.st_dev or st.st_ino != named.st_ino:
+        return err(cowErr(cowCorrupt, "file replaced at `" & expectedPath & "`"))
     ok(int64(st.st_size))
   elif defined(windows):
+    if expectedPath.len > 0:
+      let opened = openOsFile(expectedPath, omRead)
+      if opened.isErr:
+        return err(opened.error)
+      var named = opened.value
+      defer: closeOsFile(named)
+      var a, b: BY_HANDLE_FILE_INFORMATION
+      if getFileInformationByHandle(cast[int](f.handle), addr a) == 0 or
+          getFileInformationByHandle(cast[int](named.handle), addr b) == 0:
+        let e = winGetLastError()
+        return err(cowErr(winErrToKind(e), "cannot check file identity (winerr=" & $e & ")"))
+      if a.dwVolumeSerialNumber != b.dwVolumeSerialNumber or
+          a.nFileIndexHigh != b.nFileIndexHigh or a.nFileIndexLow != b.nFileIndexLow:
+        return err(cowErr(cowCorrupt, "file replaced at `" & expectedPath & "`"))
     var sz = 0'i64
     if winGetFileSizeEx(f.handle, addr sz) == 0:
       let e = winGetLastError()
@@ -630,7 +664,7 @@ proc fileExistsStrict*(path: string): Result[bool, CowError] =
     ok(fileExists(path))
 
 proc readAllBytesEx*(
-    path: string
+    path: string, expectedSize = -1'i64
 ): Result[tuple[exists: bool, data: seq[byte]], CowError] =
   ## Reads all bytes from `path` via checked raw OS I/O, distinguishing a
   ## missing file (`exists = false`) from a present 0-byte file (`exists = true`),
@@ -646,6 +680,8 @@ proc readAllBytesEx*(
   if szRes.isErr:
     return err(szRes.error)
   let sz64 = szRes.value
+  if expectedSize >= 0 and sz64 != expectedSize:
+    return err(cowErr(cowCorrupt, "file size changed in `" & path & "`"))
   if sz64 < 0'i64 or sz64 > int64(high(int)):
     return err(cowErr(cowFull, "file `" & path & "` exceeds addressable memory"))
   let sz = int(sz64)

@@ -257,10 +257,14 @@ func prefixStop*(prefix: string): tuple[hasStop: bool, stop: string] =
 
 # --- Point lookups -----------------------------------------------------------
 
-proc tryGet*[K, V](t: BTree[K, V], key: K, val: var V): bool {.gcsafe.} =
-  ## Looks up `key` in O(log N). If found, writes its value to `val` and returns `true`.
+proc tryGetImpl[K, V](
+    t: BTree[K, V], key: K, val: var V, shared: var bool, checkSharing: static bool
+): bool {.gcsafe.} =
   var cur = t.root
   while not cur.isNil:
+    when checkSharing:
+      if cur.refCount.load(moAcquire) > 1'i32:
+        shared = true
     let i = lowerBound(cur, key)
     if i < int(cur.nKeys) and not keyGreater[K](cur.keys[i], key):
       val = cur.vals[i]
@@ -269,6 +273,19 @@ proc tryGet*[K, V](t: BTree[K, V], key: K, val: var V): bool {.gcsafe.} =
       return false
     cur = cur.children[i]
   false
+
+proc tryGet*[K, V](t: BTree[K, V], key: K, val: var V): bool {.inline, gcsafe.} =
+  ## Looks up `key` in O(log N). If found, writes its value to `val` and returns `true`.
+  var unused: bool
+  tryGetImpl(t, key, val, unused, false)
+
+proc tryGetCow*[K, V](
+    t: BTree[K, V], key: K, val: var V, shared: var bool
+): bool {.inline, gcsafe.} =
+  ## Also reports whether writing this entry would copy a shared path,
+  ## retaining an extra reference to its old value.
+  shared = false
+  tryGetImpl(t, key, val, shared, true)
 
 proc contains*[K, V](t: BTree[K, V], key: K): bool {.gcsafe.} =
   ## Returns `true` if `key` exists in `t` in O(log N).

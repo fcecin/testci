@@ -55,6 +55,12 @@ type
     fileOffset*: int64
     frameLen*: int
 
+  WalFrameIndexEntry* = object
+    seqNo*: uint64
+    offset*: int64
+    payloadLen*: uint32
+    frameCrc*: uint32
+
   WalDecodeResult* = object
     frames*: seq[WalFrame]
     validBytes*: int
@@ -106,6 +112,11 @@ proc getU32(src: openArray[byte], pos: var int, val: var uint32): bool {.inline.
   pos += 4
   true
 
+proc walFrameChecksum*(frame: openArray[byte]): uint32 {.inline.} =
+  ## Read the checksum from an encoded or already verified frame.
+  var pos = WalHeaderSize - 4
+  discard getU32(frame, pos, result)
+
 proc getU64(src: openArray[byte], pos: var int, val: var uint64): bool {.inline.} =
   if pos < 0 or pos > src.len - 8:
     return false
@@ -115,6 +126,25 @@ proc getU64(src: openArray[byte], pos: var int, val: var uint64): bool {.inline.
   pos += 8
   val = acc
   true
+
+func length*(entry: WalFrameIndexEntry): int {.inline.} =
+  WalHeaderSize + int(entry.payloadLen)
+
+proc matchesWalHeader*(header: openArray[byte], entry: WalFrameIndexEntry): bool =
+  ## Verify the previous frame's identity without rescanning its payload.
+  if header.len < WalHeaderSize:
+    return false
+  for i in 0 ..< WalMagic.len:
+    if header[i] != WalMagic[i]:
+      return false
+  var pos = 4
+  var ver, payloadLen, hdrCrc, frameCrc: uint32
+  var seqNo: uint64
+  getU32(header, pos, ver) and ver == FormatVersion and
+    getU64(header, pos, seqNo) and seqNo == entry.seqNo and
+    getU32(header, pos, payloadLen) and payloadLen == entry.payloadLen and
+    getU32(header, pos, hdrCrc) and hdrCrc == crc32(header.toOpenArray(0, 19)) and
+    getU32(header, pos, frameCrc) and frameCrc == entry.frameCrc
 
 func u32Fits(v: uint32, avail: int, outLen: var int): bool {.inline.} =
   ## 32-bit-safe bounds check converting `uint32` to `int` only when `<= avail`.
@@ -547,7 +577,7 @@ proc decodeWalFrames*(
       )
 
 proc sliceWalFramesAfter*(
-    raw: openArray[byte], sinceSeq: uint64
+    raw: openArray[byte], sinceSeq: uint64, index: openArray[WalFrameIndexEntry] = []
 ): tuple[bytes: seq[byte], firstSeq: uint64, lastSeq: uint64, slicedFirstSeq: uint64] =
   ## Extracts raw encoded WAL bytes for all intact frames with `seqNo > sinceSeq`
   ## (for replication streaming with zero re-encoding), also reporting the first
@@ -579,6 +609,19 @@ proc sliceWalFramesAfter*(
       c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
     if (not c) != frameCrc:
       break
+    # A stale prefix may precede the requested range after compaction. Once
+    # the range starts, every frame must be the immediate successor.
+    if result.slicedFirstSeq != 0'u64 and seqNo != result.lastSeq + 1'u64:
+      break
+    # A valid frame from another log can have the expected sequence number.
+    # The index covers consecutive frames starting after the snapshot.
+    if seqNo > sinceSeq and index.len > 0:
+      if seqNo < index[0].seqNo or seqNo - index[0].seqNo >= uint64(index.len):
+        break
+      let entry = index[int(seqNo - index[0].seqNo)]
+      if entry.seqNo != seqNo or entry.length != frameEnd - frameStart or
+          entry.frameCrc != frameCrc:
+        break
     if result.firstSeq == 0'u64:
       result.firstSeq = seqNo
     result.lastSeq = seqNo
@@ -631,19 +674,27 @@ proc encodeSnapshot*(
   res.putU32(c)
   ok(res)
 
+proc storedSnapshotCrc*(raw: openArray[byte]): uint32 {.inline.} =
+  ## Read the checksum of an encoded or already verified snapshot.
+  var pos = raw.len - 4
+  discard getU32(raw, pos, result)
+
+proc verifySnapshotCrc*(raw: openArray[byte]): Result[uint32, CowError] =
+  ## Check the image without allocating a decoded copy of all its blocks.
+  if raw.len < 28:
+    return err(cowErr(cowCorrupt, "snapshot truncated"))
+  let actualCrc = crc32(raw.toOpenArray(0, raw.len - 5))
+  if actualCrc != storedSnapshotCrc(raw):
+    return err(cowErr(cowBitRot, "snapshot checksum mismatch"))
+  ok(actualCrc)
+
 proc decodeSnapshot*(raw: openArray[byte]): Result[DecodedSnapshot, CowError] =
   ## Verifies whole-file CRC32 and decodes a deduplicated binary snapshot image.
   ## Bounds all counts against remaining bytes before allocating.
-  if raw.len < 28:
-    return err(cowErr(cowCorrupt, "snapshot truncated"))
+  let checked = verifySnapshotCrc(raw)
+  if checked.isErr:
+    return err(checked.error)
   let bodyLen = raw.len - 4
-  var crcPos = bodyLen
-  var storedCrc: uint32
-  discard getU32(raw, crcPos, storedCrc)
-  let actualCrc = crc32(raw.toOpenArray(0, bodyLen - 1))
-  if actualCrc != storedCrc:
-    return err(cowErr(cowBitRot, "snapshot checksum mismatch"))
-
   if raw[0] != SnapMagic[0] or raw[1] != SnapMagic[1] or
       raw[2] != SnapMagic[2] or raw[3] != SnapMagic[3]:
     return err(cowErr(cowCorrupt, "invalid snapshot magic"))

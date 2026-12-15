@@ -1118,6 +1118,38 @@ suite "Layer 1 VolumeMux":
     check destroyed.load() == 5
 
 suite "Layer 0 SegmentHooks & Layer 1 SegmentMux":
+  test "syncOnRotate keeps unsynced seals and writes made from an earlier sync hook":
+    type Observer = object
+      count: int
+      appendOnce: bool
+      appended: bool
+    proc observe(ctx: pointer, s: SegmentStore, id: uint64) {.nimcall, gcsafe, raises: [].} =
+      let obs = cast[ptr Observer](ctx)
+      inc obs.count
+      if obs.appendOnce:
+        obs.appendOnce = false
+        obs.appended = s.append(id, "later", sync = false).isOk
+
+    let dir = makeTempDir("rotate_dirty")
+    defer:
+      if dirExists(dir): removeDir(dir)
+    for location in ["", dir]:
+      var obs: Observer
+      let s = openSegmentStore(location, hooks = chainSegmentHooks(
+        SegmentHooks(ctx: addr obs, onSync: observe), syncOnRotate()
+      )).get()
+      defer: s.close()
+      discard s.append(0, "first", sync = false).get()
+      s.sealIndex(0, [], sync = false).get()
+      discard s.append(1, "second", sync = false).get()
+      check obs.count == 1
+      obs.appendOnce = true
+      s.syncSegment(1).get()
+      check obs.appended
+      check obs.count == 2
+      s.closeChecked().get()
+      check obs.count == 3
+
   test "Layer 0 SegmentHooks full lifecycle (disk & RAM) and error cleanup":
     let dir = makeTempDir("seg_l0")
     defer:

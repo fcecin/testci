@@ -62,6 +62,144 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
       "bit-rot" in $corrupted.error
       vol.stats().bitRotDetected == 1'u64
 
+  test "compaction refuses to certify bit rot and keeps the good WAL":
+    for payload in ["hello", ""]:
+      let vol = openVolume().get()
+      defer: vol.close()
+      let h = vol.put("k", payload).get()
+      discard vol.clone("k", "alias").get()
+      discard vol.flush().get()
+      let wal = vol.exportFrames().get()
+      vol.injectBitRot(h).get()
+
+      let saved = vol.save()
+      check:
+        saved.isErr and saved.error.kind == cowBitRot
+        vol.stats().bitRotDetected == 1
+        vol.exportSnapshot().get().len == 0
+        vol.exportFrames().get(@[]) == wal
+      discard vol.crash().get()
+      check vol.readString("alias").get() == payload
+
+  test "link rejects damaged scratch bytes before replacing a key or writing the WAL":
+    let vol = openVolume().get()
+    defer: vol.close()
+    discard vol.put("k", "original").get()
+    discard vol.flush().get()
+    let h = vol.alloc("hello").get()
+    vol.injectBitRot(h).get()
+    let linked = vol.link(h, "k")
+    check:
+      linked.isErr and linked.error.kind == cowBitRot
+      vol.stats().bitRotDetected == 1
+      vol.stats().pendingOps == 0
+      vol.stats().pinnedScratch == 1
+      vol.release(h).isOk
+    discard vol.flush().get()
+    discard vol.crash().get()
+    check vol.readString("k").get() == "original"
+
+  test "link checks empty and already linked blocks even when read checks are off":
+    for trackWal in [true, false]:
+      let vol = openVolume(verifyOnRead = false, trackWal = trackWal).get()
+      defer: vol.close()
+      let dst = vol.put("dest", "good").get()
+      let live = vol.put("source", "hello").get()
+      let scratch = vol.alloc("").get()
+      let before = vol.stats()
+      for h in [scratch, live]:
+        vol.injectBitRot(h).get()
+        let linked = vol.link(h, "dest")
+        check:
+          linked.isErr and linked.error.kind == cowBitRot
+          vol.lookup("dest").get() == dst
+          vol.stats().pendingOps == before.pendingOps
+          vol.stats().pendingBytes == before.pendingBytes
+          vol.stats().pinnedScratch == 1
+      check vol.stats().bitRotDetected == 2
+      vol.release(scratch).get()
+      discard vol.del("source").get()
+      check vol.stats().liveBlocks == 1
+
+  test "patch rejects a damaged base before in-place and copy-on-write updates":
+    for shared in [false, true]:
+      let vol = openVolume(verifyOnRead = false).get()
+      defer: vol.close()
+      let h = vol.put("k", "hello").get()
+      if shared:
+        discard vol.clone("k", "alias").get()
+      discard vol.flush().get()
+      let meta = vol.stat("k").get()
+      vol.injectBitRot(h).get()
+      let patched = vol.patch("k", 4, "!")
+      check:
+        patched.isErr and patched.error.kind == cowBitRot
+        vol.stat("k").get() == meta
+        vol.stats().pendingOps == 0
+        vol.stats().bitRotDetected == 1
+        vol.stats().inPlacePatches == 0
+        vol.stats().cowCopies == 0
+      discard vol.crash().get()
+      check vol.readString("k").get() == "hello"
+
+  test "batch validates patch sources through clones before any write or flush":
+    for flushNow in [false, true]:
+      let vol = openVolume().get()
+      defer: vol.close()
+      let h = vol.put("k", "hello").get()
+      vol.injectBitRot(h).get()
+      var batch: WriteBatch
+      batch.put("first", "uncommitted")
+      batch.clone("k", "alias")
+      batch.put("k", "replacement")
+      batch.patch("alias", 4, cowBytes("!"))
+      let committed = vol.commit(batch, flushNow = flushNow)
+      check:
+        committed.isErr and committed.error.kind == cowBitRot
+        not vol.exists("first")
+        not vol.exists("alias")
+        vol.lookup("k").get() == h
+        vol.stats().bitRotDetected == 1
+        vol.stats().pendingOps == 1
+        vol.stats().walBytes == 0
+
+      # Earlier writes and deletions in the batch can remove the bad base.
+      var repair: WriteBatch
+      repair.clone("k", "alias")
+      repair.delPrefix("a")
+      repair.patch("alias", 0, cowBytes("new"))
+      repair.put("k", "hello")
+      repair.patch("k", 4, cowBytes("!"))
+      vol.commit(repair, flushNow = true).get()
+      check vol.readString("k").get() == "hell!"
+      check vol.readString("alias").get() == "new"
+
+  test "replication checks damaged patch bases before persisting the first frame":
+    let leader = openVolume().get()
+    let follower = openVolume().get()
+    defer:
+      leader.close()
+      follower.close()
+    discard leader.put("k", "hello").get()
+    discard leader.flush().get()
+    let first = leader.exportFrames().get()
+    discard follower.applyFrames(first).get()
+    follower.injectBitRot(follower.lookup("k").get()).get()
+    discard leader.clone("k", "alias").get()
+    discard leader.flush().get()
+    discard leader.patch("alias", 4, "!").get()
+    discard leader.flush().get()
+    let tail = leader.exportFrames(1).get()
+    let applied = follower.applyFrames(tail)
+    check:
+      applied.isErr and applied.error.kind == cowBitRot
+      not follower.exists("alias")
+      follower.stats().bitRotDetected == 1
+      follower.exportFrames().get() == first
+    discard follower.crash().get()
+    check follower.applyFrames(tail).get() == 2
+    check follower.readString("alias").get() == "hell!"
+
   test "maxBytes enforces ENOSPC without corrupting live state or leaking partial batches":
     let vol = openVolume(maxBytes = 32'u64).get()
     defer: vol.close()
@@ -84,6 +222,69 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
       "ENOSPC" in $bRes.error
       not vol.exists("b")
       not vol.exists("c")
+
+  test "batch and replication quotas follow peak live bytes across operations":
+    let vol = openVolume(maxBytes = 5).get()
+    let follower = openVolume(maxBytes = 5).get()
+    defer:
+      vol.close()
+      follower.close()
+    discard vol.put("k", "hello").get()
+    discard vol.flush().get()
+    var batch: WriteBatch
+    batch.clone("k", "alias")
+    batch.del("k")
+    batch.patch("alias", 4, cowBytes("!"))
+    batch.patch("alias", 0, cowBytes("H"))
+    check vol.commit(batch, flushNow = true).isOk
+    check vol.readString("alias").get("") == "Hell!"
+    var replace: WriteBatch
+    replace.delPrefix("a")
+    replace.put("b", "world")
+    replace.clone("b", "c")
+    replace.delRange("b", "d")
+    replace.put("final", "works")
+    check vol.commit(replace).isOk
+    discard vol.flush().get()
+    let applied = follower.applyFrames(vol.exportFrames().get())
+    check applied.isOk and applied.get() == 3
+    discard follower.crash().get()
+    check follower.readString("final").get("") == "works"
+    check follower.stats().liveBytes == 5
+
+  test "batch quota respects clones, snapshot paths, scratch and pinned readers":
+    let vol = openVolume(maxBytes = 6).get()
+    defer: vol.close()
+    let h = vol.put("k", "hello").get()
+    let scratch = vol.alloc("x").get()
+    var batch: WriteBatch
+    batch.put("marker", "")
+    batch.patch("k", 4, cowBytes("!"))
+    let snap = vol.snapshot().get()
+    let snapResult = vol.commit(batch, flushNow = true)
+    check snapResult.isErr and snapResult.error.kind == cowFull
+    check vol.readString(vol.lookupAt(snap, "k").get()).get() == "hello"
+    vol.releaseSnapshot(snap).get()
+    var blocked = false
+    vol.readView(h, proc(data: openArray[byte]) {.gcsafe, raises: [].} =
+      var whilePinned: WriteBatch
+      whilePinned.patch("k", 4, cowBytes("!"))
+      let r = vol.commit(whilePinned, flushNow = true)
+      blocked = r.isErr and r.error.kind == cowFull
+    ).get()
+    check blocked
+    var shared: WriteBatch
+    shared.clone("k", "alias")
+    shared.patch("k", 4, cowBytes("!"))
+    let r = vol.commit(shared, flushNow = true)
+    check:
+      r.isErr and r.error.kind == cowFull
+      not vol.exists("marker")
+      not vol.exists("alias")
+      vol.stats().pendingOps == 1
+      vol.stats().walBytes == 0
+    vol.release(scratch).get()
+    check vol.commit(batch, flushNow = true).isOk
 
   test "50-seed randomized chaos fuzz against shadow reference model (put/patch/clone/del/snap/flush/save/crash)":
     for seed in 1'u64 .. 50'u64:
