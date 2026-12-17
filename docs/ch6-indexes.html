@@ -230,7 +230,10 @@ north + apples:
       <p>
         Calling <code>v2.dropIndex("by_crop").get()</code> is the explicit cleanup helper for any undeclared or
         orphaned index entries (returning the removed entry count, which is <code>0</code> once already cleared
-        and discarded below).
+        and discarded below). The default binary codec encodes object fields by name with length prefixes, so
+        adding new defaultable fields, removing retired fields, or reordering fields on <code>Plot</code> also
+        decodes existing records automatically without rewriting them, and <code>v2.verifyCollection()</code>
+        checks that every primary record and secondary index entry match 1:1.
       </p>
 
       <pre><code>import cow

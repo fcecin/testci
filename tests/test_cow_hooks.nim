@@ -1965,3 +1965,331 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       let syncsBeforeClose = syncCount.load()
       s.closeChecked().get()
       check syncCount.load() == syncsBeforeClose
+
+    # 9. Regression (C1): cross-thread hook callback calling close() concurrently
+    #    with another thread closing must NOT deadlock (Volume and SegmentStore).
+    when compileOption("threads"):
+      block:
+        type CloseRaceCtx = object
+          entered: Atomic[bool]
+          proceed: Atomic[bool]
+          closeCalls: Atomic[int]
+
+        proc volCloseRaceWrite(
+            ctx: pointer, v: Volume, ev: VolumeWriteEvent
+        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr CloseRaceCtx](ctx)
+          c.entered.store(true, moRelease)
+          while not c.proceed.load(moAcquire):
+            sleep(1)
+          # Previously deadlocked waiting on csClosed while closer waited on activeHookCalls!
+          v.close()
+          discard c.closeCalls.fetchAdd(1, moRelaxed)
+          ok()
+
+        var ctx: CloseRaceCtx
+        let v = openVolume(
+          dir = "",
+          hooks = VolumeHooks(ctx: addr ctx, onWrite: volCloseRaceWrite),
+        ).get()
+        var writerT: Thread[(uint32, ptr CloseRaceCtx)]
+        proc writerProc(arg: (uint32, ptr CloseRaceCtx)) {.thread.} =
+          let vr = volumeById(arg[0])
+          if vr.isOk:
+            discard vr.value.put("k", "v")
+        createThread(writerT, writerProc, (v.id(), addr ctx))
+        while not ctx.entered.load(moAcquire):
+          sleep(1)
+        var closerT: Thread[uint32]
+        proc closerProc(vid: uint32) {.thread.} =
+          let vr = volumeById(vid)
+          if vr.isOk:
+            discard vr.value.closeChecked()
+        createThread(closerT, closerProc, v.id())
+        sleep(15)
+        ctx.proceed.store(true, moRelease)
+        joinThread(writerT)
+        joinThread(closerT)
+        check ctx.closeCalls.load() == 1
+
+      block:
+        type SegCloseRaceCtx = object
+          entered: Atomic[bool]
+          proceed: Atomic[bool]
+          closeCalls: Atomic[int]
+
+        proc segCloseRaceAppend(
+            ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr SegCloseRaceCtx](ctx)
+          c.entered.store(true, moRelease)
+          while not c.proceed.load(moAcquire):
+            sleep(1)
+          s.close()
+          discard c.closeCalls.fetchAdd(1, moRelaxed)
+          ok()
+
+        var ctx: SegCloseRaceCtx
+        let s = openSegmentStore(
+          dir = "",
+          hooks = SegmentHooks(ctx: addr ctx, onAppend: segCloseRaceAppend),
+        ).get()
+        var writerT: Thread[uint32]
+        proc segWriterProc(sid: uint32) {.thread.} =
+          let sr = segmentStoreById(sid)
+          if sr.isOk:
+            discard sr.value.append(1'u64, "v")
+        createThread(writerT, segWriterProc, s.id())
+        while not ctx.entered.load(moAcquire):
+          sleep(1)
+        var closerT: Thread[uint32]
+        proc segCloserProc(sid: uint32) {.thread.} =
+          let sr = segmentStoreById(sid)
+          if sr.isOk:
+            discard sr.value.closeChecked()
+        createThread(closerT, segCloserProc, s.id())
+        sleep(15)
+        ctx.proceed.store(true, moRelease)
+        joinThread(writerT)
+        joinThread(closerT)
+        check ctx.closeCalls.load() == 1
+
+      # 10. Regression (C2): AB-BA deadlock between VolumeMux.detach/SegmentMux.detach
+      #     and a hook callback calling close() concurrently.
+      block:
+        type DetachCloseCtx = object
+          entered: Atomic[bool]
+          proceed: Atomic[bool]
+          onCloseCount: Atomic[int]
+
+        proc vmWriteClose(
+            ctx: pointer, v: Volume, ev: VolumeWriteEvent
+        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr DetachCloseCtx](ctx)
+          c.entered.store(true, moRelease)
+          while not c.proceed.load(moAcquire):
+            sleep(1)
+          # Enters volMuxOnClose while detach thread is waiting for this slot to drain!
+          discard v.closeChecked()
+          ok()
+
+        proc vmSlotClose(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr DetachCloseCtx](ctx)
+          discard c.onCloseCount.fetchAdd(1, moRelaxed)
+          ok()
+
+        var ctx: DetachCloseCtx
+        let mux = newVolumeMux()
+        let sid = mux.add(
+          VolumeHooks(ctx: addr ctx, onWrite: vmWriteClose, onClose: vmSlotClose),
+          name = "racer",
+        ).get()
+        let v = openVolume(dir = "", hooks = mux.toHooks()).get()
+        var writerT: Thread[uint32]
+        proc wProc(vid: uint32) {.thread.} =
+          let vr = volumeById(vid)
+          if vr.isOk:
+            discard vr.value.put("k", "v")
+        createThread(writerT, wProc, v.id())
+        while not ctx.entered.load(moAcquire):
+          sleep(1)
+        var detT: Thread[(VolumeMux, HookId)]
+        proc dProc(arg: (VolumeMux, HookId)) {.thread.} =
+          discard arg[0].detach(arg[1])
+        createThread(detT, dProc, (mux, sid))
+        sleep(15)
+        ctx.proceed.store(true, moRelease)
+        joinThread(writerT)
+        joinThread(detT)
+        check ctx.onCloseCount.load() == 1
+
+      block:
+        type SegDetachCloseCtx = object
+          entered: Atomic[bool]
+          proceed: Atomic[bool]
+          onCloseCount: Atomic[int]
+
+        proc smAppendClose(
+            ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr SegDetachCloseCtx](ctx)
+          c.entered.store(true, moRelease)
+          while not c.proceed.load(moAcquire):
+            sleep(1)
+          discard s.closeChecked()
+          ok()
+
+        proc smSlotClose(ctx: pointer, s: SegmentStore): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr SegDetachCloseCtx](ctx)
+          discard c.onCloseCount.fetchAdd(1, moRelaxed)
+          ok()
+
+        var ctx: SegDetachCloseCtx
+        let mux = newSegmentMux()
+        let sid = mux.add(
+          SegmentHooks(ctx: addr ctx, onAppend: smAppendClose, onClose: smSlotClose),
+          name = "seg-racer",
+        ).get()
+        let s = openSegmentStore(dir = "", hooks = mux.toHooks()).get()
+        var writerT: Thread[uint32]
+        proc swProc(storeId: uint32) {.thread.} =
+          let sr = segmentStoreById(storeId)
+          if sr.isOk:
+            discard sr.value.append(1'u64, "v")
+        createThread(writerT, swProc, s.id())
+        while not ctx.entered.load(moAcquire):
+          sleep(1)
+        var detT: Thread[(SegmentMux, HookId)]
+        proc sdProc(arg: (SegmentMux, HookId)) {.thread.} =
+          discard arg[0].detach(arg[1])
+        createThread(detT, sdProc, (mux, sid))
+        sleep(15)
+        ctx.proceed.store(true, moRelease)
+        joinThread(writerT)
+        joinThread(detT)
+        check ctx.onCloseCount.load() == 1
+
+      # 11. Regression: enterExternalHookScope (mux.add live onAttach) calling close()
+      #     MUST NOT skew `activeHookCalls` drain accounting and tear down the volume
+      #     while another thread's active hook callback is still executing!
+      block:
+        type ExtScopeCtx = object
+          writerInHook: Atomic[bool]
+          releaseWriter: Atomic[bool]
+          writerSawOpenAfterWait: Atomic[bool]
+          closerReturned: Atomic[bool]
+
+        proc extWriterOnWrite(
+            ctx: pointer, v: Volume, ev: VolumeWriteEvent
+        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr ExtScopeCtx](ctx)
+          c.writerInHook.store(true, moRelease)
+          while not c.releaseWriter.load(moAcquire):
+            sleep(1)
+          # Volume MUST still be open (NOT torn down while this hook is active!)
+          if v.readString("k").isOk:
+            c.writerSawOpenAfterWait.store(true, moRelease)
+          ok()
+
+        proc extAttachCloser(
+            ctx: pointer, v: Volume
+        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr ExtScopeCtx](ctx)
+          discard v.closeChecked()
+          c.closerReturned.store(true, moRelease)
+          ok()
+
+        var ctx: ExtScopeCtx
+        let mux = newVolumeMux()
+        discard mux.add(
+          VolumeHooks(ctx: addr ctx, onWrite: extWriterOnWrite),
+          name = "slow-writer",
+        ).get()
+        let v = openVolume(dir = "", hooks = mux.toHooks()).get()
+        var writerT: Thread[uint32]
+        proc extWProc(vid: uint32) {.thread.} =
+          let vr = volumeById(vid)
+          if vr.isOk:
+            discard vr.value.put("k", "live")
+        createThread(writerT, extWProc, v.id())
+        while not ctx.writerInHook.load(moAcquire):
+          sleep(1)
+        var attachT: Thread[(VolumeMux, ptr ExtScopeCtx)]
+        proc extAProc(arg: (VolumeMux, ptr ExtScopeCtx)) {.thread.} =
+          discard arg[0].add(
+            VolumeHooks(ctx: arg[1], onAttach: extAttachCloser),
+            name = "closing-attacher",
+          )
+        createThread(attachT, extAProc, (mux, addr ctx))
+        sleep(25)
+        # Closer inside enterExternalHookScope MUST still be waiting on activeHookCalls!
+        check not ctx.closerReturned.load(moAcquire)
+        ctx.releaseWriter.store(true, moRelease)
+        joinThread(writerT)
+        joinThread(attachT)
+        check ctx.writerSawOpenAfterWait.load(moAcquire)
+        check ctx.closerReturned.load(moAcquire)
+
+      # 12. Regression: autoCompactWalBytes on syncOnWrite AND explicit save()
+      #     hold hook reservations across saveNonBlocking so racing closeChecked()
+      #     never runs onClose before onWrite/onFlush/onSave finish!
+      block:
+        type AutoCompactHookCtx = object
+          writes: Atomic[int]
+          flushes: Atomic[int]
+          saves: Atomic[int]
+          closeSeen: Atomic[bool]
+          sawClosedBeforeSave: Atomic[bool]
+
+        proc acOnWrite(
+            ctx: pointer, v: Volume, ev: VolumeWriteEvent
+        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr AutoCompactHookCtx](ctx)
+          if c.closeSeen.load(moAcquire):
+            c.sawClosedBeforeSave.store(true, moRelease)
+          discard c.writes.fetchAdd(1, moRelaxed)
+          ok()
+
+        proc acOnFlush(
+            ctx: pointer, v: Volume, ev: VolumeFlushEvent
+        ) {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr AutoCompactHookCtx](ctx)
+          if c.closeSeen.load(moAcquire):
+            c.sawClosedBeforeSave.store(true, moRelease)
+          discard c.flushes.fetchAdd(1, moRelaxed)
+
+        proc acOnSave(
+            ctx: pointer, v: Volume, ev: VolumeSaveEvent
+        ) {.nimcall, gcsafe, raises: [].} =
+          let c = cast[ptr AutoCompactHookCtx](ctx)
+          if c.closeSeen.load(moAcquire):
+            c.sawClosedBeforeSave.store(true, moRelease)
+          discard c.saves.fetchAdd(1, moRelaxed)
+
+        proc acOnClose(
+            ctx: pointer, v: Volume
+        ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+          cast[ptr AutoCompactHookCtx](ctx).closeSeen.store(true, moRelease)
+          ok()
+
+        for mode in 0 .. 1:
+          let dir = makeTempDir("ac_hooks_race_" & $mode)
+          defer:
+            if dirExists(dir): removeDir(dir)
+          var ctx: AutoCompactHookCtx
+          let v = openVolume(
+            dir = dir,
+            deleteData = true,
+            syncOnWrite = (mode == 0),
+            autoCompactWalBytes = if mode == 0: 64 else: 0,
+            autoCompactWalRatio = 0,
+            hooks = VolumeHooks(
+              ctx: addr ctx,
+              onWrite: acOnWrite,
+              onFlush: acOnFlush,
+              onSave: acOnSave,
+              onClose: acOnClose,
+            ),
+          ).get()
+          if mode == 1:
+            discard v.put("seed", newSeq[byte](128)).get()
+          var workerT: Thread[(uint32, int)]
+          var closerT: Thread[uint32]
+          proc acWorker(arg: (uint32, int)) {.thread.} =
+            let vr = volumeById(arg[0])
+            if vr.isOk:
+              if arg[1] == 0:
+                discard vr.value.put("big", newSeq[byte](200))
+              else:
+                discard vr.value.save()
+          proc acCloser(vid: uint32) {.thread.} =
+            let vr = volumeById(vid)
+            if vr.isOk:
+              discard vr.value.closeChecked()
+          createThread(workerT, acWorker, (v.id(), mode))
+          createThread(closerT, acCloser, v.id())
+          joinThread(workerT)
+          joinThread(closerT)
+          check:
+            not ctx.sawClosedBeforeSave.load(moAcquire)
+            ctx.closeSeen.load(moAcquire)

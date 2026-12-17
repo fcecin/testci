@@ -104,9 +104,9 @@ main sees: 12</code></pre>
 
       <p>
         <code>withEphemeralVolume(vol)</code> opens a RAM-only volume with WAL tracking disabled
-        (<code>trackWal = false</code>) and the default null flush policy. Nothing touches disk, no pending WAL
-        entries accumulate, and calling <code>vol.sync()</code> raises an error immediately instead of pretending
-        to persist.
+        (<code>trackWal = false</code>) and the default manual flush policy (<code>manualFlush()</code>). Nothing
+        touches disk, no pending WAL entries accumulate, and calling <code>vol.sync()</code> raises an error
+        immediately instead of pretending to persist.
       </p>
 
       <p>

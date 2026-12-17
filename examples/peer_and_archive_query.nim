@@ -72,8 +72,9 @@ proc main() =
   defer:
     if not volClosed: vol.close()
 
-  # Default openCollection uses positional cow/codec (zero boilerplate for demos;
-  # for long-lived production schemas, pass a versioned custom encode/decode pair!).
+  # Default openCollection uses self-describing named-field cow/codec (adding
+  # defaultable fields, removing fields, and reordering fields evolve cleanly;
+  # changing field types or renaming fields still requires a custom versioned codec).
   var rebuilt = 0
   block v1Collection:
     let peers = openCollection[PeerInfo](

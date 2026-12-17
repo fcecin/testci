@@ -1,5 +1,6 @@
-import std/[os, unittest]
+import std/[atomics, os, strutils, unittest]
 import ../cow
+from ../cow/segments import SegHeaderSize
 from ../cow/private/fsops import renameFileAtomic
 
 proc scanAll(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
@@ -372,3 +373,103 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       ).get()
       check not sr.truncatedTail and count13 == 6
     runDisk()
+
+  test "preadIndexBody with length=0 still validates closed store, missing index, and offset bounds":
+    # Regression (L1): preadIndexBody(..., length = 0) previously returned ok(@[])
+    # before acquiring lock or checking closed state, index existence, or offset bounds.
+    let s = openSegmentStore().get()
+    let missingRes = s.preadIndexBody(999'u64, 0'i64, 0)
+    check missingRes.isErr and missingRes.error.kind == cowNotFound
+    discard s.append(1'u64, "payload").get()
+    s.sealIndex(1'u64, cowBytes("idxbody")).get()
+    check s.preadIndexBody(1'u64, 0'i64, 0).get().len == 0
+    check s.preadIndexBody(1'u64, 7'i64, 0).get().len == 0
+    let oobRes = s.preadIndexBody(1'u64, 8'i64, 0)
+    check oobRes.isErr and oobRes.error.kind == cowInvalidArg
+    s.close()
+    let closedRes = s.preadIndexBody(1'u64, 0'i64, 0)
+    check closedRes.isErr and closedRes.error.kind == cowClosed
+
+  when compileOption("threads"):
+    test "concurrent unlocked SegmentStore.read across FD LRU eviction, live appends, and drops":
+      let dir = getTempDir() / ("nim_cow_seg_mt_pread_" & $getCurrentProcessId())
+      if dirExists(dir):
+        removeDir(dir)
+      defer:
+        if dirExists(dir):
+          removeDir(dir)
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+
+      # Populate 14 segments (> MaxOpenReadFds = 8) so readers continuously churn
+      # the refcounted ReadFdBox LRU while reading concurrently unlocked.
+      const NumSegs = 14
+      const RecsPerSeg = 20
+      var locs = newSeq[tuple[loc: SegmentLoc, expected: string]]()
+      for seg in 1'u64 .. uint64(NumSegs):
+        for r in 0 ..< RecsPerSeg:
+          let payload = "seg-" & $seg & "-rec-" & $r & "-" & repeat("x", 128 + (r * 17) mod 256)
+          let loc = s.append(seg, payload).get()
+          locs.add((loc, payload))
+      # Seal half of them and keep the rest writable for concurrent appends.
+      for seg in 1'u64 .. 7'u64:
+        s.sealIndex(seg, cowBytes("idx-" & $seg)).get()
+
+      type
+        SegReaderArg = object
+          store: SegmentStore
+          locsPtr: ptr UncheckedArray[tuple[loc: SegmentLoc, expected: string]]
+          locsLen: int
+          tid: int
+          errs: ptr Atomic[int]
+        SegWriterArg = object
+          store: SegmentStore
+          errs: ptr Atomic[int]
+
+      proc segReaderWorker(arg: SegReaderArg) {.thread.} =
+        for iter in 0 ..< 400:
+          let idx = (arg.tid * 97 + iter * 13) mod arg.locsLen
+          let item = arg.locsPtr[idx]
+          let res = arg.store.readString(item.loc)
+          if res.isErr:
+            # Segments 13 and 14 are dropped concurrently by the writer thread.
+            if item.loc.segId >= 13'u64 and res.error.kind in {cowNotFound, cowStaleHandle}:
+              continue
+            discard arg.errs[].fetchAdd(1, moRelaxed)
+          elif res.value != item.expected:
+            discard arg.errs[].fetchAdd(1, moRelaxed)
+
+      proc segWriterWorker(arg: SegWriterArg) {.thread.} =
+        # Concurrently append to active segments 8..12 and drop segments 13..14
+        # while 6 reader threads hammer pread unlocked.
+        for i in 0 ..< 80:
+          let segId = 8'u64 + uint64(i mod 5)
+          let r = arg.store.append(segId, "live-append-" & $i)
+          if r.isErr:
+            discard arg.errs[].fetchAdd(1, moRelaxed)
+        for dropId in [13'u64, 14'u64]:
+          let dr = arg.store.dropSegment(dropId)
+          if dr.isErr:
+            discard arg.errs[].fetchAdd(1, moRelaxed)
+
+      var errs: Atomic[int]
+      errs.store(0, moRelaxed)
+      var readers: array[6, Thread[SegReaderArg]]
+      var writer: Thread[SegWriterArg]
+      for t in 0 ..< readers.len:
+        createThread(
+          readers[t],
+          segReaderWorker,
+          SegReaderArg(
+            store: s,
+            locsPtr: cast[ptr UncheckedArray[tuple[loc: SegmentLoc, expected: string]]](addr locs[0]),
+            locsLen: locs.len,
+            tid: t,
+            errs: addr errs,
+          ),
+        )
+      createThread(writer, segWriterWorker, SegWriterArg(store: s, errs: addr errs))
+      for t in 0 ..< readers.len:
+        joinThread(readers[t])
+      joinThread(writer)
+      check errs.load(moAcquire) == 0

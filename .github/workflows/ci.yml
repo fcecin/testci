@@ -40,7 +40,15 @@ jobs:
           - os: macos-latest
             nim: "2.2.6"
             mm: orc
+            mode: debug
+          - os: macos-latest
+            nim: "2.2.6"
+            mm: orc
             mode: release
+          - os: windows-latest
+            nim: "2.2.6"
+            mm: orc
+            mode: debug
           - os: windows-latest
             nim: "2.2.6"
             mm: orc
@@ -52,7 +60,7 @@ jobs:
           nim-version: ${{ matrix.nim }}
       - name: Install results dependency
         shell: bash
-        run: nimble install -y "results@>=0.5.1"
+        run: nimble install -y "results@>=0.5.1 & <0.6.0"
       - name: Run all tests and example
         shell: bash
         run: |
@@ -86,7 +94,7 @@ jobs:
           nim-version: "2.2.6"
       - name: Install results dependency
         shell: bash
-        run: nimble install -y "results@>=0.5.1"
+        run: nimble install -y "results@>=0.5.1 & <0.6.0"
       - name: ASan + LeakSanitizer (default Nim allocator — verifies off-GC ephemeral threads)
         shell: bash
         run: |
@@ -112,7 +120,7 @@ jobs:
         run: |
           mkdir -p build
           TSAN="--mm:${{ matrix.mm }} --threads:on --passC:-fsanitize=thread --passL:-fsanitize=thread --hints:off --outdir:build"
-          for t in tests/test_cow_mt.nim tests/test_cow_query_mt.nim tests/test_cow_hardening.nim tests/test_cow_regressions.nim; do
+          for t in tests/test_cow_mt.nim tests/test_cow_query_mt.nim tests/test_cow_hardening.nim tests/test_cow_hooks.nim tests/test_cow_segments.nim tests/test_cow_regressions.nim; do
             echo "=== TSan: $t (${{ matrix.mm }}) ==="
             nim c $TSAN "$t"
             bin="build/$(basename "$t" .nim)"
@@ -129,7 +137,7 @@ jobs:
           nim-version: "2.2.6"
       - name: Install results dependency
         shell: bash
-        run: nimble install -y "results@>=0.5.1"
+        run: nimble install -y "results@>=0.5.1 & <0.6.0"
       - name: Verify nim doc generates cleanly with zero warnings
         shell: bash
         run: |
@@ -149,6 +157,32 @@ jobs:
           open("build/quickstart.nim", "w").write(m.group(1) + "\n")
           PY
           nim c -r --path:. --hints:off -o:build/quickstart build/quickstart.nim
+      - name: Compile and execute all book Nim snippets
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, html, os, re, subprocess, tempfile
+          count = 0
+          with tempfile.TemporaryDirectory(prefix="cow_book_") as td:
+            for path in sorted(glob.glob("docs/ch*.html")):
+              txt = open(path).read()
+              for bi, blk in enumerate(re.findall(r"<pre><code>(.*?)</code></pre>", txt, re.S)):
+                code = html.unescape(re.sub(r"<[^>]+>", "", blk))
+                if "import cow" not in code:
+                  continue
+                count += 1
+                sub = os.path.join(td, f"{os.path.basename(path)}_{bi}")
+                os.makedirs(sub, exist_ok=True)
+                nf = os.path.join(sub, f"snip_{count}.nim")
+                open(nf, "w").write(code + "\n")
+                r = subprocess.run(
+                  ["nim", "c", "-r", "--threads:on", "--path:" + os.getcwd(), "--hints:off",
+                   "-o:" + os.path.join(sub, "bin"), nf],
+                  cwd=sub, capture_output=True, text=True
+                )
+                assert r.returncode == 0, f"{path}#{bi} failed:\n{r.stdout}\n{r.stderr}"
+          print(f"Compiled and ran {count} book Nim snippets.")
+          PY
       - name: Clean-room Nimble install & external consumer check
         shell: bash
         run: |

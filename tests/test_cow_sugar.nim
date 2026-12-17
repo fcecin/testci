@@ -256,3 +256,129 @@ suite "nim-cow ergonomic sugar layer (cow/sugar)":
     except CowException as e:
       caughtSegClose = (e.err.kind == cowIo)
     check caughtSegClose
+
+  test "H2/H3 regressions: strict {.raises: [CowException].}, loop break propagation, withTx, and Collection sugar parity":
+    # Regression (H2): withVolume / withEphemeralVolume / withSegmentStore must
+    # compile inside strict `{.raises: [CowException].}` procs (no CatchableError/Defect widen).
+    proc strictRaisesCheck(dir: string): string {.raises: [CowException].} =
+      withVolume(v, dir):
+        v["strict"] = "ok"
+        v.sync()
+        result = v["strict"]
+      withEphemeralVolume(e):
+        e["tmp"] = "yes"
+        doAssert e["tmp"] == "yes"
+      withSegmentStore(s):
+        discard s.listSegments()
+
+    let dir = getTempDir() / ("nim_cow_sugar_h2h3_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    check strictRaisesCheck(dir) == "ok"
+
+    # Regression (H3): unlabeled `break` inside withVolume / withSnapshot / withCursor /
+    # withPrefixCursor / withBatch breaks the enclosing loop instead of being swallowed.
+    var iters = 0
+    for i in 0 ..< 5:
+      inc iters
+      withVolume(v):
+        v["k"] = $i
+        if i == 1:
+          break
+    check iters == 2
+
+    withVolume(v):
+      v["p/1"] = "a"
+      v["p/2"] = "b"
+      var snapIters = 0
+      for i in 0 ..< 5:
+        inc snapIters
+        v.withSnapshot(s):
+          discard v[s, "p/1"]
+          if i == 1:
+            break
+      check snapIters == 2
+      check v.stats().liveSnapshots == 0
+
+      var curIters = 0
+      for i in 0 ..< 5:
+        inc curIters
+        v.withPrefixCursor("p/", c):
+          discard c.valid()
+          if i == 0:
+            break
+      check curIters == 1
+      check v.stats().liveSnapshots == 0
+
+      var batchIters = 0
+      for i in 0 ..< 5:
+        inc batchIters
+        v.withBatch(b):
+          b.put("never", "committed")
+          break
+      check batchIters == 1
+      check "never" notin v
+
+      # withTx: optimistic retry on conflict + abort on exception/break
+      v["a"] = "10"
+      v["b"] = "20"
+      var txRuns = 0
+      v.withTx(tx, maxRetries = 4, flushNow = true):
+        inc txRuns
+        let av = tx["a"]
+        let bv = tx["b"]
+        if txRuns == 1:
+          v["a"] = "15" # force conflict on attempt 1
+        tx["a"] = av & "+1"
+        tx["b"] = bv & "+1"
+      check txRuns == 2
+      check v["a"] == "15+1" and v["b"] == "20+1"
+      check v.stats().liveSnapshots == 0
+
+      # Collection sugar parity: len, getOrDefault, pairs
+      type Note = object
+        title: string
+      let notes = openCollection[Note](v, "notes").get()
+      notes["n1"] = Note(title: "first")
+      notes["n2"] = Note(title: "second")
+      check:
+        notes.len == 2
+        notes.getOrDefault("n1", Note(title: "d")).title == "first"
+        notes.getOrDefault("missing", Note(title: "d")).title == "d"
+      var seen: seq[string]
+      for k, rec in notes:
+        seen.add(k & ":" & rec.title)
+      check seen == @["n1:first", "n2:second"]
+      # Lazy Collection.pairs releases MVCC cursor cleanly on early break
+      var firstOnly = ""
+      for k, rec in notes:
+        firstOnly = k & ":" & rec.title
+        break
+      check firstOnly == "n1:first"
+      check v.stats().liveSnapshots == 0
+
+    # Regression: withVolume / withSegmentStore inside an enclosing `except` handler
+    # must STILL run closeChecked() on normal block exit, while NEVER masking a
+    # bare `raise` (re-raised outer exception) inside the body!
+    var caughtCloseInExcept = false
+    try:
+      raise newException(ValueError, "outer error")
+    except ValueError:
+      try:
+        withSegmentStore(s, hooks = SegmentHooks(onClose: failingSegCloseHook)):
+          discard s.listSegments()
+      except CowException as e:
+        caughtCloseInExcept = (e.err.kind == cowIo)
+    check caughtCloseInExcept
+
+    var reraisedUnmasked = false
+    try:
+      try:
+        raise newException(ValueError, "must not be masked")
+      except ValueError:
+        withSegmentStore(s, hooks = SegmentHooks(onClose: failingSegCloseHook)):
+          raise
+    except ValueError as e:
+      reraisedUnmasked = (e.msg == "must not be masked")
+    check reraisedUnmasked

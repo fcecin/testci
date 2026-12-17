@@ -198,3 +198,80 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     check vol.injectBitRot(hEggs).isOk
     check vol.readString("eggs").error.kind == cowBitRot
     check vol.readBytes("eggs").error.kind == cowBitRot
+
+  test "serializable OCC VolumeTx: write-skew prevention, delete+recreate ABA detection, RYOW, and transact":
+    let vol = openVolume().get()
+    defer: vol.close()
+
+    discard vol.putVal("acct/a", 100'i64).get()
+    discard vol.putVal("acct/b", 100'i64).get()
+    discard vol.put("doc", "hello world").get()
+
+    # 1. Write-skew prevention: tx1 and tx2 both read (a, b); tx1 writes a, tx2 writes b.
+    let tx1 = vol.beginTx().get()
+    let tx2 = vol.beginTx().get()
+    check readVal[int64](tx1, "acct/a").get() == 100'i64
+    check readVal[int64](tx1, "acct/b").get() == 100'i64
+    check readVal[int64](tx2, "acct/a").get() == 100'i64
+    check readVal[int64](tx2, "acct/b").get() == 100'i64
+    tx1.putVal("acct/a", 0'i64)
+    tx2.putVal("acct/b", 0'i64)
+    check tx1.commit().isOk
+    let r2 = tx2.commit()
+    check r2.isErr and r2.error.kind == cowVersionMismatch
+    check readVal[int64](vol, "acct/a").get() == 0'i64
+    check readVal[int64](vol, "acct/b").get() == 100'i64
+    check vol.stats().liveSnapshots == 0
+
+    # 2. Delete + recreate ABA detection (version resets to 1, but slot/gen differs!):
+    discard vol.put("aba", "v1").get()
+    let txAba = vol.beginTx().get()
+    check txAba.readString("aba").get() == "v1"
+    check vol.del("aba").get() == true
+    discard vol.put("aba", "v1-recreated").get()
+    txAba.put("aba", "stale-write")
+    let rAba = txAba.commit()
+    check rAba.isErr and rAba.error.kind == cowVersionMismatch
+    check vol.readString("aba").get() == "v1-recreated"
+
+    # 3. Read-your-own-writes: put, patch, clone, del, delRange, put-after-delRange
+    let tx3 = vol.beginTx().get()
+    tx3.put("r/1", "one")
+    tx3.put("r/2", "two")
+    check tx3.readString("r/1").get() == "one"
+    check tx3.patch("doc", 6, "nim!!").isOk
+    check tx3.readString("doc").get() == "hello nim!!"
+    check tx3.clone("doc", "doc_copy").isOk
+    check tx3.readString("doc_copy").get() == "hello nim!!"
+    tx3.delPrefix("r/")
+    check tx3.exists("r/1").get() == false
+    tx3.put("r/1", "reborn")
+    check tx3.exists("r/1").get() == true
+    check tx3.readString("r/1").get() == "reborn"
+    check tx3.commit(flushNow = true).isOk
+    check vol.readString("doc").get() == "hello nim!!"
+    check vol.readString("doc_copy").get() == "hello nim!!"
+    check vol.readString("r/1").get() == "reborn"
+    check not vol.exists("r/2")
+    check vol.stats().pendingOps == 0
+    check vol.stats().liveSnapshots == 0
+
+    # 4. transact() retries cleanly when a concurrent write conflicts on attempt 1
+    var attempts = 0
+    let tr = vol.transact(
+      proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+        inc attempts
+        let cur = readVal[int64](tx, "acct/b")
+        if cur.isErr:
+          return err(cur.error)
+        if attempts == 1:
+          # Simulate concurrent conflict before first commit
+          discard vol.putVal("acct/b", cur.value + 5'i64)
+        tx.putVal("acct/b", cur.value + 10'i64)
+        ok(),
+      maxRetries = 4,
+    )
+    check tr.isOk
+    check attempts == 2
+    check readVal[int64](vol, "acct/b").get() == 115'i64
+    check vol.stats().liveSnapshots == 0

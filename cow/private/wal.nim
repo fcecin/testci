@@ -1,4 +1,4 @@
-## Binary CRC32-framed WAL & deduplicated snapshot codec (`cow/wal.nim`).
+## Binary CRC32-framed WAL & deduplicated snapshot codec (`cow/private/wal.nim`).
 ##
 ## Uses the exact same binary framing for both RAM-only volumes (simulation
 ## crash/torn-tail testing & replication streaming) and disk-backed directories.
@@ -294,7 +294,7 @@ proc encodeWalFrame*(
   res.putRaw(payload)
   ok(res)
 
-proc validateOpsPayload(raw: openArray[byte], payloadStart, frameEnd: int): bool =
+proc validateOpsPayload*(raw: openArray[byte], payloadStart, frameEnd: int): bool =
   ## Validates structural syntax of ops inside a CRC-verified WAL payload
   ## without allocating (used during O(N) mid-WAL corruption detection).
   var pPos = payloadStart
@@ -341,6 +341,101 @@ proc validateOpsPayload(raw: openArray[byte], payloadStart, frameEnd: int): bool
       return false
   pPos == frameEnd
 
+proc parseWalFrameHeader*(
+    hdr: openArray[byte],
+    outSeqNo: var uint64,
+    outPayLen: var uint32,
+    outFrameCrc: var uint32,
+): bool =
+  ## Validates a 28-byte WAL frame header (magic, version, non-zero non-max
+  ## `seqNo`, and header CRC32 over bytes `0..19`).
+  if hdr.len < WalHeaderSize:
+    return false
+  if hdr[0] != WalMagic[0] or hdr[1] != WalMagic[1] or
+      hdr[2] != WalMagic[2] or hdr[3] != WalMagic[3]:
+    return false
+  var pos = 4
+  var ver, hdrCrc: uint32
+  if not getU32(hdr, pos, ver) or ver != FormatVersion or
+      not getU64(hdr, pos, outSeqNo) or outSeqNo == 0'u64 or outSeqNo == high(uint64) or
+      not getU32(hdr, pos, outPayLen) or
+      not getU32(hdr, pos, hdrCrc) or
+      not getU32(hdr, pos, outFrameCrc):
+    return false
+  crc32(hdr.toOpenArray(0, 19)) == hdrCrc
+
+proc decodeWalFrameOps*(
+    raw: openArray[byte],
+    payloadStart, frameEnd: int,
+    outOps: var seq[WalOp],
+): bool =
+  ## Decodes all operations from a CRC32-verified WAL frame payload slice
+  ## `raw[payloadStart ..< frameEnd]`, bounding `opCount` before allocating.
+  var pPos = payloadStart
+  var opCountU: uint32
+  if not getU32(raw, pPos, opCountU):
+    return false
+  let maxPossibleOps = (frameEnd - pPos) div 5
+  var opCount: int
+  if not u32Fits(opCountU, maxPossibleOps, opCount):
+    return false
+  outOps = newSeqOfCap[WalOp](opCount)
+  for _ in 0 ..< opCount:
+    if pPos >= frameEnd:
+      return false
+    let tag = raw[pPos]
+    inc pPos
+    var keyLenU: uint32
+    var keyLen: int
+    var key: string
+    if not getU32(raw, pPos, keyLenU) or
+        not u32Fits(keyLenU, frameEnd - pPos, keyLen) or
+        not getString(raw, pPos, keyLen, key):
+      return false
+    case tag
+    of 1'u8: # Put
+      var valLenU: uint32
+      var valLen: int
+      var data: seq[byte]
+      if not getU32(raw, pPos, valLenU) or
+          not u32Fits(valLenU, frameEnd - pPos, valLen) or
+          not getBytes(raw, pPos, valLen, data):
+        return false
+      outOps.add(WalOp(kind: CowOpKind.Put, key: key, data: data))
+    of 2'u8: # Del
+      outOps.add(WalOp(kind: CowOpKind.Del, key: key))
+    of 3'u8: # Patch
+      var offU, dLenU: uint32
+      var dLen: int
+      var data: seq[byte]
+      if not getU32(raw, pPos, offU) or not getU32(raw, pPos, dLenU) or
+          not u32Fits(dLenU, frameEnd - pPos, dLen) or
+          not getBytes(raw, pPos, dLen, data):
+        return false
+      outOps.add(WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offU), data: data))
+    of 4'u8: # DelRange
+      var hasStopFlag, sLenU: uint32
+      var sLen: int
+      var stopData: seq[byte]
+      if not getU32(raw, pPos, hasStopFlag) or hasStopFlag > 1'u32 or
+          not getU32(raw, pPos, sLenU) or
+          not u32Fits(sLenU, frameEnd - pPos, sLen) or
+          not getBytes(raw, pPos, sLen, stopData):
+        return false
+      outOps.add(WalOp(kind: CowOpKind.DelRange, key: key, offset: int64(hasStopFlag), data: stopData))
+    of 5'u8: # Clone
+      var dLenU: uint32
+      var dLen: int
+      var dstData: seq[byte]
+      if not getU32(raw, pPos, dLenU) or
+          not u32Fits(dLenU, frameEnd - pPos, dLen) or
+          not getBytes(raw, pPos, dLen, dstData):
+        return false
+      outOps.add(WalOp(kind: CowOpKind.Clone, key: key, data: dstData))
+    else:
+      return false
+  pPos == frameEnd
+
 proc isValidWalFrameAt(
     raw: openArray[byte], pos: int, minSeq: uint64
 ): bool =
@@ -371,20 +466,28 @@ proc isValidWalFrameAt(
   (not c) == frameCrc and validateOpsPayload(raw, payloadStart, frameEnd)
 
 proc hasValidFrameAfter(
-    raw: openArray[byte], startPos: int, lastValidSeq: uint64
+    raw: openArray[byte], startPos: int, lastValidSeq: uint64, sinceSeq: uint64 = 0'u64
 ): bool =
   ## Scans `raw[startPos ..< raw.len]` in bounded linear O(N) CRC work for any
   ## subsequent intact, header-CRC & frame-CRC verified WAL frame whose sequence
-  ## strictly follows a skipped/corrupted frame (`seqNo >= lastValidSeq + 2`).
+  ## strictly follows a skipped/corrupted frame (`seqNo >= lastValidSeq + 2`) AND
+  ## exceeds `sinceSeq` (frames `<= sinceSeq` are already superseded by an intact
+  ## snapshot and cannot mask live data loss).
   ## Conservatively returns `true` if the CRC scan budget is exhausted so
   ## crafted payloads can never mask mid-WAL corruption as a torn tail.
   var i = startPos
   var crcBudget = max(65536'i64, int64(raw.len) * 2'i64)
-  let minNextSeq =
+  let seqAfterLast =
     if lastValidSeq <= high(uint64) - 2'u64:
       lastValidSeq + 2'u64
     else:
       high(uint64)
+  let seqAfterSnap =
+    if sinceSeq < high(uint64):
+      sinceSeq + 1'u64
+    else:
+      high(uint64)
+  let minNextSeq = max(seqAfterLast, seqAfterSnap)
   while i + WalHeaderSize <= raw.len:
     if raw[i] == WalMagic[0] and raw[i + 1] == WalMagic[1] and
         raw[i + 2] == WalMagic[2] and raw[i + 3] == WalMagic[3]:
@@ -449,7 +552,7 @@ proc decodeWalFrames*(
     let headerOk = fieldsOk and crc32(raw.toOpenArray(frameStart, frameStart + 19)) == hdrCrc
     if not headerOk:
       result.truncatedTail = true
-      result.corruptMiddle = hasValidFrameAfter(raw, frameStart + 1, lastSeenSeq)
+      result.corruptMiddle = hasValidFrameAfter(raw, frameStart + 1, lastSeenSeq, sinceSeq)
       break
     let payloadStart = pos
     var payLen: int
@@ -467,96 +570,24 @@ proc decodeWalFrames*(
     if (not c) != frameCrc:
       result.truncatedTail = true
       if frameEnd < raw.len:
-        let minNext =
+        let seqAfterLast =
           if lastSeenSeq <= high(uint64) - 2'u64: lastSeenSeq + 2'u64
           else: high(uint64)
+        let seqAfterSnap =
+          if sinceSeq < high(uint64): sinceSeq + 1'u64
+          else: high(uint64)
+        let minNext = max(seqAfterLast, seqAfterSnap)
         result.corruptMiddle =
           isValidWalFrameAt(raw, frameEnd, minNext) or
-          hasValidFrameAfter(raw, frameEnd, lastSeenSeq)
+          hasValidFrameAfter(raw, frameEnd, lastSeenSeq, sinceSeq)
       break
 
     # Decode ops inside the verified payload (bound opCount BEFORE allocating!).
-    var pPos = payloadStart
-    var opCountU: uint32
-    if not getU32(raw, pPos, opCountU):
+    var ops: seq[WalOp]
+    if not decodeWalFrameOps(raw, payloadStart, frameEnd, ops):
       result.truncatedTail = true
       if frameEnd < raw.len:
-        result.corruptMiddle = hasValidFrameAfter(raw, frameEnd, lastSeenSeq)
-      break
-    let maxPossibleOps = (frameEnd - pPos) div 5
-    var opCount: int
-    if not u32Fits(opCountU, maxPossibleOps, opCount):
-      result.truncatedTail = true
-      if frameEnd < raw.len:
-        result.corruptMiddle = hasValidFrameAfter(raw, frameEnd, lastSeenSeq)
-      break
-    var ops = newSeqOfCap[WalOp](opCount)
-    var bad = false
-    for _ in 0 ..< opCount:
-      if pPos >= frameEnd:
-        bad = true
-        break
-      let tag = raw[pPos]
-      inc pPos
-      var keyLenU: uint32
-      var keyLen: int
-      var key: string
-      if not getU32(raw, pPos, keyLenU) or
-          not u32Fits(keyLenU, frameEnd - pPos, keyLen) or
-          not getString(raw, pPos, keyLen, key):
-        bad = true
-        break
-      case tag
-      of 1'u8: # Put
-        var valLenU: uint32
-        var valLen: int
-        var data: seq[byte]
-        if not getU32(raw, pPos, valLenU) or
-            not u32Fits(valLenU, frameEnd - pPos, valLen) or
-            not getBytes(raw, pPos, valLen, data):
-          bad = true
-          break
-        ops.add(WalOp(kind: CowOpKind.Put, key: key, data: data))
-      of 2'u8: # Del
-        ops.add(WalOp(kind: CowOpKind.Del, key: key))
-      of 3'u8: # Patch
-        var offU, dLenU: uint32
-        var dLen: int
-        var data: seq[byte]
-        if not getU32(raw, pPos, offU) or not getU32(raw, pPos, dLenU) or
-            not u32Fits(dLenU, frameEnd - pPos, dLen) or
-            not getBytes(raw, pPos, dLen, data):
-          bad = true
-          break
-        ops.add(WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offU), data: data))
-      of 4'u8: # DelRange
-        var hasStopFlag, sLenU: uint32
-        var sLen: int
-        var stopData: seq[byte]
-        if not getU32(raw, pPos, hasStopFlag) or hasStopFlag > 1'u32 or
-            not getU32(raw, pPos, sLenU) or
-            not u32Fits(sLenU, frameEnd - pPos, sLen) or
-            not getBytes(raw, pPos, sLen, stopData):
-          bad = true
-          break
-        ops.add(WalOp(kind: CowOpKind.DelRange, key: key, offset: int64(hasStopFlag), data: stopData))
-      of 5'u8: # Clone
-        var dLenU: uint32
-        var dLen: int
-        var dstData: seq[byte]
-        if not getU32(raw, pPos, dLenU) or
-            not u32Fits(dLenU, frameEnd - pPos, dLen) or
-            not getBytes(raw, pPos, dLen, dstData):
-          bad = true
-          break
-        ops.add(WalOp(kind: CowOpKind.Clone, key: key, data: dstData))
-      else:
-        bad = true
-        break
-    if bad or pPos != frameEnd:
-      result.truncatedTail = true
-      if frameEnd < raw.len:
-        result.corruptMiddle = hasValidFrameAfter(raw, frameEnd, lastSeenSeq)
+        result.corruptMiddle = hasValidFrameAfter(raw, frameEnd, lastSeenSeq, sinceSeq)
       break
 
     pos = frameEnd

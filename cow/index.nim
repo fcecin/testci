@@ -14,9 +14,10 @@
 ##   A mid-rebuild error, `cowFull`, or abrupt power loss leaves the prior active
 ##   index 100% intact with zero partial visibility to concurrent readers.
 ## * All reads (`get`, `scanPrimary`, `queryExact`, `queryRange`, `queryPrefix`,
-##   `eachByIndex`, `intersect`, `eachIntersect`) run lock-free over O(1) MVCC
-##   snapshots (and `get` uses atomic single-lock `Volume.readKeyBytes` so
-##   concurrent overwrites never surface `cowStaleHandle`).
+##   `eachByIndex`, `intersect`, `eachIntersect`) run over consistent O(1) MVCC
+##   snapshots (lock-free `VolumeCursor` B-tree traversal with brief atomic
+##   block pins; `get` uses `Volume.readKeyBytes` so concurrent overwrites never
+##   surface `cowStaleHandle`).
 ## * Re-entrancy contract: user `extract`, `encode`, and `decode` callbacks run
 ##   while the namespace write lock is held during `put`/`del`/`rebuildIndex`
 ##   and MUST NOT invoke mutating methods on the same `(Volume, namespace)`.
@@ -37,7 +38,6 @@ const
 
 type
   EncodeProc*[T] = proc(val: T): seq[byte] {.gcsafe, raises: [].}
-  EncodeResultProc*[T] = proc(val: T): Result[seq[byte], CowError] {.gcsafe, raises: [].}
   DecodeProc*[T] = proc(data: openArray[byte]): Result[T, CowError] {.gcsafe, raises: [].}
   IndexExtractProc*[T] = proc(val: T): seq[string] {.gcsafe, raises: [].}
   RecordFilterProc*[T] = proc(pk: string, val: T): bool {.gcsafe, raises: [].}
@@ -783,6 +783,22 @@ proc keys*[T](col: Collection[T]): Result[seq[string], CowError] =
     discard cur.next()
   ok(outKeys)
 
+proc readPrimaryCursorEntry*[T](
+    col: Collection[T], cur: VolumeCursor
+): Result[tuple[pk: string, val: T], CowError] {.gcsafe.} =
+  ## Internal helper used by `cow/sugar.pairs` to stream and decode the current
+  ## `openPrimaryCursor()` entry lazily without materializing `scanPrimary()`.
+  if col.isNil or cur.isNil or not cur.valid():
+    return err(cowErr(cowInvalidArg, "invalid collection cursor"))
+  let fullKey = cur.key()
+  if fullKey.len < col.dataPrefix.len:
+    return err(cowErr(cowCorrupt, "collection primary key shorter than namespace prefix"))
+  let pk = fullKey[col.dataPrefix.len .. ^1]
+  let recRes = col.decodeFromHandle(cur.handle())
+  if recRes.isErr:
+    return err(recRes.unsafeError)
+  ok((pk, recRes.value))
+
 proc eachPrimary*[T](
     col: Collection[T],
     visitor: RecordVisitProc[T],
@@ -1032,14 +1048,16 @@ proc dropIndex*[T](
         )
     elif catRes.error.kind != cowNotFound:
       return err(catRes.error)
-    let nRes = col.vol.delPrefix(pref)
-    if nRes.isErr:
-      return err(nRes.error)
-    if flushNow:
-      let fr = col.vol.flush(sync = sync)
-      if fr.isErr:
-        return err(fr.error)
-    return ok(nRes.value)
+    let cntRes = col.vol.countPrefix(pref)
+    if cntRes.isErr:
+      return err(cntRes.error)
+    var batch: WriteBatch
+    if cntRes.value > 0:
+      batch.delPrefix(pref)
+    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    if cr.isErr:
+      return err(cr.error)
+    return ok(cntRes.value)
 
 proc rebuildIndex*[T](
     col: Collection[T],
@@ -1436,3 +1454,93 @@ proc intersect*[T](
   var st = stRes.value
   st.returned = outItems.len
   ok((outItems, st))
+
+proc verifyCollection*[T](col: Collection[T]): Result[int, CowError] =
+  ## Snapshot-isolated MVCC integrity check over a consistent snapshot of `col`.
+  ## Verifies that:
+  ## 1. The live index catalog decodes cleanly and matches `col`'s declared indexes.
+  ## 2. Every primary record under `col`'s namespace decodes cleanly.
+  ## 3. Every active secondary index contains the exact set of entries implied by
+  ##    the primary records (zero missing entries and zero orphan/stale entries).
+  ## Returns the verified primary record count on success, or `cowCorrupt`/`cowCodec`
+  ## on any drift or corruption.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let snapRes = col.vol.snapshot()
+  if snapRes.isErr:
+    return err(snapRes.error)
+  let snap = snapRes.value
+  defer:
+    discard col.vol.releaseSnapshot(snap)
+
+  let catRes = col.readCatalogAt(snap)
+  if catRes.isErr:
+    return err(catRes.error)
+  let cat = catRes.value
+  if cat.entries.len != col.indexes.len:
+    return err(
+      cowErr(
+        cowSchemaMismatch,
+        "index catalog count mismatch during verifyCollection (catalog=" &
+          $cat.entries.len & ", declared=" & $col.indexes.len & ")",
+      )
+    )
+  var activePrefixes: seq[(string, string, IndexExtractProc[T])]
+  for d in col.indexes:
+    let ci = findCatEntry(cat, d.name)
+    if ci < 0 or cat.entries[ci].version != d.version:
+      return err(
+        cowErr(cowSchemaMismatch, "index `" & d.name & "` catalog mismatch during verifyCollection")
+      )
+    activePrefixes.add((d.name, indexGenPrefix(col.idxBasePrefix, d.name, cat.entries[ci].gen), d.extract))
+
+  var expectedKeys = default(HashSet[string])
+  var primaryCount = 0
+  let pCurRes = col.vol.openPrefixCursorAt(snap, col.dataPrefix)
+  if pCurRes.isErr:
+    return err(pCurRes.error)
+  let pCur = pCurRes.value
+  defer:
+    pCur.close()
+  while pCur.valid():
+    let fullKey = pCur.key()
+    let pk = fullKey[col.dataPrefix.len .. ^1]
+    let rawRes = col.vol.readBytes(pCur.handle())
+    if rawRes.isErr:
+      return err(rawRes.error)
+    let decRes = col.decodeRecord(rawRes.value)
+    if decRes.isErr:
+      return err(mapRecordReadErr(pk, decRes.unsafeError))
+    inc primaryCount
+    for item in activePrefixes:
+      var seenVals = default(HashSet[string])
+      for iv in item[2](decRes.value):
+        if iv notin seenVals:
+          seenVals.incl(iv)
+          expectedKeys.incl(buildIndexKey(item[1], iv, pk))
+    discard pCur.next()
+
+  for item in activePrefixes:
+    let iCurRes = col.vol.openPrefixCursorAt(snap, item[1])
+    if iCurRes.isErr:
+      return err(iCurRes.error)
+    let iCur = iCurRes.value
+    defer:
+      iCur.close()
+    while iCur.valid():
+      let ik = iCur.key()
+      if ik notin expectedKeys:
+        return err(
+          cowErr(cowCorrupt, "orphan or stale secondary index entry in `" & item[0] & "`")
+        )
+      expectedKeys.excl(ik)
+      discard iCur.next()
+
+  if expectedKeys.len > 0:
+    return err(
+      cowErr(
+        cowCorrupt,
+        "missing " & $expectedKeys.len & " secondary index entries (index drift detected)",
+      )
+    )
+  ok(primaryCount)

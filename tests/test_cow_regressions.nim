@@ -16,6 +16,7 @@
 import std/[atomics, deques, hashes, heapqueue, locks, math, options, os, rlocks, sets, strutils, tables, times, unittest]
 import ../cow
 import ../cow/btree
+from ../cow/segments import SegHeaderSize, mixSegmentFingerprint
 import ../cow/private/wal
 import ./priv_rtti_helper
 
@@ -883,11 +884,15 @@ suite "nim-cow adversarial regression suite":
 
   test "codec float subranges, disallowed types, cowEncodeResult, duplicate keys, and decodeFrom pos restore":
     # Float subrange bounds enforced even under -d:danger, including NaN!
+    # Float subrange codec checks (including valid self-describing object with out-of-range float)
+    type FloatRaw = object
+      prob: float64
     check cowDecode[FloatRangeRec](cowEncode(FloatRangeRec(prob: 0.5))).get().prob == 0.5
+    check cowDecode[FloatRangeRec](cowEncode(FloatRaw(prob: 1.5))).error.kind == cowCodec
+    check cowDecode[FloatRangeRec](cowEncode(FloatRaw(prob: -0.1))).error.kind == cowCodec
+    check cowDecode[FloatRangeRec](cowEncode(FloatRaw(prob: NaN))).error.kind == cowCodec
+    check cowDecode[FloatRangeRec](cowEncode(FloatRaw(prob: Inf))).error.kind == cowCodec
     check cowDecode[FloatRangeRec](cowEncode(1.5'f64)).error.kind == cowCodec
-    check cowDecode[FloatRangeRec](cowEncode(-0.1'f64)).error.kind == cowCodec
-    check cowDecode[FloatRangeRec](cowEncode(NaN)).error.kind == cowCodec
-    check cowDecode[FloatRangeRec](cowEncode(Inf)).error.kind == cowCodec
 
     # Inherited case object, union, bitfield, CountTable, Deque, HeapQueue compile-rejected!
     check not compiles(cowEncode(SubVariant(id: 1, flag: true, x: 2)))

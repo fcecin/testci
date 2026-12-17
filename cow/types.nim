@@ -22,7 +22,7 @@ type
     cowClosed          ## Operation invoked on a closed volume or segment store.
     cowNotFound        ## Requested key, snapshot, segment, index, or metadata does not exist.
     cowStaleHandle     ## BlockRef or SnapId was invalidated by deletion, patch, close, or crash.
-    cowVersionMismatch ## Optimistic CAS `putIfVersion` expected version did not match.
+    cowVersionMismatch ## Optimistic CAS `putIfVersion` or `VolumeTx` read-set conflict.
     cowAlreadyLocked   ## Exclusive OS directory lock is held by another handle or process.
     cowFull            ## Quota (`maxBytes`), `ENOSPC`, or 4 GiB block/frame/segment limit exceeded.
     cowBitRot          ## Per-block or per-record IEEE CRC32 checksum mismatch on read.
@@ -214,6 +214,10 @@ proc put*(b: var WriteBatch, key: string, text: string) =
   ## Stages a `Put` operation with raw string bytes.
   b.ops.add(WalOp(kind: CowOpKind.Put, key: key, data: cowBytes(text)))
 
+proc put*(b: var WriteBatch, key: uint64, text: string) =
+  ## Stages a `Put` operation with raw string bytes under big-endian `uint64` key.
+  b.ops.add(WalOp(kind: CowOpKind.Put, key: cowKey(key), data: cowBytes(text)))
+
 proc patch*(b: var WriteBatch, key: string, offset: int, delta: openArray[byte]) =
   ## Stages a `Patch` operation at byte `offset` (validated atomically by `commit`).
   b.ops.add(
@@ -223,6 +227,16 @@ proc patch*(b: var WriteBatch, key: string, offset: int, delta: openArray[byte])
 proc patch*(b: var WriteBatch, key: uint64, offset: int, delta: openArray[byte]) =
   ## Stages a `Patch` operation under big-endian binary key `cowKey(key)`.
   b.patch(cowKey(key), offset, delta)
+
+proc patch*(b: var WriteBatch, key: string, offset: int, delta: string) =
+  ## String convenience overload for staging a `Patch` operation inside `b`.
+  b.ops.add(
+    WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offset), data: cowBytes(delta))
+  )
+
+proc patch*(b: var WriteBatch, key: uint64, offset: int, delta: string) =
+  ## String convenience overload for staging a `uint64`-keyed `Patch` operation.
+  b.patch(cowKey(key), offset, cowBytes(delta))
 
 proc clone*(b: var WriteBatch, srcKey, dstKey: string) =
   ## Stages an O(1) Copy-on-Write `reflink` clone from `srcKey` to `dstKey`.

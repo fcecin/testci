@@ -29,89 +29,33 @@
       </div>
 
       <p>
-        For decades, memory was scarce and fragile. A server held megabytes of RAM and gigabytes of spinning
-        disk, so software settled into a two-house arrangement: the program ran in memory, and a separate
-        relational database server guarded state on disk.
+        A lot of storage ideas come down to combining a few well-understood building blocks in a clean way.
       </p>
 
       <p>
-        Around 2001, an older question broke open on the
-        <a href="https://wiki.c2.com/?PrevalenceLayer">C2 Wiki</a> and around
-        <a href="https://prevayler.org/">Prevayler</a>, Klaus Wuestefeld's library for
-        <a href="https://en.wikipedia.org/wiki/System_prevalence">system prevalence</a>. RAM had grown cheap and
-        abundant.
+        Write-ahead logs and periodic snapshots make in-memory state crash-recoverable without mutating complex
+        pages in place. Copy-on-Write B-trees let readers inspect frozen point-in-time snapshots across threads
+        while writers move forward along path-copied branches.
       </p>
 
       <p>
-        Prevayler kept an entire object graph live in RAM, wrote deterministic transaction commands that mutated
-        multiple objects atomically into a sequential journal on disk, and took periodic snapshots.
+        When historical data outgrows RAM, append-only immutable segment files let the operating system's page
+        cache serve cold reads through <code>pread</code>, while compact per-segment zone maps and Bloom filters
+        skip files that cannot match a query and O(1) segment drops reclaim expired space cleanly.
       </p>
 
       <p>
-        In a few hundred lines of code, Prevayler delivered ACID persistence, ran queries
-        <a href="https://prevayler.org/old_wiki/Welcome.html">orders of magnitude faster</a> than disk-bound
-        servers, and eliminated object-relational mapping altogether.
+        <code>nim-cow</code> puts those pieces together as an embedded Nim library with no separate daemon and no
+        async runtime requirement: instead of replaying serialized application commands (which couples old
+        journals to old code), it journals data mutations and atomic multi-key frames in self-describing binary
+        logs, encodes record fields by name so schemas can evolve cleanly, and streams compacted snapshots over
+        Copy-on-Write roots.
       </p>
 
       <p>
-        The early wiki debates stayed lively because both sides saw something real. Central databases offered a
-        familiar safety net, even if living inside one could feel like eating the same plain bowl of
-        <a href="https://prevayler.org/old_wiki/NoMorePorridge.html">porridge</a> every day.
-      </p>
-
-      <p>
-        Early prevalence libraries, for all the speed and simplicity they achieved, ran into real ceilings of
-        their own: a single locked heap that stalled readers during writes, a hard wall once history outgrew RAM,
-        and ad-hoc scans when multi-field queries got richer.
-      </p>
-
-      <p>
-        Over the next twenty years, the missing pieces emerged across different corners of systems work.
-        <a href="https://sqlite.org/">SQLite</a> proved that zero-server embedded storage belongs directly inside
-        ordinary programs.
-      </p>
-
-      <p>
-        <a href="https://redis.io/">Redis</a> carried RAM-first data structures, append-only logs
-        (<code>AOF</code>), and point-in-time snapshots (<code>RDB</code>) into mainstream production, though
-        still across a network socket as a separate daemon.
-      </p>
-
-      <p>
-        <a href="https://en.wikipedia.org/wiki/Lightning_Memory-Mapped_Database">LMDB</a> showed how Copy-on-Write
-        B-trees let readers walk frozen snapshots with zero locks. Meanwhile, append-only segment engines like
-        <a href="https://en.wikipedia.org/wiki/Bitcask">Bitcask</a> showed how immutable log files stay simple and
-        crash-safe, while columnar formats like <a href="https://parquet.apache.org/">Parquet</a> showed how
-        zone maps let the operating system's page cache serve cold datasets far larger than RAM.
-      </p>
-
-      <p>
-        Even so, an unspoken binary lingered: either keep a small program self-contained on one box, or surrender
-        your data to a centralized industrial stack the moment real scale arrives. Small working farms were
-        assumed to be charming; serious production was assumed to require a central silo.
-      </p>
-
-      <p>
-        <code>nim-cow</code> branches from that lineage with a deliberate trade: instead of replaying serialized
-        application commands (which couples old journals to old code), <code>nim-cow</code> journals data
-        mutations and atomic multi-key <code>WriteBatch</code> frames in self-describing binary logs.
-      </p>
-
-      <p>
-        Copy-on-Write off-GC memory lets readers walk frozen snapshots across OS threads while writes proceed,
-        and sorted B-tree cursors with ZigZag multi-index intersections answer structured queries right inside
-        your process.
-      </p>
-
-      <p>
-        When history grows larger than RAM, append-only cold segments and zone maps hand the heavy files to the
-        operating system's page cache, while checksummed WAL streams let independent nodes replicate straight to
-        their neighbors across the ridge.
-      </p>
-
-      <p>
-        A small program can own its own memory, keep its own books on disk, cooperate with its neighbors, and
-        grow as far as the work demands.
+        The goal is modest: let an ordinary program keep its working state in off-GC memory, commit changes
+        cleanly to a directory on disk, offload cold history to append-only segments, and ship checksummed logs
+        to a standby neighbor when needed.
       </p>
 
       <div class="epilogue-art">

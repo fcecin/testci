@@ -47,7 +47,7 @@ type
     ## Persistent Copy-on-Write ordered map (`<` defines key order).
     ## Copying a `BTree` is O(1); mutating a shared tree path-copies only the
     ## modified root-to-leaf path in O(log N).
-    root*: BTreeNode[K, V]
+    root: BTreeNode[K, V]
     count: int
 
   BTreePathFrame[K, V] = object
@@ -61,6 +61,10 @@ type
     stack: seq[BTreePathFrame[K, V]]
     valid*: bool
     ownsRoot: bool
+
+func rootNode*[K, V](t: BTree[K, V]): BTreeNode[K, V] {.inline.} =
+  ## Internal root node accessor used by `cow/volume` for O(1) CoW snapshots.
+  t.root
 
 # --- Key storage helpers (libc CBytes for `string`, direct for generic K) ----
 
@@ -796,23 +800,6 @@ proc scanRange*[K, V](
   else:
     walkForward(t.root, hasStart, startKey, hasStop, stopKey, limit, result)
 
-proc scanBetween*[K, V](
-    t: BTree[K, V],
-    startKey, stopKey: K,
-    reverse = false,
-    limit = 0,
-): seq[(K, V)] {.gcsafe.} =
-  ## Returns entries in bounded half-open range `[startKey, stopKey)` with both
-  ## bounds active.
-  t.scanRange(
-    hasStart = true,
-    startKey = startKey,
-    hasStop = true,
-    stopKey = stopKey,
-    reverse = reverse,
-    limit = limit,
-  )
-
 proc countForward[K, V](
     node: BTreeNode[K, V],
     hasStart: bool,
@@ -925,29 +912,6 @@ proc forEachRange*[K, V](
     discard visitReverse(t.root, hasStart, startKey, hasStop, stopKey, visitor)
   else:
     discard visitForward(t.root, hasStart, startKey, hasStop, stopKey, visitor)
-
-# --- Structural cloneMapped (retained for generic transforms) ----------------
-
-proc cloneNodeMapped[K, V, W](
-    node: BTreeNode[K, V], mapVal: proc(v: V): W {.gcsafe, raises: [].}
-): BTreeNode[K, W] {.gcsafe.} =
-  if node.isNil:
-    return nil
-  let nk = int(node.nKeys)
-  result = newNode[K, W](node.leaf)
-  result.nKeys = node.nKeys
-  for i in 0 ..< nk:
-    result.keys[i] = cloneStoredKey[K](node.keys[i])
-    result.vals[i] = mapVal(node.vals[i])
-  if not node.leaf:
-    for i in 0 .. nk:
-      result.children[i] = cloneNodeMapped(node.children[i], mapVal)
-
-proc cloneMapped*[K, V, W](
-    t: BTree[K, V], mapVal: proc(v: V): W {.gcsafe, raises: [].}
-): BTree[K, W] {.gcsafe.} =
-  ## Structurally clones `t`, transforming each value via `mapVal`.
-  BTree[K, W](root: cloneNodeMapped(t.root, mapVal), count: t.count)
 
 # --- Memory-safe O(log N) seekable BTreeCursor -------------------------------
 

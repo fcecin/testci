@@ -1,4 +1,4 @@
-## Thread-safe libc-backed Copy-on-Write block arena (`cow/arena.nim`).
+## Thread-safe libc-backed Copy-on-Write block arena (`cow/private/arena.nim`).
 ##
 ## Physical block bytes and slot tables live directly in libc `calloc`/`realloc`/
 ## `free` memory — never on a thread-local Nim GC heap — so a 24-byte `BlockRef`

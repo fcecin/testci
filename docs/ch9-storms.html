@@ -114,11 +114,11 @@ bit-rot caught: true</code></pre>
       </p>
 
       <p>
-        Because callbacks can run from any thread holding the volume, a custom observer wraps a non-raising
-        <code>{.nimcall, gcsafe, raises: [].}</code> procedure taking a user <code>ctx: pointer</code> and a
-        <code>VolumeWriteEvent</code> (returning <code>ok()</code>) inside
-        <code>VolumeHooks(ctx: addr writes, onWrite: countWrite)</code>, dereferencing
-        <code>cast[ptr int](ctx)[]</code> to increment <code>writes</code>.
+        Because callbacks can run concurrently from any thread writing to the volume, a custom observer wraps a
+        non-raising <code>{.nimcall, gcsafe, raises: [].}</code> procedure taking a user <code>ctx: pointer</code>
+        and a <code>VolumeWriteEvent</code> (returning <code>ok()</code>) inside
+        <code>VolumeHooks(ctx: addr writes, onWrite: countWrite)</code>, using an <code>Atomic[int]</code>
+        counter so concurrent thread increments stay race-free.
       </p>
 
       <p>
@@ -126,15 +126,16 @@ bit-rot caught: true</code></pre>
         argument of <code>withVolume</code>.
       </p>
 
-      <pre><code>import cow
+      <pre><code>import std/atomics
+import cow
 
 proc countWrite(
     ctx: pointer, v: Volume, ev: VolumeWriteEvent
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  inc cast[ptr int](ctx)[]
+  discard cast[ptr Atomic[int]](ctx)[].fetchAdd(1, moRelaxed)
   ok()
 
-var writes = 0
+var writes: Atomic[int]
 var mux = newVolumeMux()
 discard mux.add(
   coalescedFlush(maxOps = 4), name = "flush", priority = 0
@@ -158,7 +159,7 @@ withVolume(vol, "mux_barn", hooks = mux.toHooks()):
   discard mux.detach(counterId).get()
   vol["oats"] = "8"
 
-echo "writes observed: ", writes</code></pre>
+echo "writes observed: ", writes.load(moAcquire)</code></pre>
 
       <p>
         Save the program as <code>barn_mux.nim</code> and run <code>nim c -r barn_mux.nim</code>. The program
@@ -175,8 +176,9 @@ echo "writes observed: ", writes</code></pre>
       <h2 id="replicating-to-a-sister-farm">Replicating to a sister farm</h2>
 
       <p>
-        Every synced frame in <code>wal.cow</code> carries a strictly increasing sequence number, so streaming
-        changes from Clara's leader volume to Sofia's follower volume on the next ridge takes two calls.
+        Every synced frame in <code>wal.cow</code> carries a strictly increasing sequence number, so single-leader
+        log shipping from Clara's primary volume to Sofia's standby follower volume on the next ridge takes two
+        calls.
       </p>
 
       <p>

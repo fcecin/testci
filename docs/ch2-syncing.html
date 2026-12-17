@@ -45,9 +45,10 @@
       </p>
 
       <p>
-        Compaction removes that growth by writing one fresh, deduplicated copy of only the live keys into
-        <code>snapshot.cow</code>, swapping <code>snapshot.cow</code> into place atomically, and emptying
-        <code>wal.cow</code> back to zero bytes.
+        Compaction removes that growth by streaming one fresh, deduplicated copy of only the live keys into
+        <code>snapshot.cow</code> over an internal Copy-on-Write snapshot (so readers and writers can keep
+        working), swapping <code>snapshot.cow</code> into place atomically, and trimming or emptying
+        <code>wal.cow</code>.
       </p>
 
       <p>
@@ -58,8 +59,10 @@
       <h2 id="policies-at-open-time">Policies at open time</h2>
 
       <p>
-        Without hooks, a volume uses the default null flush policy: nothing syncs automatically until you call
-        <code>vol.sync()</code>.
+        Without hooks (and with the default <code>syncOnWrite = false</code>), a volume uses the manual flush
+        policy (<code>manualFlush()</code>): nothing syncs automatically until you call <code>vol.sync()</code>.
+        For strict WAL-before-RAM durability on every individual write, you can also pass
+        <code>syncOnWrite = true</code> directly to <code>withVolume</code> or <code>openVolume</code>.
       </p>
 
       <p>
@@ -204,7 +207,7 @@ market: 6</code></pre>
       <h2 id="bulk-import-without-wal-bloat">Bulk import without WAL bloat</h2>
 
       <p>
-        When loading thousands of existing records into a volume, leave the default null flush policy active so
+        When loading thousands of existing records into a volume, leave the default manual flush policy active so
         every insert runs purely in RAM without touching <code>wal.cow</code>. A single <code>vol.compact()</code>
         at the end writes one deduplicated <code>snapshot.cow</code> while leaving <code>wal.cow</code> at zero
         bytes.

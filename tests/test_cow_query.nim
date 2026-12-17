@@ -738,7 +738,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     badEncoded.setLen(badEncoded.len - 5)
     check decodeZoneMaps(badEncoded).isErr
 
-  test "6) cow/codec default binary serializer (nested structs/enums/seqs/arrays) & Volume.scanBetween":
+  test "6) cow/codec default binary serializer (nested structs/enums/seqs/arrays) & bounded Volume.scanRange":
     type
       Role {.pure.} = enum
         Edge
@@ -783,7 +783,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     trailing.add(0xFF'u8)
     check cowDecode[RichRec](trailing).isErr
 
-    # Zero-boilerplate Collection using default cow/codec + bounded scanBetween!
+    # Zero-boilerplate Collection using default cow/codec + bounded scanRange!
     let vol = openVolume(dir = "").get()
     defer: vol.close()
     let col = openCollection[RichRec](
@@ -801,16 +801,263 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     check col.get("r1").get() == sample
     check col.queryExact("by_role", encodeU8(uint8(ord(Role.Store)))).get().len == 1
 
-    # Bounded scanBetween / countBetween / openBetweenCursor
+    # Bounded scanRange / countRange / openCursor
     for k in ["a", "b", "c", "d", "e"]:
       discard vol.put("rng/" & k, cowBytes(k)).get()
-    let between = vol.scanBetween("rng/b", "rng/e").get()
+    let between = vol.scanRange("rng/b", "rng/e").get()
     check between.mapIt(it.key) == @["rng/b", "rng/c", "rng/d"]
-    check vol.countBetween("rng/b", "rng/e").get() == 3
-    let bc = vol.openBetweenCursor("rng/b", "rng/d").get()
+    check vol.countRange("rng/b", "rng/e").get() == 3
+    let bc = vol.openCursor("rng/b", "rng/d").get()
     var bKeys: seq[string]
     while bc.valid():
       bKeys.add(bc.key())
       discard bc.next()
     bc.close()
     check bKeys == @["rng/b", "rng/c"]
+
+  test "Collection.dropIndex with flushNow=true rolls back RAM atomically when WAL flush fails":
+    # Regression (M2): dropIndex previously called delPrefix (mutating RAM) before
+    # calling flush(), leaving index entries deleted in RAM when flush failed.
+    let dir = getTempDir() / ("nim_cow_dropidx_m2_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    type Item = object
+      tag: string
+    let vol = openVolume(dir = dir, deleteData = true).get()
+    defer: vol.close()
+    let col = openCollection[Item](vol, "items", indexes = @[]).get()
+    let orphanKey = encodeString("items") & "i\x00" & encodeString("retired_idx") & "k1"
+    discard vol.put(orphanKey, cowBytes("x")).get()
+    discard vol.flush(sync = true).get()
+    # Remove wal.cow so the next WAL append fails and poisons WAL.
+    removeFile(dir / "wal.cow")
+    let dropRes = col.dropIndex("retired_idx", flushNow = true, sync = true)
+    check dropRes.isErr
+    # WAL-before-RAM: orphanKey must STILL exist in RAM and pendingOps must stay 0!
+    check:
+      vol.exists(orphanKey)
+      vol.stats().pendingOps == 0
+
+  test "self-evolving cow/codec schema evolution, H1 empty-table budget, M3 bool subrange, cowInspectObject, and verifyCollection":
+    # 1. Self-evolving named-field object encoding: add, reorder, and remove fields
+    #    without manual migrations, while rejecting missing non-default range/holey-enum fields.
+    type
+      PlotV1 = object
+        valley: string
+        crop: string
+        legacyNote: string
+
+      PlotV2 = object
+        crop: string           # reordered
+        valley: string         # reordered
+        distanceKm: uint32     # added (defaults to 0)
+        tags: seq[string]      # added (defaults to @[])
+        extra: Opt[int]        # added (defaults to Opt.none)
+        # legacyNote removed -> skipped cleanly in O(1)!
+
+      PlotNeedsPos = object
+        valley: string
+        qty: range[1..100]     # non-zero range: no valid zero default -> MUST reject if missing!
+
+    let v1Bytes = cowEncode(PlotV1(valley: "north", crop: "apples", legacyNote: "old"))
+    let v2 = cowDecode[PlotV2](v1Bytes).get()
+    check:
+      v2.valley == "north"
+      v2.crop == "apples"
+      v2.distanceKm == 0'u32
+      v2.tags.len == 0
+      v2.extra.isNone
+
+    # Reverse compatibility: V2 encoded bytes decode into V1 (skipping new V2 fields, defaulting legacyNote)
+    let v2Bytes = cowEncode(PlotV2(crop: "oats", valley: "south", distanceKm: 7, tags: @["bio"], extra: Opt.some(42)))
+    let backV1 = cowDecode[PlotV1](v2Bytes).get()
+    check:
+      backV1.valley == "south"
+      backV1.crop == "oats"
+      backV1.legacyNote == ""
+
+    # Regression (decodeFrom into reused struct): decoding an evolved V1 payload
+    # into a pre-populated V2 variable MUST reset omitted defaultable fields
+    # instead of leaking stale values from the previous record!
+    var reusedV2 = PlotV2(
+      crop: "stale-crop",
+      valley: "stale-valley",
+      distanceKm: 999'u32,
+      tags: @["stale"],
+      extra: Opt.some(777),
+    )
+    var posReused = 0
+    decodeFrom(v1Bytes, posReused, reusedV2).get()
+    check:
+      posReused == v1Bytes.len
+      reusedV2.valley == "north"
+      reusedV2.crop == "apples"
+      reusedV2.distanceKm == 0'u32
+      reusedV2.tags.len == 0
+      reusedV2.extra.isNone
+
+    # Missing required non-zero range field must fail loudly (never silently invent low(T))
+    let missingReq = cowDecode[PlotNeedsPos](v1Bytes)
+    check missingReq.isErr and missingReq.error.kind == cowCodec
+
+    # Regression (range spanning zero): omitted schema-evolution range fields that
+    # include 0 / 0.0 must default to 0 / 0.0, NEVER low(T)!
+    type PlotWithSignedRange = object
+      valley: string
+      delta: range[-5 .. 5]
+      ratio: range[-1.0 .. 1.0]
+    let evolvedZero = cowDecode[PlotWithSignedRange](v1Bytes).get()
+    check:
+      evolvedZero.valley == "north"
+      evolvedZero.delta == 0
+      evolvedZero.ratio == 0.0
+
+    # Regression (codec budget on >32 unknown long field names & cowInspectObject wireCount):
+    var bigUnknown = @[0xC0'u8, 0x01'u8, 40'u8, 0'u8]
+    for i in 0 ..< 40:
+      let nm = "u" & $i & "_" & repeat('x', 500)
+      let nLen = uint16(nm.len)
+      bigUnknown.add(byte(nLen and 0xFF'u16))
+      bigUnknown.add(byte((nLen shr 8) and 0xFF'u16))
+      for ch in nm: bigUnknown.add(byte(ch))
+      bigUnknown.add(@[0'u8, 0'u8, 0'u8, 0'u8])
+    check cowDecode[PlotV1](bigUnknown, maxBytes = 8_000).error.kind == cowCodec
+    # Isolate upfront wireCount budget in cowInspectObject: 40 tiny 2-byte fields
+    # with 0-byte values have per-field name sum 40*18=720 < 1000, so only the
+    # upfront fieldsOut + seen HashSet charge rejects it under maxBytes=1000.
+    var manyTiny = @[0xC0'u8, 0x01'u8, 40'u8, 0'u8]
+    for i in 0 ..< 40:
+      let nm = align($i, 2, '0')
+      manyTiny.add(@[2'u8, 0'u8, byte(nm[0]), byte(nm[1]), 0'u8, 0'u8, 0'u8, 0'u8])
+    check cowInspectObject(manyTiny, maxBytes = 1_000).error.kind == cowCodec
+
+    # Schema-free inspection works without the Nim struct definition
+    let inspected = cowInspectObject(v1Bytes).get()
+    check:
+      inspected.len == 3
+      inspected[0].name == "valley"
+      inspected[1].name == "crop"
+      inspected[2].name == "legacyNote"
+      cowDecode[string](inspected[0].raw).get() == "north"
+
+    # Reject duplicate wire field names
+    var dupObj = @[0xC0'u8, 0x01'u8, 2'u8, 0'u8]
+    for _ in 0 ..< 2:
+      dupObj.add(@[1'u8, 0'u8, byte('a'), 1'u8, 0'u8, 0'u8, 0'u8, 1'u8])
+    check cowInspectObject(dupObj).error.kind == cowCodec
+    check cowDecode[PlotV1](dupObj).error.kind == cowCodec
+
+    # 2. Regression: bool decoding validates exact 0/1 byte values.
+    check cowDecode[bool](cowEncode(true)).get() == true
+    check cowDecode[bool](cowEncode(false)).get() == false
+    let badBool = cowDecode[bool](@[2'u8])
+    check badBool.isErr and badBool.error.kind == cowCodec
+
+    # 3. Regression (H1): empty Table/OrderedTable/HashSet/OrderedSet allocate 0 heap
+    #    buckets via `default(...)` (preventing 4-slot OOM amplification on 100k empty tables),
+    #    and small n > 0 matches Nim's `slotsNeeded(n) = nextPow2(n + n div 2 + 4)` budget.
+    type BigSlot = array[4096, byte]
+    var manyEmpty = newSeq[byte](4 + 20_000 * 4)
+    let cnt = 20_000'u32
+    manyEmpty[0] = byte(cnt and 0xFF'u32)
+    manyEmpty[1] = byte((cnt shr 8) and 0xFF'u32)
+    manyEmpty[2] = byte((cnt shr 16) and 0xFF'u32)
+    manyEmpty[3] = byte((cnt shr 24) and 0xFF'u32)
+    let decEmptyTbls = cowDecode[seq[Table[int, BigSlot]]](manyEmpty).get()
+    check decEmptyTbls.len == 20_000 and decEmptyTbls[0].len == 0
+    # Verify decoded empty table is still usable on insert (lazy init in Nim 2.x)
+    var tMut = decEmptyTbls[0]
+    tMut[1] = default(BigSlot)
+    check tMut.len == 1
+    # n = 5 allocates 16 slots (16 * (8+4096+16) = 65,920 bytes > 40,000 budget!) -> rejected!
+    var fiveTbl = initTable[int, BigSlot]()
+    for i in 0 ..< 5:
+      fiveTbl[i] = default(BigSlot)
+    let fiveBytes = cowEncode(fiveTbl)
+    let tightRes = cowDecode[Table[int, BigSlot]](fiveBytes, maxBytes = 40_000)
+    check tightRes.isErr and tightRes.error.kind == cowCodec
+
+    # 4. End-to-end Collection schema evolution + verifyCollection drift detection
+    let dir = getTempDir() / ("nim_cow_evolve_verify_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let vol = openVolume(dir = dir, deleteData = true).get()
+      defer: vol.close()
+      let c1 = openCollection[PlotV1](
+        vol, "plots",
+        indexes = @[indexDef[PlotV1]("by_valley", func(p: PlotV1): seq[string] = @[p.valley])],
+      ).get()
+      c1.put("p1", PlotV1(valley: "north", crop: "apples", legacyNote: "v1")).get()
+      c1.put("p2", PlotV1(valley: "south", crop: "oats", legacyNote: "v1")).get()
+      check c1.verifyCollection().get() == 2
+      discard vol.flush(sync = true).get()
+    block:
+      let vol = openVolume(dir = dir).get()
+      defer: vol.close()
+      let c2 = openCollection[PlotV2](
+        vol, "plots",
+        indexes = @[
+          indexDef[PlotV2]("by_valley", func(p: PlotV2): seq[string] = @[p.valley]),
+          indexDef[PlotV2]("by_crop", func(p: PlotV2): seq[string] = @[p.crop]),
+        ],
+        autoSyncIndexes = true,
+      ).get()
+      check c2.verifyCollection().get() == 2
+      let p1 = c2.get("p1").get()
+      check p1.valley == "north" and p1.crop == "apples" and p1.distanceKm == 0'u32
+      check c2.queryExact("by_crop", "apples").get().len == 1
+      # Plant an orphan secondary index entry -> verifyCollection detects cowCorrupt!
+      let idxKeys = vol.scanPrefix(encodeString("plots") & "i\x00").get()
+      check idxKeys.len > 0
+      let samplePrefix = idxKeys[0].key[0 ..< idxKeys[0].key.len - 2]
+      let orphanIdx = samplePrefix & "ghost_pk"
+      discard vol.put(orphanIdx, cowBytes("")).get()
+      let badOrphan = c2.verifyCollection()
+      check badOrphan.isErr and badOrphan.error.kind == cowCorrupt
+      discard vol.del(orphanIdx).get()
+      check c2.verifyCollection().get() == 2
+      # Delete a legitimate secondary index entry -> verifyCollection detects missing index entry!
+      discard vol.del(idxKeys[0].key).get()
+      let badMissing = c2.verifyCollection()
+      check badMissing.isErr and badMissing.error.kind == cowCorrupt
+
+    # Regression (verifyCollection extra catalog index): handle declaring a strict
+    # subset of live catalog indexes must fail verifyCollection with cowSchemaMismatch!
+    block:
+      let vol = openVolume(dir = dir, deleteData = true).get()
+      defer: vol.close()
+      let cFull = openCollection[PlotV2](
+        vol, "plots_sub",
+        indexes = @[
+          indexDef[PlotV2]("by_valley", func(p: PlotV2): seq[string] = @[p.valley]),
+          indexDef[PlotV2]("by_crop", func(p: PlotV2): seq[string] = @[p.crop]),
+        ],
+      ).get()
+      cFull.put("p1", PlotV2(valley: "north", crop: "apples")).get()
+      let cSubset = openCollection[PlotV2](
+        vol, "plots_sub",
+        indexes = @[
+          indexDef[PlotV2]("by_valley", func(p: PlotV2): seq[string] = @[p.valley]),
+        ],
+        autoSyncIndexes = false,
+      )
+      # Opening a strict subset is rejected upfront, and an existing handle whose
+      # catalog grew via another handle with autoSyncIndexes=true fails verifyCollection!
+      check cSubset.isErr and cSubset.error.kind == cowSchemaMismatch
+      let cOld = openCollection[PlotV1](
+        vol, "plots_grow",
+        indexes = @[indexDef[PlotV1]("by_valley", func(p: PlotV1): seq[string] = @[p.valley])],
+      ).get()
+      cOld.put("p1", PlotV1(valley: "north", crop: "apples")).get()
+      discard openCollection[PlotV2](
+        vol, "plots_grow",
+        indexes = @[
+          indexDef[PlotV2]("by_valley", func(p: PlotV2): seq[string] = @[p.valley]),
+          indexDef[PlotV2]("by_crop", func(p: PlotV2): seq[string] = @[p.crop]),
+        ],
+        autoSyncIndexes = true,
+      ).get()
+      check cOld.verifyCollection().error.kind == cowSchemaMismatch

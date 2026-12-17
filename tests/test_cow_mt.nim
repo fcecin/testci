@@ -148,6 +148,168 @@ when compileOption("threads"):
       discard vol.delRange().get()
       check vol.stats().liveBlocks == 0
       check vol.stats().liveBytes == 0'u64
+
+    test "non-blocking streaming CoW save() with concurrent writers, flushes, readers, and WAL tail compaction":
+      let dir = getTempDir() / ("nim_cow_mt_save_" & $getCurrentProcessId())
+      if dirExists(dir):
+        removeDir(dir)
+      defer:
+        if dirExists(dir):
+          removeDir(dir)
+
+      let vol = openVolume(dir = dir, verifyOnRead = true).get()
+      # Seed 220 keys of 4 KiB each (~880 KiB > 13 streaming 64 KiB buffers & 4 PinBatches)
+      # so unlocked CoW save() spans multiple batches and overlaps with concurrent writes/flushes!
+      for k in 0 ..< 220:
+        var buf = newSeq[byte](4096)
+        for j in 0 ..< buf.len:
+          buf[j] = byte((k + j) and 0xFF)
+        discard vol.put("seed/" & $k, buf).get()
+      discard vol.flush(sync = true).get()
+
+      type
+        SaveStressArg = object
+          vol: Volume
+          tid: int
+          stopFlag: ptr Atomic[bool]
+          savesDone: ptr Atomic[int]
+          writesDone: ptr Atomic[int]
+          errors: ptr Atomic[int]
+
+      proc mtWriterWorker(arg: SaveStressArg) {.thread.} =
+        for i in 0 ..< 60:
+          let key = "w" & $arg.tid & "/" & $i
+          let val = "payload-" & $arg.tid & "-" & $i
+          let pr = arg.vol.put(key, val)
+          if pr.isErr:
+            discard arg.errors[].fetchAdd(1, moRelaxed)
+            return
+          if i mod 3 == 0:
+            let fr = arg.vol.flush(sync = false)
+            if fr.isErr:
+              discard arg.errors[].fetchAdd(1, moRelaxed)
+              return
+          discard arg.writesDone[].fetchAdd(1, moRelaxed)
+        # Final durable flush for this writer thread's keys
+        if arg.vol.flush(sync = true).isErr:
+          discard arg.errors[].fetchAdd(1, moRelaxed)
+
+      proc mtSaverWorker(arg: SaveStressArg) {.thread.} =
+        while not arg.stopFlag[].load(moAcquire):
+          let sr = arg.vol.save()
+          if sr.isErr:
+            discard arg.errors[].fetchAdd(1, moRelaxed)
+            return
+          discard arg.savesDone[].fetchAdd(1, moRelaxed)
+
+      proc mtReaderWorker(arg: SaveStressArg) {.thread.} =
+        var idx = 0
+        while not arg.stopFlag[].load(moAcquire):
+          let k = "seed/" & $(idx mod 220)
+          let r = arg.vol.readBytes(k)
+          if r.isErr or r.value.len != 4096 or r.value[0] != byte((idx mod 220) and 0xFF):
+            discard arg.errors[].fetchAdd(1, moRelaxed)
+            return
+          inc idx
+
+      var stopFlag: Atomic[bool]
+      var savesDone: Atomic[int]
+      var writesDone: Atomic[int]
+      var errors: Atomic[int]
+      stopFlag.store(false, moRelaxed)
+
+      var w1, w2, saver, r1: Thread[SaveStressArg]
+      createThread(saver, mtSaverWorker, SaveStressArg(
+        vol: vol, tid: 0, stopFlag: addr stopFlag, savesDone: addr savesDone,
+        writesDone: addr writesDone, errors: addr errors,
+      ))
+      createThread(r1, mtReaderWorker, SaveStressArg(
+        vol: vol, tid: 0, stopFlag: addr stopFlag, savesDone: addr savesDone,
+        writesDone: addr writesDone, errors: addr errors,
+      ))
+      createThread(w1, mtWriterWorker, SaveStressArg(
+        vol: vol, tid: 1, stopFlag: addr stopFlag, savesDone: addr savesDone,
+        writesDone: addr writesDone, errors: addr errors,
+      ))
+      createThread(w2, mtWriterWorker, SaveStressArg(
+        vol: vol, tid: 2, stopFlag: addr stopFlag, savesDone: addr savesDone,
+        writesDone: addr writesDone, errors: addr errors,
+      ))
+      joinThread(w1)
+      joinThread(w2)
+      stopFlag.store(true, moRelease)
+      joinThread(saver)
+      joinThread(r1)
+
+      check errors.load(moAcquire) == 0
+      check writesDone.load(moAcquire) == 120
+      check savesDone.load(moAcquire) >= 1
+      # Ensure any trailing buffered writes are flushed, then close & reopen via streaming recovery!
+      discard vol.flush(sync = true).get()
+      vol.close()
+
+      let vol2 = openVolume(dir = dir, verifyOnRead = true).get()
+      defer: vol2.close()
+      check vol2.stats().liveKeys == 220 + 120
+      for k in 0 ..< 220:
+        let got = vol2.readBytes("seed/" & $k).get()
+        check got.len == 4096 and got[0] == byte(k and 0xFF)
+      for tid in 1 .. 2:
+        for i in 0 ..< 60:
+          check vol2.readString("w" & $tid & "/" & $i).get() == "payload-" & $tid & "-" & $i
+
+    test "4-thread concurrent serializable OCC transact() bank transfers conserve exact total":
+      let vol = openVolume().get()
+      defer: vol.close()
+      const NumAccts = 4
+      const InitBal = 1000'i64
+      for a in 0 ..< NumAccts:
+        discard vol.putVal(uint64(a), InitBal).get()
+
+      type
+        TxWorkerArg = object
+          vol: Volume
+          tid: int
+          errors: ptr Atomic[int]
+
+      proc txTransferWorker(arg: TxWorkerArg) {.thread.} =
+        var state = uint64(arg.tid + 1) * 0x9E3779B97F4A7C15'u64
+        for step in 0 ..< 80:
+          state = state xor (state shl 13)
+          state = state xor (state shr 7)
+          state = state xor (state shl 17)
+          let src = state mod uint64(NumAccts)
+          let dst = (src + 1'u64 + ((state shr 8) mod uint64(NumAccts - 1))) mod uint64(NumAccts)
+          let amt = int64(1 + (step mod 7))
+          let tr = arg.vol.transact(
+            proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+              let sRes = readVal[int64](tx, src)
+              if sRes.isErr: return err(sRes.error)
+              let dRes = readVal[int64](tx, dst)
+              if dRes.isErr: return err(dRes.error)
+              tx.putVal(src, sRes.value - amt)
+              tx.putVal(dst, dRes.value + amt)
+              ok(),
+            maxRetries = 256,
+          )
+          if tr.isErr:
+            discard arg.errors[].fetchAdd(1, moRelaxed)
+            return
+
+      var errs: Atomic[int]
+      errs.store(0, moRelaxed)
+      var workers: array[4, Thread[TxWorkerArg]]
+      for t in 0 ..< workers.len:
+        createThread(workers[t], txTransferWorker, TxWorkerArg(vol: vol, tid: t, errors: addr errs))
+      for t in 0 ..< workers.len:
+        joinThread(workers[t])
+
+      check errs.load(moAcquire) == 0
+      var total = 0'i64
+      for a in 0 ..< NumAccts:
+        total += readVal[int64](vol, uint64(a)).get()
+      check total == int64(NumAccts) * InitBal
+      check vol.stats().liveSnapshots == 0
 else:
   suite "nim-cow multi-threaded zero-copy concurrency":
     test "skipped when compiled with --threads:off":

@@ -21,10 +21,17 @@
 ## * Note on `Table`/`HashSet` wire bytes: Nim's unordered hash tables iterate
 ##   in bucket order, so two equal `Table`/`HashSet` values may encode to
 ##   different byte orders (`OrderedTable`/`OrderedSet` preserve insertion order).
-## * Schema evolution note: `cow/codec` writes positional fields with no field
-##   tags or schema header. If you add, remove, or reorder fields on a persisted
-##   record type, either wrap it in a versioned custom `encode`/`decode` pair or
-##   migrate records under a new collection namespace.
+## * Self-describing named-field object format: plain `object` values encode
+##   with a 2-byte header (`0xC0, 0x01`), field count, and per-field
+##   `[nameLen][name][byteLen][encodedValue]` entries. Adding fields with valid
+##   zero defaults, removing fields, or reordering fields on a persisted record
+##   type decodes automatically without rewriting existing records (missing
+##   fields whose type has no valid zero default, such as `range[1..10]` or
+##   holey enums without `0`, are rejected with `cowCodec`). Unknown fields are
+##   skipped in O(1) by length prefix, duplicate wire field names are rejected,
+##   and `cowInspectObject` inspects raw field names and byte slices without the
+##   original Nim type definition. Changing a field's type or renaming a field
+##   still requires a versioned custom codec or collection migration.
 
 {.push raises: [].}
 
@@ -364,7 +371,43 @@ proc codecTypeInfoV2[T](x: T): pointer {.magic: "GetTypeInfoV2", noSideEffect.}
 
 proc initCodecVal[T](): T {.inline, gcsafe.} =
   when T is range:
-    low(T)
+    when T is bool:
+      when false >= bool(low(T)) and false <= bool(high(T)):
+        T(false)
+      else:
+        low(T)
+    elif T is char:
+      when '\0' >= low(T) and '\0' <= high(T):
+        T('\0')
+      else:
+        low(T)
+    elif T is SomeSignedInt:
+      when 0'i64 >= int64(low(T)) and 0'i64 <= int64(high(T)):
+        T(0)
+      else:
+        low(T)
+    elif T is SomeUnsignedInt:
+      when 0'u64 >= uint64(low(T)) and 0'u64 <= uint64(high(T)):
+        T(0)
+      else:
+        low(T)
+    elif T is float32:
+      when 0.0'f32 >= float32(low(T)) and 0.0'f32 <= float32(high(T)):
+        T(0.0'f32)
+      else:
+        low(T)
+    elif T is float64:
+      when 0.0'f64 >= float64(low(T)) and 0.0'f64 <= float64(high(T)):
+        T(0.0'f64)
+      else:
+        low(T)
+    elif T is enum:
+      when ord(low(T)) <= 0 and ord(high(T)) >= 0:
+        T(0)
+      else:
+        low(T)
+    else:
+      low(T)
   elif T is Opt:
     optNoneOf(T)
   elif T is Option:
@@ -500,10 +543,143 @@ proc minWireBytes[T](): int {.compileTime.} =
     arrayMinWire(T)
   elif T is distinct:
     minWireBytes[codecDistinctBaseType(T)]()
-  elif T is object or T is tuple:
+  elif T is object:
+    4 # Self-describing object header: `[0xC0, 0x01, u16 fieldCount]`
+  elif T is tuple:
     sumObjectMinWire(T)
   else:
     1
+
+const
+  CodecObjMagic = 0xC0'u8
+  CodecObjVersion = 0x01'u8
+
+macro countObjectFields(T: typedesc): int =
+  ## Counts all declared and inherited fields of an object type `T`.
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2:
+    impl = getTypeImpl(impl[1])
+  while impl.kind in {nnkSym, nnkDistinctTy}:
+    impl = getTypeImpl(impl)
+  proc countFields(n: NimNode): int =
+    if n.isNil: return 0
+    case n.kind
+    of nnkIdentDefs:
+      if n.len >= 2: return n.len - 2
+    of nnkOfInherit:
+      if n.len >= 1:
+        var bImpl = getTypeImpl(n[0])
+        while bImpl.kind in {nnkSym, nnkDistinctTy}:
+          bImpl = getTypeImpl(bImpl)
+        return countFields(bImpl)
+    else:
+      for ch in n:
+        result += countFields(ch)
+  newLit(countFields(impl))
+
+macro enumHasZeroOrd(T: typedesc): bool =
+  ## Compile-time check whether enum `T` (regular or holey) has a member with ordinal 0.
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2:
+    impl = getTypeImpl(impl[1])
+  while impl.kind in {nnkSym, nnkDistinctTy}:
+    impl = getTypeImpl(impl)
+  var curOrd = 0'i64
+  var foundZero = false
+  if impl.kind == nnkEnumTy:
+    for i in 1 ..< impl.len:
+      let ch = impl[i]
+      if ch.kind == nnkEnumFieldDef and ch.len >= 2:
+        let valNode = ch[1]
+        if valNode.kind in nnkIntLit .. nnkUInt64Lit:
+          curOrd = valNode.intVal
+        elif valNode.kind == nnkPrefix and valNode.len == 2 and $valNode[0] == "-" and
+            valNode[1].kind in nnkIntLit .. nnkUInt64Lit:
+          curOrd = -valNode[1].intVal
+        elif valNode.kind == nnkTupleConstr and valNode.len >= 1 and
+            valNode[0].kind in nnkIntLit .. nnkUInt64Lit:
+          curOrd = valNode[0].intVal
+      if curOrd == 0'i64:
+        foundZero = true
+        break
+      inc curOrd
+  newLit(foundZero)
+
+proc hasValidZeroDefault[T](): bool {.compileTime.}
+
+macro allObjectFieldsHaveZeroDefault(T: typedesc): bool =
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2:
+    impl = getTypeImpl(impl[1])
+  while impl.kind in {nnkSym, nnkDistinctTy}:
+    impl = getTypeImpl(impl)
+  proc collectFieldTypes(n: NimNode, outTypes: var seq[NimNode]) =
+    if n.isNil: return
+    case n.kind
+    of nnkIdentDefs:
+      if n.len >= 2:
+        let fType = sanitizeCodecTypeNode(n[^2])
+        for i in 0 ..< n.len - 2:
+          outTypes.add(fType)
+    of nnkTupleConstr:
+      for ch in n:
+        outTypes.add(sanitizeCodecTypeNode(ch))
+    of nnkOfInherit:
+      if n.len >= 1:
+        var bImpl = getTypeImpl(n[0])
+        while bImpl.kind in {nnkSym, nnkDistinctTy}:
+          bImpl = getTypeImpl(bImpl)
+        collectFieldTypes(bImpl, outTypes)
+    else:
+      for ch in n:
+        collectFieldTypes(ch, outTypes)
+  var fTypes: seq[NimNode]
+  collectFieldTypes(impl, fTypes)
+  result = newLit(true)
+  for ft in fTypes:
+    result = infix(result, "and", newCall(nnkBracketExpr.newTree(bindSym"hasValidZeroDefault", ft)))
+
+proc arrayHasValidZeroDefault[I, E](_: typedesc[array[I, E]]): bool {.compileTime.} =
+  when len(array[I, E]) == 0:
+    true
+  else:
+    hasValidZeroDefault[E]()
+
+proc hasValidZeroDefault[T](): bool {.compileTime.} =
+  ## Returns true when Nim's zero-initialized default value of `T` is a valid
+  ## value of `T` (so a newly-added field absent from older wire payloads can
+  ## safely default without violating subrange or holey-enum invariants).
+  when T is bool:
+    false >= bool(low(T)) and false <= bool(high(T))
+  elif T is char:
+    '\0' >= low(T) and '\0' <= high(T)
+  elif T is SomeSignedInt:
+    0'i64 >= int64(low(T)) and 0'i64 <= int64(high(T))
+  elif T is SomeUnsignedInt:
+    0'u64 >= uint64(low(T)) and 0'u64 <= uint64(high(T))
+  elif T is float32:
+    when T is range:
+      0.0'f32 >= float32(low(T)) and 0.0'f32 <= float32(high(T))
+    else:
+      true
+  elif T is float64:
+    when T is range:
+      0.0'f64 >= float64(low(T)) and 0.0'f64 <= float64(high(T))
+    else:
+      true
+  elif T is enum:
+    enumHasZeroOrd(T)
+  elif T is string or T is seq or T is set or T is Option or T is Opt or
+      T is Table or T is OrderedTable or T is HashSet or T is OrderedSet:
+    true
+  elif T is array:
+    arrayHasValidZeroDefault(T)
+  elif T is distinct:
+    hasValidZeroDefault[codecDistinctBaseType(T)]()
+  elif T is object or T is tuple:
+    allObjectFieldsHaveZeroDefault(T)
+  else:
+    false
 
 proc containsNan[T](val: T): bool {.gcsafe, raises: [].} =
   ## Recursively checks whether `val` contains any IEEE-754 `NaN` float (catching
@@ -552,12 +728,12 @@ proc nextPow2U64(n: uint64): uint64 {.inline.} =
 
 proc hashTableBudgetBytes(n: uint64, slotBytes: uint64): uint64 {.inline.} =
   ## Realistic memory footprint of Nim's open-addressed `Table`/`HashSet`
-  ## (bucket array sized to `nextPow2(n * 3 / 2)` times `slotBytes`).
+  ## (matching Nim stdlib `slotsNeeded(n) = nextPowerOfTwo(n + n div 2 + 4)`).
   if n == 0'u64:
     return 0'u64
   if n > high(uint64) div 4'u64:
     return high(uint64)
-  let cap = nextPow2U64((n * 3'u64) div 2'u64 + 1'u64)
+  let cap = nextPow2U64(n + (n shr 1) + 4'u64)
   if cap > high(uint64) div slotBytes:
     return high(uint64)
   cap * slotBytes
@@ -799,9 +975,43 @@ proc encodeIntoResultImpl[T](
     when objErr.len > 0:
       {.error: objErr.}
     else:
-      for f in fields(val):
+      var fCount = 0
+      for _, _ in fieldPairs(val):
+        inc fCount
+      if fCount > int(high(uint16)):
+        return err(cowErr(cowCodec, "codec: object field count exceeds uint16"))
+      if enforceBudget and fCount > 32:
+        let cr = chargeBudget(budget, hashTableBudgetBytes(uint64(fCount), 32'u64))
+        if cr.isErr: return err(cr.error)
+      dst.add(CodecObjMagic)
+      dst.add(CodecObjVersion)
+      dst.putLE16(uint16(fCount))
+      for fname, f in fieldPairs(val):
+        let fn = fname
+        if fn.len > int(high(uint16)):
+          return err(cowErr(cowCodec, "codec: object field name exceeds uint16"))
+        if enforceBudget and fCount > 32:
+          let crName = chargeBudget(budget, uint64(fn.len) + 16'u64)
+          if crName.isErr: return err(crName.error)
+        dst.putLE16(uint16(fn.len))
+        if fn.len > 0:
+          let oldLen = dst.len
+          dst.setLen(oldLen + fn.len)
+          for i in 0 ..< fn.len:
+            dst[oldLen + i] = byte(fn[i])
+        let lenOff = dst.len
+        dst.putLE32(0'u32)
+        let valStart = dst.len
         let r = encodeIntoResultImpl(dst, f, depth + 1, budget, enforceBudget)
         if r.isErr: return err(r.error)
+        let valLen64 = uint64(dst.len - valStart)
+        if valLen64 > uint64(high(uint32)):
+          return err(cowErr(cowCodec, "codec: object field payload exceeds uint32"))
+        let vLen = uint32(valLen64)
+        dst[lenOff] = byte(vLen and 0xFF'u32)
+        dst[lenOff + 1] = byte((vLen shr 8) and 0xFF'u32)
+        dst[lenOff + 2] = byte((vLen shr 16) and 0xFF'u32)
+        dst[lenOff + 3] = byte((vLen shr 24) and 0xFF'u32)
       ok()
   elif T is tuple:
     for f in fields(val):
@@ -850,12 +1060,12 @@ proc decodeFromImpl[T](
     return err(cowErr(cowCodec, "codec: maximum nesting depth exceeded"))
   when T is bool:
     let b = getU8(src, pos).valueOr: return err(error)
-    if b == 0'u8:
-      val = false
-    elif b == 1'u8:
-      val = true
-    else:
+    if b > 1'u8:
       return err(cowErr(cowCodec, "codec: invalid bool byte"))
+    let v = (b == 1'u8)
+    if v < bool(low(T)) or v > bool(high(T)):
+      return err(cowErr(cowCodec, "codec: bool value out of range"))
+    val = T(v)
     ok()
   elif T is char:
     let b = getU8(src, pos).valueOr: return err(error)
@@ -1099,10 +1309,91 @@ proc decodeFromImpl[T](
     when objErr.len > 0:
       {.error: objErr.}
     else:
-      for f in fields(val):
-        let r = decodeFromImpl(src, pos, f, depth + 1, budget)
-        if r.isErr:
-          return err(r.error)
+      let magic = getU8(src, pos).valueOr: return err(error)
+      let ver = getU8(src, pos).valueOr: return err(error)
+      if magic != CodecObjMagic or ver != CodecObjVersion:
+        return err(cowErr(cowCodec, "codec: invalid self-describing object header"))
+      let wireCountU = getLE16(src, pos).valueOr: return err(error)
+      let wireCount = int(wireCountU)
+      if uint64(wireCount) * 6'u64 > uint64(src.len - pos):
+        return err(cowErr(cowCodec, "codec: truncated object field list"))
+      let useLargeSet = wireCount > 32
+      if useLargeSet:
+        let cr = chargeBudget(budget, hashTableBudgetBytes(uint64(wireCount), 32'u64))
+        if cr.isErr: return err(cr.error)
+      const numTargetFields = countObjectFields(T)
+      when numTargetFields > 0:
+        var seenTarget: array[numTargetFields, bool]
+      var seenSmall: array[32, (int, int)]
+      var seenSmallLen = 0
+      var seenLarge = default(HashSet[string])
+      for _ in 0 ..< wireCount:
+        let nameLenU = getLE16(src, pos).valueOr: return err(error)
+        let nameLen = int(nameLenU)
+        if nameLen > src.len - pos:
+          return err(cowErr(cowCodec, "codec: truncated object field name"))
+        let nameStart = pos
+        pos += nameLen
+        let valLenU = getLE32(src, pos).valueOr: return err(error)
+        if uint64(valLenU) > uint64(src.len - pos):
+          return err(cowErr(cowCodec, "codec: truncated object field value"))
+        let valLen = int(valLenU)
+        let valStart = pos
+        let valEnd = pos + valLen
+        # Reject duplicate field names on the wire.
+        if useLargeSet:
+          let crName = chargeBudget(budget, uint64(nameLen) + 16'u64)
+          if crName.isErr:
+            return err(crName.error)
+          var nm = newString(nameLen)
+          if nameLen > 0:
+            copyMem(addr nm[0], unsafeAddr src[nameStart], nameLen)
+          if nm in seenLarge:
+            return err(cowErr(cowCodec, "codec: duplicate object field `" & nm & "`"))
+          seenLarge.incl(nm)
+        else:
+          for si in 0 ..< seenSmallLen:
+            let prev = seenSmall[si]
+            if prev[1] == nameLen and
+                (nameLen == 0 or equalMem(unsafeAddr src[prev[0]], unsafeAddr src[nameStart], nameLen)):
+              return err(cowErr(cowCodec, "codec: duplicate object field"))
+          seenSmall[seenSmallLen] = (nameStart, nameLen)
+          inc seenSmallLen
+        when numTargetFields > 0:
+          var fIdx = 0
+          for fname, f in fieldPairs(val):
+            var nameEq = fname.len == nameLen
+            if nameEq:
+              for ci in 0 ..< nameLen:
+                if src[nameStart + ci] != byte(fname[ci]):
+                  nameEq = false
+                  break
+            if nameEq:
+              seenTarget[fIdx] = true
+              var subPos = 0
+              let r =
+                if valLen > 0:
+                  decodeFromImpl(src.toOpenArray(valStart, valEnd - 1), subPos, f, depth + 1, budget)
+                else:
+                  decodeFromImpl(default(array[0, byte]).toOpenArray(0, -1), subPos, f, depth + 1, budget)
+              if r.isErr:
+                return err(r.error)
+              if subPos != valLen:
+                return err(cowErr(cowCodec, "codec: trailing unread bytes in field `" & fname & "`"))
+              break
+            inc fIdx
+        pos = valEnd
+      when numTargetFields > 0:
+        var fIdx = 0
+        for fname, f in fieldPairs(val):
+          if not seenTarget[fIdx]:
+            when not hasValidZeroDefault[typeof(f)]():
+              return err(
+                cowErr(cowCodec, "codec: missing required field `" & fname & "` (no valid default)")
+              )
+            else:
+              f = initCodecVal[typeof(f)]()
+          inc fIdx
       ok()
   elif T is tuple:
     for f in fields(val):
@@ -1130,10 +1421,12 @@ proc decodeTableHelper[K, V](
   if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
     return err(cowErr(cowCodec, "codec: table length exceeds memory budget"))
   let n = int(nU32)
-  if n > 0:
-    let cr = chargeBudget(budget, charge)
-    if cr.isErr:
-      return err(cr.error)
+  if n == 0:
+    val = default(Table[K, V])
+    return ok()
+  let cr = chargeBudget(budget, charge)
+  if cr.isErr:
+    return err(cr.error)
   val = initTable[K, V](n)
   for _ in 0 ..< n:
     var k = initCodecVal[K]()
@@ -1168,10 +1461,12 @@ proc decodeOrderedTableHelper[K, V](
   if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
     return err(cowErr(cowCodec, "codec: table length exceeds memory budget"))
   let n = int(nU32)
-  if n > 0:
-    let cr = chargeBudget(budget, charge)
-    if cr.isErr:
-      return err(cr.error)
+  if n == 0:
+    val = default(OrderedTable[K, V])
+    return ok()
+  let cr = chargeBudget(budget, charge)
+  if cr.isErr:
+    return err(cr.error)
   val = initOrderedTable[K, V](n)
   for _ in 0 ..< n:
     var k = initCodecVal[K]()
@@ -1206,10 +1501,12 @@ proc decodeHashSetHelper[A](
   if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
     return err(cowErr(cowCodec, "codec: hashset length exceeds memory budget"))
   let n = int(nU32)
-  if n > 0:
-    let cr = chargeBudget(budget, charge)
-    if cr.isErr:
-      return err(cr.error)
+  if n == 0:
+    val = default(HashSet[A])
+    return ok()
+  let cr = chargeBudget(budget, charge)
+  if cr.isErr:
+    return err(cr.error)
   val = initHashSet[A](n)
   for _ in 0 ..< n:
     var elem = initCodecVal[A]()
@@ -1240,10 +1537,12 @@ proc decodeOrderedSetHelper[A](
   if uint64(nU32) > uint64(high(int)) or charge > uint64(budget):
     return err(cowErr(cowCodec, "codec: hashset length exceeds memory budget"))
   let n = int(nU32)
-  if n > 0:
-    let cr = chargeBudget(budget, charge)
-    if cr.isErr:
-      return err(cr.error)
+  if n == 0:
+    val = default(OrderedSet[A])
+    return ok()
+  let cr = chargeBudget(budget, charge)
+  if cr.isErr:
+    return err(cr.error)
   val = initOrderedSet[A](n)
   for _ in 0 ..< n:
     var elem = initCodecVal[A]()
@@ -1335,3 +1634,63 @@ proc cowDecode*[T](data: openArray[byte]): Result[T, CowError] {.gcsafe, raises:
   ## Decodes a share-nothing Nim value `T` from bytes produced by `cowEncode`
   ## under `DefaultMaxCodecBytes`.
   cowDecode[T](data, DefaultMaxCodecBytes)
+
+type
+  CowFieldRaw* = object
+    ## Schema-free inspected field entry returned by `cowInspectObject`.
+    name*: string
+    raw*: seq[byte]
+
+proc cowInspectObject*(
+    data: openArray[byte], maxBytes = DefaultMaxCodecBytes
+): Result[seq[CowFieldRaw], CowError] {.gcsafe, raises: [].} =
+  ## Inspects a self-describing object payload produced by `cowEncode` without
+  ## needing the original Nim `object` type definition, returning each field's
+  ## name and raw encoded value bytes.
+  var pos = 0
+  let magic = getU8(data, pos).valueOr: return err(error)
+  let ver = getU8(data, pos).valueOr: return err(error)
+  if magic != CodecObjMagic or ver != CodecObjVersion:
+    return err(cowErr(cowCodec, "codec: invalid self-describing object header"))
+  let wireCountU = getLE16(data, pos).valueOr: return err(error)
+  let wireCount = int(wireCountU)
+  if uint64(wireCount) * 6'u64 > uint64(data.len - pos):
+    return err(cowErr(cowCodec, "codec: truncated object field list"))
+  var budget = max(0, maxBytes)
+  if wireCount > 0:
+    let crOut = chargeBudget(
+      budget,
+      uint64(wireCount) * uint64(sizeof(CowFieldRaw)) +
+        hashTableBudgetBytes(uint64(wireCount), 32'u64),
+    )
+    if crOut.isErr: return err(crOut.error)
+  var seen = default(HashSet[string])
+  var fieldsOut = newSeqOfCap[CowFieldRaw](wireCount)
+  for _ in 0 ..< wireCount:
+    let nameLenU = getLE16(data, pos).valueOr: return err(error)
+    let nameLen = int(nameLenU)
+    if nameLen > data.len - pos:
+      return err(cowErr(cowCodec, "codec: truncated object field name"))
+    let crName = chargeBudget(budget, uint64(nameLen) + 16'u64)
+    if crName.isErr: return err(crName.error)
+    var nm = newString(nameLen)
+    if nameLen > 0:
+      copyMem(addr nm[0], unsafeAddr data[pos], nameLen)
+    pos += nameLen
+    let valLenU = getLE32(data, pos).valueOr: return err(error)
+    if uint64(valLenU) > uint64(data.len - pos):
+      return err(cowErr(cowCodec, "codec: truncated object field value"))
+    let valLen = int(valLenU)
+    let crVal = chargeBudget(budget, uint64(valLen))
+    if crVal.isErr: return err(crVal.error)
+    if nm in seen:
+      return err(cowErr(cowCodec, "codec: duplicate object field `" & nm & "`"))
+    seen.incl(nm)
+    var rawVal = newSeq[byte](valLen)
+    if valLen > 0:
+      copyMem(addr rawVal[0], unsafeAddr data[pos], valLen)
+    pos += valLen
+    fieldsOut.add(CowFieldRaw(name: nm, raw: rawVal))
+  if pos != data.len:
+    return err(cowErr(cowCodec, "codec: trailing unread bytes (" & $(data.len - pos) & ")"))
+  ok(fieldsOut)

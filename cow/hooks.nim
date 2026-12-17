@@ -608,7 +608,12 @@ proc add*(
     let hadAttachFn = not slot.hooks.onAttach.isNil
     if hadAttachFn:
       discard slot.calls.fetchAdd(1'u64, moRelaxed)
-      let ar = slot.hooks.onAttach(slot.hooks.ctx, vol)
+      enterExternalHookScope(vol)
+      let ar =
+        try:
+          slot.hooks.onAttach(slot.hooks.ctx, vol)
+        finally:
+          leaveExternalHookScope(vol)
       if ar.isErr:
         recordVolSlotError(slot, ar.error)
         if not raw.onError.isNil:
@@ -628,7 +633,12 @@ proc add*(
       if hadAttachFn and not slot.closeOnce.exchange(true, moAcquireRelease) and
           not slot.hooks.onClose.isNil:
         discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        let cr = slot.hooks.onClose(slot.hooks.ctx, vol)
+        enterExternalHookScope(vol)
+        let cr =
+          try:
+            slot.hooks.onClose(slot.hooks.ctx, vol)
+          finally:
+            leaveExternalHookScope(vol)
         if cr.isErr and not raw.onError.isNil:
           raw.onError(
             raw.errorCtx, vol, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error
@@ -650,6 +660,7 @@ proc detach*(m: VolumeMux, id: HookId): Result[bool, CowError] =
   retainVolMuxState(raw)
   defer:
     releaseVolMuxState(raw)
+  var tempSlot: VolumeMuxSlot = nil
   var slot: VolumeMuxSlot = nil
   var vid = 0'u32
   var trackOp = false
@@ -658,17 +669,30 @@ proc detach*(m: VolumeMux, id: HookId): Result[bool, CowError] =
       return ok(false)
     for i in 0 ..< raw.slots.len:
       if raw.slots[i].id == id:
-        slot = raw.slots[i]
-        for j in i ..< raw.slots.len - 1:
-          raw.slots[j] = raw.slots[j + 1]
-        dec raw.slots.len
-        slot.detached.store(true, moRelease)
-        vid = raw.volId
-        if raw.attached:
-          inc raw.inFlightOps
-          trackOp = true
-        waitVolSlotDrainLocked(raw, slot)
+        tempSlot = raw.slots[i]
         break
+    if tempSlot.isNil:
+      return ok(false)
+    # Mark detached and drain active callbacks BEFORE removing from raw.slots or
+    # incrementing inFlightOps, preventing AB-BA deadlock if a callback calls v.close().
+    tempSlot.detached.store(true, moRelease)
+    retainVolSlot(tempSlot)
+    waitVolSlotDrainLocked(raw, tempSlot)
+    if not (raw.closing or raw.closed):
+      for i in 0 ..< raw.slots.len:
+        if raw.slots[i] == tempSlot:
+          slot = tempSlot
+          for j in i ..< raw.slots.len - 1:
+            raw.slots[j] = raw.slots[j + 1]
+          dec raw.slots.len
+          vid = raw.volId
+          if raw.attached:
+            inc raw.inFlightOps
+            trackOp = true
+          break
+  defer:
+    if not tempSlot.isNil:
+      releaseVolSlot(tempSlot)
   if slot.isNil:
     return ok(false)
 
@@ -691,7 +715,12 @@ proc detach*(m: VolumeMux, id: HookId): Result[bool, CowError] =
       if vRes.isOk:
         let vol = vRes.value
         discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        let cr = slot.hooks.onClose(slot.hooks.ctx, vol)
+        enterExternalHookScope(vol)
+        let cr =
+          try:
+            slot.hooks.onClose(slot.hooks.ctx, vol)
+          finally:
+            leaveExternalHookScope(vol)
         if cr.isErr:
           recordVolSlotError(slot, cr.error)
           if not raw.onError.isNil:
@@ -1325,7 +1354,12 @@ proc add*(
     let hadAttachFn = not slot.hooks.onAttach.isNil
     if hadAttachFn:
       discard slot.calls.fetchAdd(1'u64, moRelaxed)
-      let ar = slot.hooks.onAttach(slot.hooks.ctx, store)
+      enterExternalHookScope(store)
+      let ar =
+        try:
+          slot.hooks.onAttach(slot.hooks.ctx, store)
+        finally:
+          leaveExternalHookScope(store)
       if ar.isErr:
         recordSegSlotError(slot, ar.error)
         if not raw.onError.isNil:
@@ -1345,7 +1379,12 @@ proc add*(
       if hadAttachFn and not slot.closeOnce.exchange(true, moAcquireRelease) and
           not slot.hooks.onClose.isNil:
         discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        let cr = slot.hooks.onClose(slot.hooks.ctx, store)
+        enterExternalHookScope(store)
+        let cr =
+          try:
+            slot.hooks.onClose(slot.hooks.ctx, store)
+          finally:
+            leaveExternalHookScope(store)
         if cr.isErr and not raw.onError.isNil:
           raw.onError(
             raw.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error
@@ -1365,6 +1404,7 @@ proc detach*(m: SegmentMux, id: HookId): Result[bool, CowError] =
   retainSegMuxState(raw)
   defer:
     releaseSegMuxState(raw)
+  var tempSlot: SegmentMuxSlot = nil
   var slot: SegmentMuxSlot = nil
   var sid = 0'u32
   var trackOp = false
@@ -1373,17 +1413,30 @@ proc detach*(m: SegmentMux, id: HookId): Result[bool, CowError] =
       return ok(false)
     for i in 0 ..< raw.slots.len:
       if raw.slots[i].id == id:
-        slot = raw.slots[i]
-        for j in i ..< raw.slots.len - 1:
-          raw.slots[j] = raw.slots[j + 1]
-        dec raw.slots.len
-        slot.detached.store(true, moRelease)
-        sid = raw.storeId
-        if raw.attached:
-          inc raw.inFlightOps
-          trackOp = true
-        waitSegSlotDrainLocked(raw, slot)
+        tempSlot = raw.slots[i]
         break
+    if tempSlot.isNil:
+      return ok(false)
+    # Mark detached and drain active callbacks BEFORE removing from raw.slots or
+    # incrementing inFlightOps, preventing AB-BA deadlock if a callback calls s.close().
+    tempSlot.detached.store(true, moRelease)
+    retainSegSlot(tempSlot)
+    waitSegSlotDrainLocked(raw, tempSlot)
+    if not (raw.closing or raw.closed):
+      for i in 0 ..< raw.slots.len:
+        if raw.slots[i] == tempSlot:
+          slot = tempSlot
+          for j in i ..< raw.slots.len - 1:
+            raw.slots[j] = raw.slots[j + 1]
+          dec raw.slots.len
+          sid = raw.storeId
+          if raw.attached:
+            inc raw.inFlightOps
+            trackOp = true
+          break
+  defer:
+    if not tempSlot.isNil:
+      releaseSegSlot(tempSlot)
   if slot.isNil:
     return ok(false)
 
@@ -1406,7 +1459,12 @@ proc detach*(m: SegmentMux, id: HookId): Result[bool, CowError] =
       if sRes.isOk:
         let store = sRes.value
         discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        let cr = slot.hooks.onClose(slot.hooks.ctx, store)
+        enterExternalHookScope(store)
+        let cr =
+          try:
+            slot.hooks.onClose(slot.hooks.ctx, store)
+          finally:
+            leaveExternalHookScope(store)
         if cr.isErr:
           recordSegSlotError(slot, cr.error)
           if not raw.onError.isNil:
@@ -1543,8 +1601,10 @@ func writeThrough*(): VolumeHooks {.inline.} =
   ## Consistency note: `onWrite` hooks run *after* the mutation has committed to
   ## the live RAM B-tree; if `flush()` fails with `ENOSPC`/`EIO`, the mutation
   ## stays buffered in RAM + `pendingOps` until space is freed or `crash()`/reopen
-  ## discards it. For true atomic rollback of RAM on disk failure, use
-  ## `vol.commit(batch, flushNow = true)` or `col.put(..., flushNow = true)`.
+  ## discards it. For true atomic WAL-before-RAM on every write (preventing
+  ## post-error RAM divergence and multi-thread un-fsynced reads), open the
+  ## volume with `openVolume(dir = ..., syncOnWrite = true)` or use
+  ## `vol.commit(batch, flushNow = true)` / `col.put(..., flushNow = true)`.
   VolumeHooks(onWrite: wtSyncWrite, onClose: wtSyncClose)
 
 type

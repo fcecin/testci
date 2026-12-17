@@ -524,3 +524,123 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     check:
       timeMachine.readString(timeMachine.lookup("acct").get()).get() == "100"
       not timeMachine.exists("note")
+
+  test "first save heals deleted WAL, applySnapshot sync=false syncs dir on flush/closeChecked, empty commit honors flushNow/closed, and obsolete WAL corruption does not brick intact snapshot":
+    let baseDir = getTempDir() / ("nim_cow_durability_regressions_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      if dirExists(baseDir): removeDir(baseDir)
+
+    # 1. Regression (H4): after buffered flush + deleted wal.cow + another write,
+    #    the VERY FIRST save() must heal directly into snapshot.cow rather than
+    #    failing pre-flush and requiring a second save() call.
+    block:
+      let d1 = baseDir / "h4_heal"
+      let v = openVolume(d1, deleteData = true).get()
+      defer: v.close()
+      discard v.put("a", "1").get()
+      check v.flush(sync = false).get() == 1'u64
+      removeFile(d1 / "wal.cow")
+      check v.flush(sync = true).isErr
+      discard v.put("b", "2").get()
+      check v.save().get() == 2'u64
+      discard v.crash().get()
+      check:
+        v.readString("a").get() == "1"
+        v.readString("b").get() == "2"
+
+    # 2. Regression (H5): applySnapshot(..., sync = false) leaves walDirSynced=false
+    #    (and WAL truncation unsynced when wal.cow existed); a subsequent flush(sync=true)
+    #    or closeChecked(flushFirst=true) must sync directory/WAL and emit synced onFlush.
+    block:
+      let src = openVolume().get()
+      defer: src.close()
+      discard src.put("k", "v1").get()
+      discard src.save().get()
+      let snap1 = src.exportSnapshot().get()
+      discard src.put("k", "v2").get()
+      discard src.save().get()
+      let snap2 = src.exportSnapshot().get()
+
+      for useClose in [false, true]:
+        let d2 = baseDir / ("h5_" & $useClose)
+        var syncs = 0
+        let dst = openVolume(
+          d2,
+          deleteData = true,
+          hooks = VolumeHooks(ctx: addr syncs, onFlush: countSync),
+        ).get()
+        defer: dst.close()
+        discard dst.put("old", "x").get()
+        discard dst.flush(sync = true).get()
+        check syncs == 1
+        # Forward applySnapshot with sync=false
+        check dst.applySnapshot(snap2, sync = false).get() == 2'u64
+        if useClose:
+          dst.closeChecked(flushFirst = true).get()
+          check syncs == 2
+        else:
+          check dst.flush(sync = true).get() == 2'u64
+          check syncs == 2
+          # Rollback applySnapshot with sync=false -> next flush(sync=true) syncs dir
+          check dst.applySnapshot(snap1, allowRollback = true, sync = false).get() == 1'u64
+          check dst.flush(sync = true).get() == 1'u64
+          check syncs == 3
+          # Already synced now -> redundant flush(sync=true) emits no duplicate onFlush
+          check dst.flush(sync = true).get() == 1'u64
+          check syncs == 3
+
+    # 3. Regression (M1): Volume.commit on an empty WriteBatch must still reject a
+    #    closed volume with cowClosed and flush pending ops when flushNow = true.
+    block:
+      let d3 = baseDir / "m1_empty_commit"
+      let v = openVolume(d3, deleteData = true).get()
+      discard v.put("a", "1").get()
+      check v.stats().pendingOps == 1
+      var empty: WriteBatch
+      v.commit(empty, flushNow = true, sync = true).get()
+      check:
+        v.stats().pendingOps == 0
+        v.stats().durableFrameSeq == 1'u64
+      v.close()
+      let closedRes = v.commit(empty)
+      check closedRes.isErr and closedRes.error.kind == cowClosed
+
+    # 4. Regression: an obsolete bit-flip inside pre-snapshot WAL frames (<= snapSeq)
+    #    must NOT brick reopen when snapshot.cow is already intact at snapSeq and no
+    #    post-snapshot frames (> snapSeq) exist, while post-snapshot mid-WAL corruption
+    #    is still refused loudly with cowCorrupt.
+    block:
+      let d4 = baseDir / "obsolete_wal_corrupt"
+      var v = openVolume(d4, deleteData = true).get()
+      discard v.put("a", "1").get()
+      discard v.flush(sync = true).get() # seq 1
+      discard v.put("b", "2").get()
+      discard v.flush(sync = true).get() # seq 2
+      discard v.put("c", "3").get()
+      discard v.flush(sync = true).get() # seq 3
+      let oldWal = readFile(d4 / "wal.cow")
+      check v.save().get() == 3'u64
+      v.close()
+      # Restore obsolete wal.cow (frames 1..3) and flip a byte in frame 1's payload
+      var damagedOldWal = oldWal
+      damagedOldWal[30] = char(uint8(damagedOldWal[30]) xor 0xFF'u8)
+      writeFile(d4 / "wal.cow", damagedOldWal)
+      # Snapshot at seq 3 is intact and all WAL frames are <= 3 -> recovers cleanly!
+      let v2 = openVolume(d4).get()
+      check:
+        v2.readString("a").get() == "1"
+        v2.readString("b").get() == "2"
+        v2.readString("c").get() == "3"
+        v2.stats().walBytes == 0'i64
+      # Now add post-snapshot frames 4 and 5 and corrupt frame 4 -> MUST refuse!
+      discard v2.put("d", "4").get()
+      discard v2.flush(sync = true).get() # seq 4
+      discard v2.put("e", "5").get()
+      discard v2.flush(sync = true).get() # seq 5
+      v2.close()
+      var postWal = readFile(d4 / "wal.cow")
+      postWal[30] = char(uint8(postWal[30]) xor 0xFF'u8)
+      writeFile(d4 / "wal.cow", postWal)
+      let failOpen = openVolume(d4)
+      check failOpen.isErr and failOpen.error.kind == cowCorrupt

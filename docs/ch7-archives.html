@@ -350,7 +350,8 @@ withVolume(hot, "hybrid_hot", deleteData = true):
         Just as <code>vol.id()</code> and <code>volumeById</code> share a live <code>Volume</code> across OS
         threads (Chapter 5), every open <code>SegmentStore</code> has a <code>uint32</code> identifier returned by
         <code>segs.id()</code>. Worker threads resolve the store with <code>segmentStoreById(job.storeId).get()</code>
-        and issue concurrent <code>pread</code> calls on any <code>SegmentLoc</code> with zero heap copies.
+        and execute unlocked concurrent <code>pread</code> calls on any <code>SegmentLoc</code> without serializing
+        on the store lock.
       </p>
 
       <pre><code>import cow

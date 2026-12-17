@@ -216,6 +216,46 @@ withVolume(vol):
 
       <pre class="output"><code>stale update ok: false
 final eggs: 14</code></pre>
+
+      <h2 id="multi-key-optimistic-transactions">Multi-key optimistic transactions</h2>
+
+      <p>
+        <code>putIfVersion</code> guards a single key. When a move depends on reading two or more keys together —
+        such as checking both barn and market egg crates before transferring between them —
+        <code>vol.withTx(tx, flushNow = true)</code> opens an optimistic serializable MVCC transaction backed by
+        an O(1) snapshot.
+      </p>
+
+      <p>
+        Every key read through <code>tx["..."]</code> is recorded in the transaction's read-set; staged writes
+        stay private to <code>tx</code> until commit, when <code>nim-cow</code> atomically checks that none of
+        the read keys changed and applies the whole batch together. If another writer modified a read key in the
+        meantime, <code>withTx</code> automatically retries the block on a fresh snapshot.
+      </p>
+
+      <pre><code>import std/strutils
+import cow
+
+withVolume(vol):
+  vol["barn:eggs"] = "12"
+  vol["market:eggs"] = "4"
+
+  vol.withTx(tx, flushNow = true):
+    let barn = parseInt(tx["barn:eggs"])
+    let market = parseInt(tx["market:eggs"])
+    tx["barn:eggs"] = $(barn - 5)
+    tx["market:eggs"] = $(market + 5)
+
+  echo "barn: ", vol["barn:eggs"]
+  echo "market: ", vol["market:eggs"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_tx.nim</code> and run <code>nim c -r barn_tx.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>barn: 7
+market: 9</code></pre>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">

@@ -65,25 +65,23 @@ proc buildScopedStore(
     openCall.add(ea)
   for i in 0 ..< args.len - 1:
     openCall.add(args[i])
-  let closedOnErr = genSym(nskVar, "closedOnErr")
+  let curExcSym = bindSym("getCurrentException")
+  let prevExcSym = genSym(nskLet, "cowPrevExc")
+  let normalExitSym = genSym(nskVar, "cowNormalExit")
   quote do:
-    block:
+    if true:
       let `volIdent` = `unwrapSym`(`openCall`)
-      var `closedOnErr` = false
+      let `prevExcSym` = `curExcSym`()
+      var `normalExitSym` = false
       try:
-        try:
+        if true:
           `body`
-        except CatchableError:
-          `closedOnErr` = true
-          `closeSym`(`volIdent`)
-          raise
-        except Defect:
-          `closedOnErr` = true
-          `closeSym`(`volIdent`)
-          raise
+        `normalExitSym` = true
       finally:
-        if not `closedOnErr`:
+        if `normalExitSym` or (`prevExcSym`.isNil and `curExcSym`().isNil):
           `unwrapSym`(`closeCheckedSym`(`volIdent`))
+        else:
+          `closeSym`(`volIdent`)
 
 macro withVolume*(vol: untyped, args: varargs[untyped]): untyped =
   ## Opens a `Volume` bound to `vol`, runs the trailing block, and guarantees
@@ -151,7 +149,7 @@ macro withSnapshot*(vol: typed, snap: untyped, body: untyped): untyped =
   let relSym = bindSym("releaseSnapshot")
   let unwrapSym = bindSym("unwrapOrRaise")
   quote do:
-    block:
+    if true:
       let `vRef` = `vol`
       let `snap` = `unwrapSym`(`snapSym`(`vRef`))
       try:
@@ -174,7 +172,7 @@ macro withCursor*(vol: typed, cur: untyped, args: varargs[untyped]): untyped =
   for i in 0 ..< args.len - 1:
     callNode.add(args[i])
   quote do:
-    block:
+    if true:
       let `vRef` = `vol`
       let `cur` = `unwrapSym`(`callNode`)
       try:
@@ -199,7 +197,7 @@ macro withPrefixCursor*(
   for i in 0 ..< args.len - 1:
     callNode.add(args[i])
   quote do:
-    block:
+    if true:
       let `vRef` = `vol`
       let `cur` = `unwrapSym`(`callNode`)
       try:
@@ -224,12 +222,85 @@ macro withBatch*(vol: typed, batch: untyped, args: varargs[untyped]): untyped =
   for i in 0 ..< args.len - 1:
     callNode.add(args[i])
   quote do:
-    block:
+    if true:
       let `vRef` = `vol`
       var `batch`: `wbSym`
       if true:
         `body`
       `unwrapSym`(`callNode`)
+
+macro withTx*(vol: typed, tx: untyped, args: varargs[untyped]): untyped =
+  ## Runs the trailing block inside an optimistic serializable MVCC `VolumeTx`
+  ## bound to `tx`, automatically retrying up to `maxRetries` times (default 16)
+  ## on `cowVersionMismatch` conflicts.
+  ##
+  ## Optional keyword arguments before the body block:
+  ## * `maxRetries = 16`
+  ## * `flushNow = false`
+  ## * `sync = true`
+  ##
+  ## Exits cleanly without committing if the body raises an exception or exits
+  ## early (`return` / `break`). Because `withTx` expands to a retry loop, a
+  ## bare `break` aborts the transaction; use a labeled `break outer` to break
+  ## an enclosing loop.
+  if args.len < 1:
+    error("expected a body block", tx)
+  let body = args[^1]
+  let vRef = genSym(nskLet, "vRef")
+  let maxRetSym = genSym(nskLet, "maxRet")
+  let attemptSym = genSym(nskForVar, "txAttempt")
+  let committedSym = genSym(nskVar, "txCommitted")
+  let retrySym = genSym(nskVar, "txRetry")
+  let errVarSym = genSym(nskLet, "txErr")
+  let beginTxSym = bindSym("beginTx")
+  let commitSym = bindSym("commit")
+  let abortSym = bindSym("abort")
+  let unwrapSym = bindSym("unwrapOrRaise")
+  let raiseCowSym = bindSym("raiseCow")
+  let cowExcSym = bindSym("CowException")
+  let verMisSym = bindSym("cowVersionMismatch")
+  let invArgSym = bindSym("cowInvalidArg")
+  let cowErrSym = bindSym("cowErr")
+
+  var maxRetriesExpr = newLit(16)
+  var commitCall = newCall(commitSym, tx)
+  for i in 0 ..< args.len - 1:
+    let a = args[i]
+    if a.kind == nnkExprEqExpr and a[0].kind == nnkIdent and $a[0] == "maxRetries":
+      maxRetriesExpr = a[1]
+    else:
+      commitCall.add(a)
+
+  quote do:
+    if true:
+      let `vRef` = `vol`
+      let `maxRetSym` = `maxRetriesExpr`
+      if `maxRetSym` < 0:
+        `raiseCowSym`(`cowErrSym`(`invArgSym`, "negative maxRetries"))
+      for `attemptSym` in 0 .. `maxRetSym`:
+        let `tx` = `unwrapSym`(`beginTxSym`(`vRef`))
+        var `committedSym` = false
+        var `retrySym` = false
+        try:
+          try:
+            `body`
+            let `errVarSym` = `commitCall`
+            if `errVarSym`.isOk:
+              `committedSym` = true
+            elif `errVarSym`.error.kind == `verMisSym` and `attemptSym` < `maxRetSym`:
+              `retrySym` = true
+            else:
+              `raiseCowSym`(`errVarSym`.error)
+          except `cowExcSym` as e:
+            if e.err.kind == `verMisSym` and `attemptSym` < `maxRetSym`:
+              `retrySym` = true
+            else:
+              raise
+        finally:
+          if not `committedSym`:
+            `abortSym`(`tx`)
+        if not `retrySym`:
+          break
 
 # --- Volume map-like operators & durability helpers --------------------------
 
@@ -387,7 +458,69 @@ iterator prefix*(
   finally:
     cur.close()
 
-# --- Collection[T] map-like operators ----------------------------------------
+# --- VolumeTx map-like operators ---------------------------------------------
+
+proc `[]=`*(tx: VolumeTx, key: string, val: string) {.inline, gcsafe, raises: [].} =
+  ## Stages string `val` under `key` inside `tx`.
+  tx.put(key, val)
+
+proc `[]=`*(tx: VolumeTx, key: uint64, val: string) {.inline, gcsafe, raises: [].} =
+  ## Stages string `val` under big-endian `uint64` `key` inside `tx`.
+  tx.put(key, val)
+
+proc `[]=`*(tx: VolumeTx, key: string, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
+  ## Stages raw bytes `val` under `key` inside `tx`.
+  tx.put(key, val)
+
+proc `[]=`*(tx: VolumeTx, key: uint64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
+  ## Stages raw bytes `val` under big-endian `uint64` `key` inside `tx`.
+  tx.put(key, val)
+
+proc `[]`*(tx: VolumeTx, key: string): string {.gcsafe, raises: [CowException].} =
+  ## Reads `key` as a string inside `tx` (recording `key` in `tx`'s read-set).
+  let r = tx.readString(key)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
+proc `[]`*(tx: VolumeTx, key: uint64): string {.gcsafe, raises: [CowException].} =
+  ## Reads big-endian `uint64` `key` as a string inside `tx`.
+  let r = tx.readString(key)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
+proc getOrDefault*(
+    tx: VolumeTx, key: string, default = ""
+): string {.gcsafe, raises: [CowException].} =
+  ## Reads `key` inside `tx`, returning `default` if absent (`cowNotFound`).
+  let r = tx.readString(key)
+  if r.isErr:
+    if r.error.kind == cowNotFound:
+      return default
+    raiseCow(r.error)
+  r.value
+
+proc getOrDefault*(
+    tx: VolumeTx, key: uint64, default = ""
+): string {.gcsafe, raises: [CowException].} =
+  tx.getOrDefault(cowKey(key), default)
+
+proc contains*(tx: VolumeTx, key: string): bool {.gcsafe, raises: [CowException].} =
+  ## Returns `true` if `key` exists inside `tx` (recording `key` in read-set).
+  unwrapOrRaise(tx.exists(key))
+
+proc contains*(tx: VolumeTx, key: uint64): bool {.gcsafe, raises: [CowException].} =
+  unwrapOrRaise(tx.exists(key))
+
+proc delete*(tx: VolumeTx, key: string) {.inline, gcsafe, raises: [].} =
+  ## Stages deletion of `key` inside `tx`.
+  tx.del(key)
+
+proc delete*(tx: VolumeTx, key: uint64) {.inline, gcsafe, raises: [].} =
+  tx.del(key)
+
+# --- Collection[T] map-like operators & iterators ----------------------------
 
 proc `[]=`*[T](
     col: Collection[T], pk: string, val: T
@@ -406,15 +539,42 @@ proc `[]`*[T](col: Collection[T], pk: string): T {.gcsafe, raises: [CowException
     raiseCow(r.error)
   r.value
 
+proc getOrDefault*[T](
+    col: Collection[T], pk: string, default: T
+): T {.gcsafe, raises: [CowException].} =
+  ## Reads typed record `pk`, returning `default` if absent (`cowNotFound`).
+  ## Real errors (`cowBitRot`, `cowCodec`, `cowClosed`) still raise `CowException`.
+  let r = col.get(pk)
+  if r.isErr:
+    if r.error.kind == cowNotFound:
+      return default
+    raiseCow(r.error)
+  r.value
+
 proc contains*[T](col: Collection[T], pk: string): bool {.inline, gcsafe, raises: [].} =
   ## Returns `true` if primary key `pk` exists in `col` (`pk in col`).
   col.exists(pk)
+
+proc len*[T](col: Collection[T]): int {.gcsafe, raises: [CowException].} =
+  ## Returns the number of records in `col`.
+  unwrapOrRaise(col.count())
 
 proc delete*[T](col: Collection[T], pk: string) {.gcsafe, raises: [CowException].} =
   ## Deletes primary key `pk` and its secondary index entries (no-op if absent).
   let r = col.del(pk)
   if r.isErr:
     raiseCow(r.error)
+
+iterator pairs*[T](col: Collection[T]): tuple[key: string, val: T] {.raises: [CowException].} =
+  ## Streams `(pk, record)` pairs in `col` lazily in sorted primary-key order
+  ## over an O(1) MVCC snapshot cursor (releases cursor cleanly on `break`).
+  let cur = unwrapOrRaise(col.openPrimaryCursor())
+  defer:
+    cur.close()
+  while cur.valid():
+    let entry = unwrapOrRaise(col.readPrimaryCursorEntry(cur))
+    yield (entry.pk, entry.val)
+    discard cur.next()
 
 # --- SegmentStore convenience operators --------------------------------------
 

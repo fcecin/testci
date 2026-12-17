@@ -239,13 +239,18 @@ template `[]=`*[T](v: var CVec[T], idx: int, val: T) =
 
 const MaxTlsHookStack* = 64
 
+type
+  TlsHookEntry = object
+    raw: pointer
+    counted: bool
+
 var
-  gTlsHookPtrs {.threadvar.}: array[MaxTlsHookStack, pointer]
+  gTlsHookEntries {.threadvar.}: array[MaxTlsHookStack, TlsHookEntry]
   gTlsHookLen {.threadvar.}: int
 
-proc tlsPushHookRaw*(p: pointer) {.inline, gcsafe.} =
+proc tlsPushHookRaw*(p: pointer, counted = true) {.inline, gcsafe.} =
   if gTlsHookLen < MaxTlsHookStack:
-    gTlsHookPtrs[gTlsHookLen] = p
+    gTlsHookEntries[gTlsHookLen] = TlsHookEntry(raw: p, counted: counted)
   inc gTlsHookLen
 
 proc tlsPopHookRaw*() {.inline, gcsafe.} =
@@ -253,7 +258,17 @@ proc tlsPopHookRaw*() {.inline, gcsafe.} =
     dec gTlsHookLen
 
 proc tlsCountHookRaw*(p: pointer): int {.inline, gcsafe.} =
+  ## Counts only entries that hold an active hook/op reservation for `p`.
   let n = min(gTlsHookLen, MaxTlsHookStack)
   for i in 0 ..< n:
-    if gTlsHookPtrs[i] == p:
+    if gTlsHookEntries[i].raw == p and gTlsHookEntries[i].counted:
       inc result
+
+proc tlsInHookRaw*(p: pointer): bool {.inline, gcsafe.} =
+  ## Returns true if the current thread is inside ANY hook or external mux scope
+  ## for `p` (whether or not it holds an `activeHookCalls` reservation).
+  let n = min(gTlsHookLen, MaxTlsHookStack)
+  for i in 0 ..< n:
+    if gTlsHookEntries[i].raw == p:
+      return true
+  false

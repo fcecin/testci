@@ -235,10 +235,6 @@ proc stamp*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
   zm.segByteLen = s.segmentDataBytes(zm.segId)
   zm.segFingerprint = s.segmentFingerprint(zm.segId)
 
-proc stampByteLen*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
-  ## Alias for `stamp(zm, s)`: records both `.dat` byte size and content fingerprint.
-  zm.stamp(s)
-
 proc observeInt*(zm: var SegmentZoneMap, v: int64) {.inline.} =
   ## Updates `zm`'s `[minInt, maxInt]` range to include `v`.
   if not zm.hasIntRange:
