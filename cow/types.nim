@@ -24,7 +24,7 @@ type
     cowStaleHandle     ## BlockRef or SnapId was invalidated by deletion, patch, close, or crash.
     cowVersionMismatch ## Optimistic CAS `putIfVersion` or `VolumeTx` read-set conflict.
     cowAlreadyLocked   ## Exclusive OS directory lock is held by another handle or process.
-    cowFull            ## Quota (`maxBytes`), `ENOSPC`, or 4 GiB block/frame/segment limit exceeded.
+    cowFull            ## Quota (`maxBytes` / `maxKeys`), `ENOSPC`, or 4 GiB block/frame/segment limit exceeded.
     cowBitRot          ## Per-block or per-record IEEE CRC32 checksum mismatch on read.
     cowCorrupt         ## Corrupted WAL, snapshot, segment, sidecar index, or zone map on disk.
     cowSeqGap          ## Replication stream gap, out-of-order frame, or snapshot catch-up required.
@@ -72,6 +72,7 @@ type
     liveBlocks*: int
     liveBytes*: uint64
     maxBytes*: uint64
+    maxKeys*: uint64
     liveSnapshots*: int
     pinnedScratch*: int
     pendingOps*: int
@@ -275,19 +276,24 @@ proc delRange*(
   ## with optional open-ended bounds.
   b.delRange(startKey.get(""), stopKey.get(""), hasStop = stopKey.isSome)
 
+func prefixStop*(prefix: string): tuple[hasStop: bool, stop: string] =
+  ## Computes the exclusive upper bound `prefix++` for half-open prefix range
+  ## `[prefix, stop)`. If `prefix` is empty or all `0xFF` bytes, `hasStop` is
+  ## `false` (open-ended upper bound).
+  if prefix.len == 0:
+    return (false, "")
+  var s = prefix
+  var i = s.len - 1
+  while i >= 0:
+    let b = uint8(s[i])
+    if b != 0xFF'u8:
+      s[i] = char(b + 1'u8)
+      s.setLen(i + 1)
+      return (true, s)
+    dec i
+  (false, "")
+
 proc delPrefix*(b: var WriteBatch, prefix: string) =
   ## Atomically deletes all keys starting with binary `prefix`.
-  if prefix.len == 0:
-    b.delRange("", "", hasStop = false)
-    return
-  var stop = prefix
-  var i = stop.len - 1
-  while i >= 0:
-    let bv = uint8(stop[i])
-    if bv != 0xFF'u8:
-      stop[i] = char(bv + 1'u8)
-      stop.setLen(i + 1)
-      b.delRange(prefix, stop, hasStop = true)
-      return
-    dec i
-  b.delRange(prefix, "", hasStop = false)
+  let (hasStop, stop) = prefixStop(prefix)
+  b.delRange(prefix, stop, hasStop = hasStop)

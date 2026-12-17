@@ -231,9 +231,11 @@ proc observeLoc*(zm: var SegmentZoneMap, loc: SegmentLoc) {.inline.} =
   zm.segFingerprint = mixSegmentFingerprint(loc.incarnation, zm.segByteLen)
 
 proc stamp*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
-  ## Records the current `.dat` byte size AND content fingerprint of `zm.segId` from `s`.
-  zm.segByteLen = s.segmentDataBytes(zm.segId)
-  zm.segFingerprint = s.segmentFingerprint(zm.segId)
+  ## Records the current `.dat` byte size AND content fingerprint of `zm.segId`
+  ## atomically from `s`.
+  let info = s.segmentDataInfo(zm.segId)
+  zm.segByteLen = info.size
+  zm.segFingerprint = info.fingerprint
 
 proc observeInt*(zm: var SegmentZoneMap, v: int64) {.inline.} =
   ## Updates `zm`'s `[minInt, maxInt]` range to include `v`.
@@ -640,15 +642,15 @@ proc saveZoneMaps*(
   var stamped = newSeqOfCap[SegmentZoneMap](maps.len)
   for zm in maps:
     var copyZm = zm
-    let liveLen = s.segmentDataBytes(copyZm.segId)
     if copyZm.stale:
       stamped.add(copyZm)
       continue
+    let info = s.segmentDataInfo(copyZm.segId)
     if copyZm.segByteLen == 0'u64 and copyZm.segFingerprint == 0'u64:
-      copyZm.segByteLen = liveLen
-      copyZm.segFingerprint = s.segmentFingerprint(copyZm.segId)
-    elif copyZm.segFingerprint == 0'u64 and copyZm.segByteLen == liveLen:
-      copyZm.segFingerprint = s.segmentFingerprint(copyZm.segId)
+      copyZm.segByteLen = info.size
+      copyZm.segFingerprint = info.fingerprint
+    elif copyZm.segFingerprint == 0'u64 and copyZm.segByteLen == info.size:
+      copyZm.segFingerprint = info.fingerprint
     stamped.add(copyZm)
   s.writeMeta(name, encodeZoneMaps(stamped), sync = sync)
 
@@ -664,7 +666,7 @@ proc loadZoneMaps*(
     return err(raw.error)
   var maps = decodeZoneMaps(raw.value).valueOr: return err(error)
   for i in 0 ..< maps.len:
-    let id = maps[i].segId
-    if maps[i].isMapStale(s.segmentDataBytes(id), s.segmentFingerprint(id)):
+    let info = s.segmentDataInfo(maps[i].segId)
+    if maps[i].isMapStale(info.size, info.fingerprint):
       maps[i].stale = true
   ok(maps)

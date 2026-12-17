@@ -17,7 +17,7 @@
 {.push raises: [].}
 
 import results
-import ./[btree, types]
+import ./types
 
 export results
 

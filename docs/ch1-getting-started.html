@@ -172,9 +172,9 @@ withVolume(vol, "barn"):
 
       <p>
         To save changes safely, <code>nim-cow</code> uses a
-        <a href="https://en.wikipedia.org/wiki/Write-ahead_logging">write-ahead log</a>. The name comes from
-        writing each change into a simple append-only log <em>ahead of</em> rewriting a full copy of the volume on
-        disk, so a crash before a full rewrite loses nothing.
+        <a href="https://en.wikipedia.org/wiki/Write-ahead_logging">write-ahead log</a> (often shortened to WAL).
+        The name comes from writing each change into a simple append-only log <em>ahead of</em> rewriting a full
+        copy of the volume on disk, so a crash before a full rewrite loses nothing.
       </p>
 
       <p>
@@ -284,13 +284,15 @@ milk: false</code></pre>
 
       <p>
         To remove a whole group of keys sharing a prefix in one step, call
-        <code>vol.delPrefix("basket:").get()</code>. Because <code>delPrefix</code> returns a
-        <code>Result[int, CowError]</code>, calling <code>.get()</code> unwraps the number of removed keys (or
-        raises if the call failed).
+        <code>vol.delPrefix("basket:").get()</code>. Because <code>delPrefix</code> is a core call returning
+        <code>Result[int, CowError]</code>, <code>.get()</code> unwraps the removed key count (or aborts with a
+        <code>ResultDefect</code> if the call failed; Chapter 8 shows how to handle <code>Result</code> errors
+        without defects).
       </p>
 
       <p>
-        Whenever a shorthand call raises a <code>CowException</code>, you can catch the exception and inspect
+        By contrast, shorthand calls like <code>vol["eggs"]</code> and <code>vol.getOrDefault(...)</code> raise a
+        catchable <code>CowException</code> on storage errors. You can catch <code>CowException</code> and inspect
         <code>e.err.kind</code> (a <code>CowErrorKind</code> enum value such as <code>cowNotFound</code>,
         <code>cowAlreadyLocked</code>, <code>cowFull</code>, or <code>cowBitRot</code>).
       </p>

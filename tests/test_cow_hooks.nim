@@ -2293,3 +2293,148 @@ suite "Built-in Policy Profiles & Hardening Regressions":
           check:
             not ctx.sawClosedBeforeSave.load(moAcquire)
             ctx.closeSeen.load(moAcquire)
+
+  test "syncOnRotate reconciles dirtySegs across crash() and mux handles >8 overflow slots cleanly":
+    # 1a) syncOnRotate + SegmentStore.crash(corruptTail = true) + iterRecords recovery:
+    #     crash() resets synced=false on surviving seg 1 and poisons seg 2; onCrash
+    #     reconciles dirtySegs so after repairing seg 2, rotating to seg 3 syncs BOTH 1 and 2!
+    block:
+      var syncedIds: seq[uint64]
+      proc spyOnSync(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
+        cast[ptr seq[uint64]](ctx)[].add(segId)
+
+      let mux = newSegmentMux()
+      discard mux.add(syncOnRotate(syncOnClose = true), name = "rot", priority = 0).get()
+      discard mux.add(
+        SegmentHooks(ctx: addr syncedIds, onSync: spyOnSync), name = "spy", priority = -10
+      ).get()
+
+      let s = openSegmentStore(dir = "", hooks = mux.toHooks()).get()
+      let loc1 = s.append(1'u64, "synced-seg1", sync = true).get()
+      let loc2 = s.append(2'u64, "unsynced-seg2", sync = false).get()
+      syncedIds.setLen(0)
+
+      s.crash(corruptTail = true).get()
+      # Repair torn tail on seg 2 via iterRecords (clears poison).
+      var seen2 = 0
+      discard s.iterRecords(2'u64, proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+        inc seen2
+        true
+      ).get()
+      check seen2 == 1
+
+      # Rotating to seg 3 MUST sync both seg 1 (re-added by onCrash) and seg 2!
+      let loc3 = s.append(3'u64, "post-crash-seg3", sync = false).get()
+      check 1'u64 in syncedIds and 2'u64 in syncedIds
+      s.closeChecked().get()
+      check 3'u64 in syncedIds
+      check loc1.segId == 1'u64 and loc2.segId == 2'u64 and loc3.segId == 3'u64
+
+    # 1b) Disk mode: un-fsynced segment file lost before crash() is purged from dirtySegs by onCrash.
+    block:
+      let dir = makeTempDir("sync_on_rotate_crash")
+      defer:
+        if dirExists(dir): removeDir(dir)
+      var syncedIds: seq[uint64]
+      proc spyOnSync2(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
+        cast[ptr seq[uint64]](ctx)[].add(segId)
+      let mux = newSegmentMux()
+      discard mux.add(syncOnRotate(syncOnClose = true), name = "rot", priority = 0).get()
+      discard mux.add(
+        SegmentHooks(ctx: addr syncedIds, onSync: spyOnSync2), name = "spy", priority = -10
+      ).get()
+
+      let s = openSegmentStore(dir = dir, hooks = mux.toHooks()).get()
+      let loc1 = s.append(1'u64, "synced-seg1", sync = true).get()
+      discard s.append(2'u64, "lost-unsynced-seg2", sync = false).get()
+      # Simulate OS losing un-fsynced seg 2 file on power cut, then crash() refresh.
+      removeFile(dir / "seg_0000000000000002.dat")
+      syncedIds.setLen(0)
+      s.crash(corruptTail = false).get()
+      let loc3 = s.append(3'u64, "post-crash-seg3", sync = false).get()
+      check 1'u64 in syncedIds and not (2'u64 in syncedIds)
+      s.closeChecked().get()
+
+      let s2 = openSegmentStore(dir = dir).get()
+      defer: s2.close()
+      check s2.readString(loc1).get() == "synced-seg1"
+      check s2.readString(loc3).get() == "post-crash-seg3"
+      check s2.listSegments() == @[1'u64, 3'u64]
+
+    # 2) VolumeMux and SegmentMux inline (<=8) AND overflow (>8 = 12 slots) dispatch,
+    #    strict priority ordering, LIFO teardown, and detach with zero leaks.
+    block:
+      type OrderCtx = object
+        tag: int
+        writeSeq: ptr seq[int]
+        closeSeq: ptr seq[int]
+
+      proc ordVolWrite(
+          ctx: pointer, v: Volume, ev: VolumeWriteEvent
+      ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        let c = cast[ptr OrderCtx](ctx)
+        c.writeSeq[].add(c.tag)
+        ok()
+
+      proc ordVolClose(
+          ctx: pointer, v: Volume
+      ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        let c = cast[ptr OrderCtx](ctx)
+        c.closeSeq[].add(c.tag)
+        ok()
+
+      proc ordSegAppend(
+          ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+      ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        let c = cast[ptr OrderCtx](ctx)
+        c.writeSeq[].add(c.tag)
+        ok()
+
+      proc ordSegClose(
+          ctx: pointer, s: SegmentStore
+      ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        let c = cast[ptr OrderCtx](ctx)
+        c.closeSeq[].add(c.tag)
+        ok()
+
+      var vWriteOrder: seq[int]
+      var vCloseOrder: seq[int]
+      var vCtxs: array[12, OrderCtx]
+      let vmux = newVolumeMux()
+      var vIds: array[12, HookId]
+      # Insert in reverse priority order so sort + overflow (>8) are both exercised!
+      for i in countdown(11, 0):
+        vCtxs[i] = OrderCtx(tag: i, writeSeq: addr vWriteOrder, closeSeq: addr vCloseOrder)
+        vIds[i] = vmux.add(
+          VolumeHooks(ctx: addr vCtxs[i], onWrite: ordVolWrite, onClose: ordVolClose),
+          name = "slot_" & $i,
+          priority = i,
+        ).get()
+      let v = openVolume(hooks = vmux.toHooks()).get()
+      discard v.put("k", "v").get()
+      check vWriteOrder == @[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+      # Detach slot 10 (in overflow region) and slot 2 (in inline region) live.
+      check vmux.detach(vIds[10]).get() == true
+      check vmux.detach(vIds[2]).get() == true
+      vWriteOrder.setLen(0)
+      discard v.put("k2", "v2").get()
+      check vWriteOrder == @[0, 1, 3, 4, 5, 6, 7, 8, 9, 11]
+      v.closeChecked().get()
+      check vCloseOrder == @[10, 2, 11, 9, 8, 7, 6, 5, 4, 3, 1, 0]
+
+      var sWriteOrder: seq[int]
+      var sCloseOrder: seq[int]
+      var sCtxs: array[12, OrderCtx]
+      let smux = newSegmentMux()
+      for i in countdown(11, 0):
+        sCtxs[i] = OrderCtx(tag: i, writeSeq: addr sWriteOrder, closeSeq: addr sCloseOrder)
+        discard smux.add(
+          SegmentHooks(ctx: addr sCtxs[i], onAppend: ordSegAppend, onClose: ordSegClose),
+          name = "seg_" & $i,
+          priority = i,
+        ).get()
+      let st = openSegmentStore(hooks = smux.toHooks()).get()
+      discard st.append(1'u64, "rec").get()
+      check sWriteOrder == @[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+      st.closeChecked().get()
+      check sCloseOrder == @[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]

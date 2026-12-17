@@ -1,4 +1,6 @@
-import std/[atomics, os, strutils, unittest]
+import std/[os, unittest]
+when compileOption("threads"):
+  import std/[atomics, strutils]
 import ../cow
 from ../cow/segments import SegHeaderSize
 from ../cow/private/fsops import renameFileAtomic
@@ -398,7 +400,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       defer:
         if dirExists(dir):
           removeDir(dir)
-      let s = openSegmentStore(dir).get()
+      let s = openSegmentStore(dir, maxOpenReadFds = 8).get()
       defer: s.close()
 
       # Populate 14 segments (> MaxOpenReadFds = 8) so readers continuously churn
@@ -473,3 +475,91 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         joinThread(readers[t])
       joinThread(writer)
       check errs.load(moAcquire) == 0
+
+    test "concurrent crash() waking after closeChecked() during iterRecords returns cowClosed":
+      let dir = getTempDir() / ("nim_cow_seg_crash_close_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+
+      type
+        IterHoldArg = object
+          storeId: uint32
+          entered: ptr Atomic[bool]
+          release: ptr Atomic[bool]
+          iterOk: ptr Atomic[bool]
+
+        CrashArg = object
+          storeId: uint32
+          gotClosed: ptr Atomic[bool]
+
+      proc iterHoldWorker(a: IterHoldArg) {.thread, gcsafe.} =
+        let sr = segmentStoreById(a.storeId)
+        if sr.isErr:
+          return
+        let st = sr.value
+        let r = st.iterRecords(
+          1'u64,
+          proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+            a.entered[].store(true, moRelease)
+            while not a.release[].load(moAcquire):
+              sleep(1)
+            true
+        )
+        if r.isOk:
+          a.iterOk[].store(true, moRelease)
+
+      proc crashRaceWorker(a: CrashArg) {.thread, gcsafe.} =
+        let sr = segmentStoreById(a.storeId)
+        if sr.isErr:
+          return
+        let r = sr.value.crash(corruptTail = true)
+        if r.isErr and r.error.kind == cowClosed:
+          a.gotClosed[].store(true, moRelease)
+
+      proc closeRaceWorker(storeId: uint32) {.thread, gcsafe.} =
+        let sr = segmentStoreById(storeId)
+        if sr.isOk:
+          discard sr.value.closeChecked()
+
+      var loc1: SegmentLoc
+      block:
+        let s = openSegmentStore(dir).get()
+        loc1 = s.append(1'u64, "survives-close-crash-race", sync = true).get()
+
+        var entered, release, iterOk, gotClosed: Atomic[bool]
+        entered.store(false, moRelease)
+        release.store(false, moRelease)
+        iterOk.store(false, moRelease)
+        gotClosed.store(false, moRelease)
+
+        var iterThr: Thread[IterHoldArg]
+        var crashThr: Thread[CrashArg]
+        var closeThr: Thread[uint32]
+
+        createThread(iterThr, iterHoldWorker, IterHoldArg(
+          storeId: s.id, entered: addr entered, release: addr release, iterOk: addr iterOk
+        ))
+        while not entered.load(moAcquire):
+          sleep(1)
+
+        # Start crash() while activeIters == 1, let it block on closeCond, then closeChecked()!
+        createThread(crashThr, crashRaceWorker, CrashArg(
+          storeId: s.id, gotClosed: addr gotClosed
+        ))
+        sleep(15)
+        createThread(closeThr, closeRaceWorker, s.id)
+        sleep(15)
+
+        release.store(true, moRelease)
+        joinThread(iterThr)
+        joinThread(crashThr)
+        joinThread(closeThr)
+
+        check iterOk.load(moAcquire)
+        check gotClosed.load(moAcquire)
+
+      # Reopen must find clean segment 1 with zero torn tail written after close!
+      let s2 = openSegmentStore(dir).get()
+      defer: s2.close()
+      check s2.readString(loc1).get() == "survives-close-crash-race"

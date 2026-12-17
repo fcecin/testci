@@ -272,3 +272,22 @@ proc tlsInHookRaw*(p: pointer): bool {.inline, gcsafe.} =
     if gTlsHookEntries[i].raw == p:
       return true
   false
+
+var
+  gTlsIterEntries {.threadvar.}: array[MaxTlsHookStack, pointer]
+  gTlsIterLen {.threadvar.}: int
+
+proc tlsPushIterRaw*(p: pointer) {.inline, gcsafe.} =
+  if gTlsIterLen < MaxTlsHookStack:
+    gTlsIterEntries[gTlsIterLen] = p
+  inc gTlsIterLen
+
+proc tlsPopIterRaw*() {.inline, gcsafe.} =
+  if gTlsIterLen > 0:
+    dec gTlsIterLen
+
+proc tlsCountIterRaw*(p: pointer): int {.inline, gcsafe.} =
+  let n = min(gTlsIterLen, MaxTlsHookStack)
+  for i in 0 ..< n:
+    if gTlsIterEntries[i] == p:
+      inc result

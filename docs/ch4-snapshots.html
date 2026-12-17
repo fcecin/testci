@@ -27,7 +27,7 @@
       <div class="part-break" id="part-2">
         <p class="part-num">Part II</p>
         <p class="part-title">Working at scale</p>
-        <p class="part-summary">Zero-copy snapshots, handles, OS multi-threading, typed collections, secondary indexes, and cold archives bigger than RAM.</p>
+        <p class="part-summary">Zero-copy snapshots, handles, optimistic transactions, OS multi-threading, typed collections, secondary indexes, and cold archives bigger than RAM.</p>
       </div>
 
       <div class="chapter-break" id="ch-4">
@@ -100,8 +100,8 @@ mateo sees: 9</code></pre>
       <p>
         The square-bracket shorthand in the programs so far wraps lower-level calls that return a
         <code>Result[T, CowError]</code>. As with <code>delPrefix</code> and <code>delRange</code>, calling
-        <code>.get()</code> unwraps a <code>Result</code> (raising if the call failed); checking <code>.isOk</code>
-        tests whether the call succeeded without raising.
+        <code>.get()</code> unwraps a <code>Result</code> (aborting with a <code>ResultDefect</code> if the call
+        failed); checking <code>.isOk</code> tests whether the call succeeded safely.
       </p>
 
       <p>
@@ -131,9 +131,9 @@ mateo sees: 9</code></pre>
       <p>
         Keeping <code>"06"</code>, <code>"09"</code>, and <code>"11"</code> at two bytes below demonstrates both
         paths. The first unshared <code>patch</code> mutates in place and advances the block's generation so
-        <code>h1</code> fails cleanly; after <code>clone</code> shares the block, the second <code>patch</code>
-        allocates a fresh block automatically, leaving <code>"market:eggs"</code> and <code>h2</code> intact at
-        <code>"09"</code>.
+        reading <code>h1</code> fails cleanly with <code>cowStaleHandle</code>; after <code>clone</code> shares
+        the block, the second <code>patch</code> allocates a fresh block automatically, leaving
+        <code>"market:eggs"</code> and <code>h2</code> intact at <code>"09"</code>.
       </p>
 
       <pre><code>import cow
@@ -220,25 +220,38 @@ final eggs: 14</code></pre>
       <h2 id="multi-key-optimistic-transactions">Multi-key optimistic transactions</h2>
 
       <p>
-        <code>putIfVersion</code> guards a single key. When a move depends on reading two or more keys together —
-        such as checking both barn and market egg crates before transferring between them —
-        <code>vol.withTx(tx, flushNow = true)</code> opens an optimistic serializable MVCC transaction backed by
-        an O(1) snapshot.
+        <code>putIfVersion</code> guards one key at a time. When an update depends on reading two or more keys
+        together, such as checking both the barn and market egg crates before moving eggs between them,
+        <code>vol.withTx(tx, flushNow = true)</code> starts a multi-key transaction over an instant snapshot.
       </p>
 
       <p>
-        Every key read through <code>tx["..."]</code> is recorded in the transaction's read-set; staged writes
-        stay private to <code>tx</code> until commit, when <code>nim-cow</code> atomically checks that none of
-        the read keys changed and applies the whole batch together. If another writer modified a read key in the
-        meantime, <code>withTx</code> automatically retries the block on a fresh snapshot.
+        Every key you read through <code>tx["..."]</code> is recorded alongside its exact version and block
+        generation, while any writes you assign to <code>tx["..."]</code> stay private until the block finishes.
+        At the end of the block, <code>nim-cow</code> checks under the volume lock that none of the keys you read
+        were modified (or deleted and recreated) by another writer, then applies all staged writes in one atomic
+        step (and syncs <code>wal.cow</code> before updating RAM when <code>flushNow = true</code>).
+      </p>
+
+      <p>
+        If another writer changed any of those keys before commit, <code>withTx</code> discards the staged writes
+        and retries the block automatically on a fresh snapshot. Note that <code>withTx</code> guards point reads
+        and writes on raw <code>Volume</code> keys rather than <code>Collection[T]</code> secondary indexes.
+      </p>
+
+      <p>
+        The program below imports <code>std/strutils</code> for <code>parseInt</code>, opens a clean
+        <code>./crates_tx</code> folder with <code>deleteData = true</code>, and moves 5 eggs from the barn crate
+        to the market crate inside one transaction.
       </p>
 
       <pre><code>import std/strutils
 import cow
 
-withVolume(vol):
+withVolume(vol, "crates_tx", deleteData = true):
   vol["barn:eggs"] = "12"
   vol["market:eggs"] = "4"
+  vol.sync()
 
   vol.withTx(tx, flushNow = true):
     let barn = parseInt(tx["barn:eggs"])

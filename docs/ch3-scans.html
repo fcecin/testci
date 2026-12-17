@@ -63,7 +63,7 @@
 
       <p>
         To walk a bounded half-open <code>[start, stop)</code> slice, pass both bounds to
-        <code>vol.withCursor(cur, "plot:01", "plot:03")</code>. On any open cursor, <code>cur.seek("plot:02")</code>
+        <code>vol.withCursor(cur, "plot:01", "plot:03")</code>. On a forward cursor, <code>cur.seek("plot:02")</code>
         jumps straight to the first key greater than or equal to <code>"plot:02"</code> in logarithmic time,
         returning <code>true</code> if a matching key exists.
       </p>

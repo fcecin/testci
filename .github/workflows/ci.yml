@@ -120,7 +120,7 @@ jobs:
         run: |
           mkdir -p build
           TSAN="--mm:${{ matrix.mm }} --threads:on --passC:-fsanitize=thread --passL:-fsanitize=thread --hints:off --outdir:build"
-          for t in tests/test_cow_mt.nim tests/test_cow_query_mt.nim tests/test_cow_hardening.nim tests/test_cow_hooks.nim tests/test_cow_segments.nim tests/test_cow_regressions.nim; do
+          for t in tests/test_cow_mt.nim tests/test_cow_query_mt.nim tests/test_cow_hardening.nim tests/test_cow_hooks.nim tests/test_cow_segments.nim tests/test_cow_regressions.nim tests/test_cow_crash_model.nim; do
             echo "=== TSan: $t (${{ matrix.mm }}) ==="
             nim c $TSAN "$t"
             bin="build/$(basename "$t" .nim)"
@@ -190,6 +190,7 @@ jobs:
           mkdir -p /tmp/nimble_clean /tmp/cow_consumer
           nimble --nimbleDir:/tmp/nimble_clean install -y
           nimble check
+          nimble test
           cat <<'EOF' > /tmp/cow_consumer/app.nim
           import cow
           proc main() =

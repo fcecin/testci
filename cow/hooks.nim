@@ -81,18 +81,20 @@ type
   MuxErrorDestroyProc* = proc(ctx: pointer) {.nimcall, gcsafe, raises: [].}
 
 # =============================================================================
-# VolumeMux
+# Shared Layer 1 Multiplexer Core (VolumeMux & SegmentMux)
 # =============================================================================
 
+const MuxSnapInlineCap = 8
+
 type
-  VolumeMuxSlotObj = object
+  MuxSlotObj[H] = object
     id: HookId
     order: uint64
     priority: int
     name: CBytes
     critical: bool
     enabled: bool
-    hooks: VolumeHooks
+    hooks: H
     refs: Atomic[int]
     attached: Atomic[bool]
     detached: Atomic[bool]
@@ -103,9 +105,14 @@ type
     hasError: Atomic[bool]
     lastErrorKind: Atomic[int32]
 
-  VolumeMuxSlot = ptr VolumeMuxSlotObj
+  MuxSlot[H] = ptr MuxSlotObj[H]
 
-  VolumeMuxState = object
+  MuxSnap[H] = object
+    inlineBuf: array[MuxSnapInlineCap, MuxSlot[H]]
+    inlineLen: int
+    overflow: CVec[MuxSlot[H]]
+
+  MuxState[H, ErrProc] = object
     lock: Lock
     cond: Cond
     handleRefs: Atomic[int]
@@ -113,13 +120,16 @@ type
     closing: bool
     closed: bool
     inFlightOps: int
-    volId: uint32
+    storeId: uint32
     nextId: uint64
     nextOrder: uint64
-    slots: CVec[VolumeMuxSlot]
-    onError: VolumeMuxErrorProc
+    slots: CVec[MuxSlot[H]]
+    onError: ErrProc
     errorCtx: pointer
     onErrorDestroy: MuxErrorDestroyProc
+
+  VolumeMuxState = MuxState[VolumeHooks, VolumeMuxErrorProc]
+  SegmentMuxState = MuxState[SegmentHooks, SegmentMuxErrorProc]
 
   VolumeMux* = object
     ## Copyable, thread-safe Layer 1 hook multiplexer for a `Volume`.
@@ -129,25 +139,64 @@ type
     ## keeps the multiplexer alive for the lifetime of the `Volume`).
     raw: ptr VolumeMuxState
 
-proc retainVolSlot(slot: VolumeMuxSlot) {.inline, gcsafe.} =
+  SegmentMux* = object
+    ## Copyable, thread-safe Layer 1 hook multiplexer for a `SegmentStore`.
+    ## Pass `mux.toHooks()` to `openSegmentStore(..., hooks = ...)`.
+    raw: ptr SegmentMuxState
+
+proc lookupMuxStore(
+    _: typedesc[Volume], id: uint32
+): Result[Volume, CowError] {.inline, gcsafe.} =
+  volumeById(id)
+
+proc lookupMuxStore(
+    _: typedesc[SegmentStore], id: uint32
+): Result[SegmentStore, CowError] {.inline, gcsafe.} =
+  segmentStoreById(id)
+
+proc add[H](sn: var MuxSnap[H], slot: MuxSlot[H]) {.inline, gcsafe.} =
+  if sn.inlineLen < MuxSnapInlineCap:
+    sn.inlineBuf[sn.inlineLen] = slot
+    inc sn.inlineLen
+  else:
+    sn.overflow.add(slot)
+
+func len[H](sn: MuxSnap[H]): int {.inline.} =
+  sn.inlineLen + sn.overflow.len
+
+func `[]`[H](sn: MuxSnap[H], idx: int): MuxSlot[H] {.inline.} =
+  if idx < MuxSnapInlineCap:
+    sn.inlineBuf[idx]
+  else:
+    sn.overflow[idx - MuxSnapInlineCap]
+
+proc retainSlot[H](slot: MuxSlot[H]) {.inline, gcsafe.} =
   if not slot.isNil:
     discard slot.refs.fetchAdd(1, moRelaxed)
 
-proc releaseVolSlot(slot: VolumeMuxSlot) {.gcsafe.} =
+proc releaseSlot[H](slot: MuxSlot[H]) {.gcsafe.} =
   if not slot.isNil:
     if slot.refs.fetchSub(1, moAcquireRelease) == 1:
       var h = slot.hooks
-      slot.hooks = default(VolumeHooks)
+      slot.hooks = default(H)
       freeCBytes(slot.name)
       cFree(slot)
       destroy(h)
 
-proc recordVolSlotError(slot: VolumeMuxSlot, err: CowError) {.inline, gcsafe.} =
+proc releaseSlotSnap[H](sn: var MuxSnap[H]) {.gcsafe.} =
+  for i in countdown(sn.overflow.len - 1, 0):
+    releaseSlot(sn.overflow[i])
+  sn.overflow.freeVec()
+  for i in countdown(sn.inlineLen - 1, 0):
+    releaseSlot(sn.inlineBuf[i])
+  sn.inlineLen = 0
+
+proc recordSlotError[H](slot: MuxSlot[H], err: CowError) {.inline, gcsafe.} =
   discard slot.errors.fetchAdd(1'u64, moRelaxed)
   slot.lastErrorKind.store(int32(err.kind), moRelaxed)
   slot.hasError.store(true, moRelease)
 
-proc insertVolSlotSortedLocked(st: ptr VolumeMuxState, slot: VolumeMuxSlot) {.gcsafe.} =
+proc insertSlotSortedLocked[H, E](st: ptr MuxState[H, E], slot: MuxSlot[H]) {.gcsafe.} =
   ## Inserts `slot` in ascending `(priority, order)` order.
   var pos = st.slots.len
   while pos > 0:
@@ -163,14 +212,14 @@ proc insertVolSlotSortedLocked(st: ptr VolumeMuxState, slot: VolumeMuxSlot) {.gc
     dec i
   st.slots[pos] = slot
 
-proc destroyVolMuxState(raw: ptr VolumeMuxState) {.gcsafe.} =
+proc destroyMuxState[H, E](raw: ptr MuxState[H, E]) {.gcsafe.} =
   if raw.isNil:
     return
-  var toRelease: CVec[VolumeMuxSlot]
+  var toRelease: CVec[MuxSlot[H]]
   withLock raw.lock:
     raw.closed = true
     raw.attached = false
-    raw.volId = 0'u32
+    raw.storeId = 0'u32
     # Release slots in LIFO order (reverse of priority/insertion order).
     for i in countdown(raw.slots.len - 1, 0):
       toRelease.add(raw.slots[i])
@@ -181,32 +230,516 @@ proc destroyVolMuxState(raw: ptr VolumeMuxState) {.gcsafe.} =
   deinitLock(raw.lock)
   cFree(raw)
   for i in 0 ..< toRelease.len:
-    releaseVolSlot(toRelease[i])
+    releaseSlot(toRelease[i])
   toRelease.freeVec()
   if not errDestroy.isNil:
     errDestroy(errCtx)
 
-proc retainVolMuxState(raw: ptr VolumeMuxState) {.inline, gcsafe.} =
+proc retainMuxState[H, E](raw: ptr MuxState[H, E]) {.inline, gcsafe.} =
   if not raw.isNil:
     discard raw.handleRefs.fetchAdd(1, moRelaxed)
 
-proc releaseVolMuxState(raw: ptr VolumeMuxState) {.inline, gcsafe.} =
+proc releaseMuxState[H, E](raw: ptr MuxState[H, E]) {.inline, gcsafe.} =
   if not raw.isNil:
     if raw.handleRefs.fetchSub(1, moAcquireRelease) == 1:
-      destroyVolMuxState(raw)
+      destroyMuxState(raw)
+
+proc newMuxState[H, E](
+    onError: E, errorCtx: pointer, onErrorDestroy: MuxErrorDestroyProc
+): ptr MuxState[H, E] {.gcsafe.} =
+  let raw = cast[ptr MuxState[H, E]](cCalloc(1, sizeof(MuxState[H, E])))
+  initLock(raw.lock)
+  initCond(raw.cond)
+  raw.handleRefs.store(1, moRelease)
+  raw.onError = onError
+  raw.errorCtx = errorCtx
+  raw.onErrorDestroy = onErrorDestroy
+  raw
+
+proc snapshotActiveSlots[H, E](
+    st: ptr MuxState[H, E], outSlots: var MuxSnap[H]
+) {.gcsafe.} =
+  withLock st.lock:
+    for i in 0 ..< st.slots.len:
+      let s = st.slots[i]
+      if s.enabled and s.attached.load(moAcquire) and not s.detached.load(moAcquire):
+        retainSlot(s)
+        outSlots.add(s)
+
+proc enterSlotCall[H, E](st: ptr MuxState[H, E], slot: MuxSlot[H]): bool {.inline, gcsafe.} =
+  withLock st.lock:
+    if not slot.enabled or slot.detached.load(moAcquire) or not slot.attached.load(moAcquire):
+      return false
+    inc slot.activeCalls
+  tlsPushHookRaw(slot)
+  true
+
+proc leaveSlotCall[H, E](st: ptr MuxState[H, E], slot: MuxSlot[H]) {.inline, gcsafe.} =
+  tlsPopHookRaw()
+  withLock st.lock:
+    dec slot.activeCalls
+    if slot.detached.load(moAcquire) or st.closing:
+      broadcast(st.cond)
+
+proc waitSlotDrainLocked[H, E](st: ptr MuxState[H, E], slot: MuxSlot[H]) {.inline, gcsafe.} =
+  let myDepth = tlsCountHookRaw(slot)
+  while slot.activeCalls > myDepth:
+    wait(st.cond, st.lock)
+
+proc muxOnAttachImpl[Store, H, E](
+    st: ptr MuxState[H, E], store: Store, muxName: static[string]
+): Result[void, CowError] {.gcsafe.} =
+  retainMuxState(st)
+  defer:
+    releaseMuxState(st)
+
+  var initial: MuxSnap[H]
+  withLock st.lock:
+    if st.attached or st.closing or st.closed:
+      return err(cowErr(cowInvalidArg, muxName & " is already attached or closed"))
+    st.attached = true
+    st.storeId = store.id()
+    for i in 0 ..< st.slots.len:
+      retainSlot(st.slots[i])
+      initial.add(st.slots[i])
+  defer:
+    releaseSlotSnap(initial)
+
+  for i in 0 ..< initial.len:
+    let slot = initial[i]
+    var skip = false
+    var muxClosedNow = false
+    withLock st.lock:
+      if st.closing or st.closed:
+        muxClosedNow = true
+      elif slot.detached.load(moAcquire):
+        skip = true
+    if muxClosedNow:
+      return err(cowErr(cowClosed, muxName & " closed during attach"))
+    if skip:
+      continue
+
+    if not slot.hooks.onAttach.isNil:
+      discard slot.calls.fetchAdd(1'u64, moRelaxed)
+      let ar = slot.hooks.onAttach(slot.hooks.ctx, store)
+      if ar.isErr:
+        recordSlotError(slot, ar.error)
+        if not st.onError.isNil:
+          st.onError(st.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Attach, ar.error)
+        if not slot.critical:
+          # Non-critical slot failed attach: detach & remove it without aborting open.
+          var removedFromList = false
+          withLock st.lock:
+            slot.detached.store(true, moRelease)
+            for k in 0 ..< st.slots.len:
+              if st.slots[k] == slot:
+                for j in k ..< st.slots.len - 1:
+                  st.slots[j] = st.slots[j + 1]
+                dec st.slots.len
+                removedFromList = true
+                break
+          if removedFromList:
+            releaseSlot(slot)
+          continue
+        # Critical slot failed attach: roll back every already-attached slot
+        # (including any dynamically added during an earlier slot's `onAttach`)
+        # in strict LIFO order.
+        withLock st.lock:
+          st.closing = true
+          let myOps = tlsCountHookRaw(st)
+          while st.inFlightOps > myOps:
+            wait(st.cond, st.lock)
+        while true:
+          var rb: MuxSlot[H] = nil
+          withLock st.lock:
+            if st.slots.len == 0:
+              st.closed = true
+              st.attached = false
+              st.storeId = 0'u32
+              broadcast(st.cond)
+              break
+            rb = st.slots[st.slots.len - 1]
+            dec st.slots.len
+            rb.detached.store(true, moRelease)
+            waitSlotDrainLocked(st, rb)
+          if rb.attached.load(moAcquire) and
+              not rb.closeOnce.exchange(true, moAcquireRelease):
+            if not rb.hooks.onClose.isNil:
+              discard rb.calls.fetchAdd(1'u64, moRelaxed)
+              let cr = rb.hooks.onClose(rb.hooks.ctx, store)
+              if cr.isErr:
+                recordSlotError(rb, cr.error)
+                if not st.onError.isNil:
+                  st.onError(st.errorCtx, store, rb.id, rb.name.toString(), CowHookPhase.Close, cr.error)
+          releaseSlot(rb)
+        return err(ar.error)
+
+    var abortedMidAttach = false
+    var muxClosingAfter = false
+    withLock st.lock:
+      if st.closing or st.closed:
+        muxClosingAfter = true
+        abortedMidAttach = true
+      elif slot.detached.load(moAcquire):
+        abortedMidAttach = true
+      else:
+        slot.attached.store(true, moRelease)
+
+    if abortedMidAttach:
+      if not slot.closeOnce.exchange(true, moAcquireRelease) and not slot.hooks.onClose.isNil:
+        discard slot.calls.fetchAdd(1'u64, moRelaxed)
+        let cr = slot.hooks.onClose(slot.hooks.ctx, store)
+        if cr.isErr:
+          recordSlotError(slot, cr.error)
+          if not st.onError.isNil:
+            st.onError(st.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error)
+      if muxClosingAfter:
+        return err(cowErr(cowClosed, muxName & " closed during attach"))
+  ok()
+
+proc muxOnCloseImpl[Store, H, E](
+    st: ptr MuxState[H, E], store: Store
+): Result[void, CowError] {.gcsafe.} =
+  retainMuxState(st)
+  defer:
+    releaseMuxState(st)
+  withLock st.lock:
+    if st.closing or st.closed:
+      return ok()
+    st.closing = true
+    let myOps = tlsCountHookRaw(st)
+    while st.inFlightOps > myOps:
+      wait(st.cond, st.lock)
+  var firstErr: CowError
+  var hadErr = false
+  # Step-by-step LIFO teardown: popping one slot at a time keeps lower-priority
+  # slots active in `st.slots` while higher-priority slots drain (e.g. a flusher
+  # at priority 0 flushing to a shipper at priority -10).
+  while true:
+    var slot: MuxSlot[H] = nil
+    withLock st.lock:
+      if st.slots.len == 0:
+        st.closed = true
+        st.attached = false
+        st.storeId = 0'u32
+        broadcast(st.cond)
+        break
+      slot = st.slots[st.slots.len - 1]
+      dec st.slots.len
+      slot.detached.store(true, moRelease)
+      waitSlotDrainLocked(st, slot)
+    if slot.attached.load(moAcquire) and
+        not slot.closeOnce.exchange(true, moAcquireRelease):
+      if not slot.hooks.onClose.isNil:
+        discard slot.calls.fetchAdd(1'u64, moRelaxed)
+        let cr = slot.hooks.onClose(slot.hooks.ctx, store)
+        if cr.isErr:
+          recordSlotError(slot, cr.error)
+          if not st.onError.isNil:
+            st.onError(st.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error)
+          if slot.critical and not hadErr:
+            firstErr = cr.error
+            hadErr = true
+    releaseSlot(slot)
+  if hadErr:
+    return err(firstErr)
+  ok()
+
+proc muxAddImpl[Store, H, E](
+    raw: ptr MuxState[H, E],
+    hooks: H,
+    selfAttach: proc(ctx: pointer, s: Store): Result[void, CowError] {.nimcall, gcsafe, raises: [].},
+    muxName: static[string],
+    storeLabel: static[string],
+    name: string,
+    priority: int,
+    critical: bool,
+    enabled: bool,
+): Result[HookId, CowError] {.gcsafe.} =
+  var owned = hooks
+  if raw.isNil:
+    destroy(owned)
+    return err(cowErr(cowInvalidArg, muxName & " is nil"))
+  retainMuxState(raw)
+  defer:
+    releaseMuxState(raw)
+  if owned.onAttach == selfAttach and owned.ctx == raw:
+    destroy(owned)
+    return err(cowErr(cowInvalidArg, "cannot nest a " & muxName & " inside itself"))
+
+  let slot = cast[MuxSlot[H]](cCalloc(1, sizeof(MuxSlotObj[H])))
+  slot.priority = priority
+  slot.name = initCBytes(name)
+  slot.critical = critical
+  slot.enabled = enabled
+  slot.hooks = owned
+  owned = default(H)
+  slot.refs.store(1, moRelaxed)
+
+  var rejectedClosed = false
+  var needLiveAttach = false
+  var sid = 0'u32
+  withLock raw.lock:
+    if raw.closing or raw.closed:
+      rejectedClosed = true
+    else:
+      inc raw.nextId
+      inc raw.nextOrder
+      slot.id = raw.nextId
+      slot.order = raw.nextOrder
+      if not raw.attached:
+        insertSlotSortedLocked(raw, slot)
+      else:
+        needLiveAttach = true
+        sid = raw.storeId
+        inc raw.inFlightOps
+  if rejectedClosed:
+    releaseSlot(slot)
+    return err(cowErr(cowClosed, muxName & " is closed"))
+
+  if needLiveAttach:
+    tlsPushHookRaw(raw)
+    defer:
+      tlsPopHookRaw()
+      withLock raw.lock:
+        dec raw.inFlightOps
+        if raw.closing:
+          broadcast(raw.cond)
+    let sRes = lookupMuxStore(Store, sid)
+    if sRes.isErr:
+      releaseSlot(slot)
+      return err(cowErr(cowClosed, "attached " & storeLabel & " is closed or unavailable"))
+    let store = sRes.value
+    let hadAttachFn = not slot.hooks.onAttach.isNil
+    if hadAttachFn:
+      discard slot.calls.fetchAdd(1'u64, moRelaxed)
+      enterExternalHookScope(store)
+      let ar =
+        try:
+          slot.hooks.onAttach(slot.hooks.ctx, store)
+        finally:
+          leaveExternalHookScope(store)
+      if ar.isErr:
+        recordSlotError(slot, ar.error)
+        if not raw.onError.isNil:
+          raw.onError(
+            raw.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Attach, ar.error
+          )
+        releaseSlot(slot)
+        return err(ar.error)
+    var closedDuringAttach = false
+    withLock raw.lock:
+      if raw.closing or raw.closed:
+        closedDuringAttach = true
+      else:
+        slot.attached.store(true, moRelease)
+        insertSlotSortedLocked(raw, slot)
+    if closedDuringAttach:
+      if hadAttachFn and not slot.closeOnce.exchange(true, moAcquireRelease) and
+          not slot.hooks.onClose.isNil:
+        discard slot.calls.fetchAdd(1'u64, moRelaxed)
+        enterExternalHookScope(store)
+        let cr =
+          try:
+            slot.hooks.onClose(slot.hooks.ctx, store)
+          finally:
+            leaveExternalHookScope(store)
+        if cr.isErr and not raw.onError.isNil:
+          raw.onError(
+            raw.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error
+          )
+      releaseSlot(slot)
+      return err(cowErr(cowClosed, muxName & " closed during live hook attach"))
+    return ok(slot.id)
+  ok(slot.id)
+
+proc muxDetachImpl[Store, H, E](
+    raw: ptr MuxState[H, E], id: HookId, muxName: static[string]
+): Result[bool, CowError] {.gcsafe.} =
+  if raw.isNil:
+    return err(cowErr(cowInvalidArg, muxName & " is nil"))
+  retainMuxState(raw)
+  defer:
+    releaseMuxState(raw)
+  var tempSlot: MuxSlot[H] = nil
+  var slot: MuxSlot[H] = nil
+  var sid = 0'u32
+  var trackOp = false
+  withLock raw.lock:
+    if raw.closing or raw.closed:
+      return ok(false)
+    for i in 0 ..< raw.slots.len:
+      if raw.slots[i].id == id:
+        tempSlot = raw.slots[i]
+        break
+    if tempSlot.isNil:
+      return ok(false)
+    # Mark detached and drain active callbacks BEFORE removing from raw.slots or
+    # incrementing inFlightOps, preventing AB-BA deadlock if a callback calls close().
+    tempSlot.detached.store(true, moRelease)
+    retainSlot(tempSlot)
+    waitSlotDrainLocked(raw, tempSlot)
+    if not (raw.closing or raw.closed):
+      for i in 0 ..< raw.slots.len:
+        if raw.slots[i] == tempSlot:
+          slot = tempSlot
+          for j in i ..< raw.slots.len - 1:
+            raw.slots[j] = raw.slots[j + 1]
+          dec raw.slots.len
+          sid = raw.storeId
+          if raw.attached:
+            inc raw.inFlightOps
+            trackOp = true
+          break
+  defer:
+    if not tempSlot.isNil:
+      releaseSlot(tempSlot)
+  if slot.isNil:
+    return ok(false)
+
+  if trackOp:
+    tlsPushHookRaw(raw)
+  defer:
+    if trackOp:
+      tlsPopHookRaw()
+      withLock raw.lock:
+        dec raw.inFlightOps
+        if raw.closing:
+          broadcast(raw.cond)
+
+  var closeErr: CowError
+  var hadCloseErr = false
+  if trackOp and slot.attached.load(moAcquire) and
+      not slot.closeOnce.exchange(true, moAcquireRelease):
+    if not slot.hooks.onClose.isNil:
+      let sRes = lookupMuxStore(Store, sid)
+      if sRes.isOk:
+        let store = sRes.value
+        discard slot.calls.fetchAdd(1'u64, moRelaxed)
+        enterExternalHookScope(store)
+        let cr =
+          try:
+            slot.hooks.onClose(slot.hooks.ctx, store)
+          finally:
+            leaveExternalHookScope(store)
+        if cr.isErr:
+          recordSlotError(slot, cr.error)
+          if not raw.onError.isNil:
+            raw.onError(
+              raw.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error
+            )
+          closeErr = cr.error
+          hadCloseErr = true
+  releaseSlot(slot)
+  if hadCloseErr:
+    return err(closeErr)
+  ok(true)
+
+proc muxSetEnabled[H, E](raw: ptr MuxState[H, E], id: HookId, enabled: bool): bool {.gcsafe.} =
+  if raw.isNil:
+    return false
+  withLock raw.lock:
+    for i in 0 ..< raw.slots.len:
+      if raw.slots[i].id == id:
+        raw.slots[i].enabled = enabled
+        return true
+  false
+
+proc muxIsEnabled[H, E](raw: ptr MuxState[H, E], id: HookId): bool {.gcsafe.} =
+  if raw.isNil:
+    return false
+  withLock raw.lock:
+    for i in 0 ..< raw.slots.len:
+      if raw.slots[i].id == id:
+        return raw.slots[i].enabled
+  false
+
+proc muxList[H, E](raw: ptr MuxState[H, E]): seq[HookSlotInfo] {.gcsafe.} =
+  if raw.isNil:
+    return
+  withLock raw.lock:
+    result = newSeqOfCap[HookSlotInfo](raw.slots.len)
+    for i in 0 ..< raw.slots.len:
+      let s = raw.slots[i]
+      let hasErr = s.hasError.load(moAcquire)
+      let errKind =
+        if hasErr: CowErrorKind(s.lastErrorKind.load(moRelaxed))
+        else: cowInvalidArg
+      result.add(
+        HookSlotInfo(
+          id: s.id,
+          name: s.name.toString(),
+          priority: s.priority,
+          enabled: s.enabled,
+          critical: s.critical,
+          calls: s.calls.load(moRelaxed),
+          errors: s.errors.load(moRelaxed),
+          hasError: hasErr,
+          lastErrorKind: errKind,
+        )
+      )
+
+template dispatchMuxVoid(stExpr, HookType, hookField, callBody: untyped) =
+  let st = stExpr
+  retainMuxState(st)
+  defer:
+    releaseMuxState(st)
+  var snap: MuxSnap[HookType]
+  snapshotActiveSlots(st, snap)
+  defer:
+    releaseSlotSnap(snap)
+  for i in 0 ..< snap.len:
+    let slot {.inject.} = snap[i]
+    if slot.hooks.hookField.isNil:
+      continue
+    if not enterSlotCall(st, slot):
+      continue
+    discard slot.calls.fetchAdd(1'u64, moRelaxed)
+    callBody
+    leaveSlotCall(st, slot)
+
+template dispatchMuxFallible(stExpr, HookType, storeExpr, phaseExpr, hookField, callExpr: untyped) =
+  let st = stExpr
+  retainMuxState(st)
+  defer:
+    releaseMuxState(st)
+  var snap: MuxSnap[HookType]
+  snapshotActiveSlots(st, snap)
+  defer:
+    releaseSlotSnap(snap)
+  for i in 0 ..< snap.len:
+    let slot {.inject.} = snap[i]
+    if slot.hooks.hookField.isNil:
+      continue
+    if not enterSlotCall(st, slot):
+      continue
+    discard slot.calls.fetchAdd(1'u64, moRelaxed)
+    let res = callExpr
+    leaveSlotCall(st, slot)
+    if res.isErr:
+      recordSlotError(slot, res.error)
+      if not st.onError.isNil:
+        st.onError(st.errorCtx, storeExpr, slot.id, slot.name.toString(), phaseExpr, res.error)
+      if slot.critical:
+        return err(res.error)
+  return ok()
+
+# =============================================================================
+# VolumeMux
+# =============================================================================
 
 proc `=destroy`*(m: VolumeMux) =
-  releaseVolMuxState(m.raw)
+  releaseMuxState(m.raw)
 
 proc `=copy`*(dest: var VolumeMux, src: VolumeMux) =
   if dest.raw == src.raw:
     return
-  retainVolMuxState(src.raw)
-  releaseVolMuxState(dest.raw)
+  retainMuxState(src.raw)
+  releaseMuxState(dest.raw)
   dest.raw = src.raw
 
 proc `=dup`*(src: VolumeMux): VolumeMux =
-  retainVolMuxState(src.raw)
+  retainMuxState(src.raw)
   result.raw = src.raw
 
 func isNil*(m: VolumeMux): bool {.inline.} =
@@ -219,14 +752,7 @@ proc newVolumeMux*(
     onErrorDestroy: MuxErrorDestroyProc = nil,
 ): VolumeMux =
   ## Creates a new off-GC, thread-safe `VolumeMux`.
-  let raw = cast[ptr VolumeMuxState](cCalloc(1, sizeof(VolumeMuxState)))
-  initLock(raw.lock)
-  initCond(raw.cond)
-  raw.handleRefs.store(1, moRelease)
-  raw.onError = onError
-  raw.errorCtx = errorCtx
-  raw.onErrorDestroy = onErrorDestroy
-  VolumeMux(raw: raw)
+  VolumeMux(raw: newMuxState[VolumeHooks, VolumeMuxErrorProc](onError, errorCtx, onErrorDestroy))
 
 proc len*(m: VolumeMux): int =
   ## Returns the number of currently mounted hook slots.
@@ -249,291 +775,58 @@ proc isClosed*(m: VolumeMux): bool =
   withLock m.raw.lock:
     result = m.raw.closed
 
-proc snapshotActiveVolSlots(
-    st: ptr VolumeMuxState, outSlots: var CVec[VolumeMuxSlot]
-) {.gcsafe.} =
-  withLock st.lock:
-    for i in 0 ..< st.slots.len:
-      let s = st.slots[i]
-      if s.enabled and s.attached.load(moAcquire) and not s.detached.load(moAcquire):
-        retainVolSlot(s)
-        outSlots.add(s)
-
-proc releaseVolSlotList(list: var CVec[VolumeMuxSlot]) {.gcsafe.} =
-  for i in countdown(list.len - 1, 0):
-    releaseVolSlot(list[i])
-  list.freeVec()
-
-proc enterVolSlotCall(st: ptr VolumeMuxState, slot: VolumeMuxSlot): bool {.inline, gcsafe.} =
-  withLock st.lock:
-    if not slot.enabled or slot.detached.load(moAcquire) or not slot.attached.load(moAcquire):
-      return false
-    inc slot.activeCalls
-  tlsPushHookRaw(slot)
-  true
-
-proc leaveVolSlotCall(st: ptr VolumeMuxState, slot: VolumeMuxSlot) {.inline, gcsafe.} =
-  tlsPopHookRaw()
-  withLock st.lock:
-    dec slot.activeCalls
-    if slot.detached.load(moAcquire) or st.closing:
-      broadcast(st.cond)
-
-proc waitVolSlotDrainLocked(st: ptr VolumeMuxState, slot: VolumeMuxSlot) {.inline, gcsafe.} =
-  let myDepth = tlsCountHookRaw(slot)
-  while slot.activeCalls > myDepth:
-    wait(st.cond, st.lock)
-
 proc volMuxOnAttach(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr VolumeMuxState](ctx)
-  retainVolMuxState(st)
-  defer:
-    releaseVolMuxState(st)
-
-  var initial: CVec[VolumeMuxSlot]
-  withLock st.lock:
-    if st.attached or st.closing or st.closed:
-      return err(cowErr(cowInvalidArg, "VolumeMux is already attached or closed"))
-    st.attached = true
-    st.volId = v.id()
-    for i in 0 ..< st.slots.len:
-      retainVolSlot(st.slots[i])
-      initial.add(st.slots[i])
-  defer:
-    releaseVolSlotList(initial)
-
-  for i in 0 ..< initial.len:
-    let slot = initial[i]
-    var skip = false
-    var muxClosedNow = false
-    withLock st.lock:
-      if st.closing or st.closed:
-        muxClosedNow = true
-      elif slot.detached.load(moAcquire):
-        skip = true
-    if muxClosedNow:
-      return err(cowErr(cowClosed, "VolumeMux closed during attach"))
-    if skip:
-      continue
-
-    if not slot.hooks.onAttach.isNil:
-      discard slot.calls.fetchAdd(1'u64, moRelaxed)
-      let ar = slot.hooks.onAttach(slot.hooks.ctx, v)
-      if ar.isErr:
-        recordVolSlotError(slot, ar.error)
-        if not st.onError.isNil:
-          st.onError(st.errorCtx, v, slot.id, slot.name.toString(), CowHookPhase.Attach, ar.error)
-        if not slot.critical:
-          # Non-critical slot failed attach: detach & remove it without aborting openVolume.
-          var removedFromList = false
-          withLock st.lock:
-            slot.detached.store(true, moRelease)
-            for k in 0 ..< st.slots.len:
-              if st.slots[k] == slot:
-                for j in k ..< st.slots.len - 1:
-                  st.slots[j] = st.slots[j + 1]
-                dec st.slots.len
-                removedFromList = true
-                break
-          if removedFromList:
-            releaseVolSlot(slot)
-          continue
-        # Critical slot failed attach: roll back every already-attached slot
-        # (including any dynamically added during an earlier slot's `onAttach`)
-        # in strict LIFO order.
-        withLock st.lock:
-          st.closing = true
-          let myOps = tlsCountHookRaw(st)
-          while st.inFlightOps > myOps:
-            wait(st.cond, st.lock)
-        while true:
-          var rb: VolumeMuxSlot = nil
-          withLock st.lock:
-            if st.slots.len == 0:
-              st.closed = true
-              st.attached = false
-              st.volId = 0'u32
-              broadcast(st.cond)
-              break
-            rb = st.slots[st.slots.len - 1]
-            dec st.slots.len
-            rb.detached.store(true, moRelease)
-            waitVolSlotDrainLocked(st, rb)
-          if rb.attached.load(moAcquire) and
-              not rb.closeOnce.exchange(true, moAcquireRelease):
-            if not rb.hooks.onClose.isNil:
-              discard rb.calls.fetchAdd(1'u64, moRelaxed)
-              let cr = rb.hooks.onClose(rb.hooks.ctx, v)
-              if cr.isErr:
-                recordVolSlotError(rb, cr.error)
-                if not st.onError.isNil:
-                  st.onError(st.errorCtx, v, rb.id, rb.name.toString(), CowHookPhase.Close, cr.error)
-          releaseVolSlot(rb)
-        return err(ar.error)
-
-    var abortedMidAttach = false
-    var muxClosingAfter = false
-    withLock st.lock:
-      if st.closing or st.closed:
-        muxClosingAfter = true
-        abortedMidAttach = true
-      elif slot.detached.load(moAcquire):
-        abortedMidAttach = true
-      else:
-        slot.attached.store(true, moRelease)
-
-    if abortedMidAttach:
-      if not slot.closeOnce.exchange(true, moAcquireRelease) and not slot.hooks.onClose.isNil:
-        discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        let cr = slot.hooks.onClose(slot.hooks.ctx, v)
-        if cr.isErr:
-          recordVolSlotError(slot, cr.error)
-          if not st.onError.isNil:
-            st.onError(st.errorCtx, v, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error)
-      if muxClosingAfter:
-        return err(cowErr(cowClosed, "VolumeMux closed during attach"))
-  ok()
+  muxOnAttachImpl[Volume, VolumeHooks, VolumeMuxErrorProc](
+    cast[ptr VolumeMuxState](ctx), v, "VolumeMux"
+  )
 
 proc volMuxOnWrite(
     ctx: pointer, v: Volume, ev: VolumeWriteEvent
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr VolumeMuxState](ctx)
-  retainVolMuxState(st)
-  defer:
-    releaseVolMuxState(st)
-  var snap: CVec[VolumeMuxSlot]
-  snapshotActiveVolSlots(st, snap)
-  defer:
-    releaseVolSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onWrite.isNil:
-      continue
-    if not enterVolSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    let wr = slot.hooks.onWrite(slot.hooks.ctx, v, ev)
-    leaveVolSlotCall(st, slot)
-    if wr.isErr:
-      recordVolSlotError(slot, wr.error)
-      if not st.onError.isNil:
-        st.onError(st.errorCtx, v, slot.id, slot.name.toString(), CowHookPhase.Write, wr.error)
-      if slot.critical:
-        return err(wr.error)
-  ok()
+  dispatchMuxFallible(
+    cast[ptr VolumeMuxState](ctx),
+    VolumeHooks,
+    v,
+    CowHookPhase.Write,
+    onWrite,
+    slot.hooks.onWrite(slot.hooks.ctx, v, ev),
+  )
 
 proc volMuxOnFlush(
     ctx: pointer, v: Volume, ev: VolumeFlushEvent
 ) {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr VolumeMuxState](ctx)
-  retainVolMuxState(st)
-  defer:
-    releaseVolMuxState(st)
-  var snap: CVec[VolumeMuxSlot]
-  snapshotActiveVolSlots(st, snap)
-  defer:
-    releaseVolSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onFlush.isNil:
-      continue
-    if not enterVolSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    slot.hooks.onFlush(slot.hooks.ctx, v, ev)
-    leaveVolSlotCall(st, slot)
+  dispatchMuxVoid(
+    cast[ptr VolumeMuxState](ctx),
+    VolumeHooks,
+    onFlush,
+    slot.hooks.onFlush(slot.hooks.ctx, v, ev),
+  )
 
 proc volMuxOnSave(
     ctx: pointer, v: Volume, ev: VolumeSaveEvent
 ) {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr VolumeMuxState](ctx)
-  retainVolMuxState(st)
-  defer:
-    releaseVolMuxState(st)
-  var snap: CVec[VolumeMuxSlot]
-  snapshotActiveVolSlots(st, snap)
-  defer:
-    releaseVolSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onSave.isNil:
-      continue
-    if not enterVolSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    slot.hooks.onSave(slot.hooks.ctx, v, ev)
-    leaveVolSlotCall(st, slot)
+  dispatchMuxVoid(
+    cast[ptr VolumeMuxState](ctx),
+    VolumeHooks,
+    onSave,
+    slot.hooks.onSave(slot.hooks.ctx, v, ev),
+  )
 
 proc volMuxOnCrash(
     ctx: pointer, v: Volume, recoveredSeq: uint64
 ) {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr VolumeMuxState](ctx)
-  retainVolMuxState(st)
-  defer:
-    releaseVolMuxState(st)
-  var snap: CVec[VolumeMuxSlot]
-  snapshotActiveVolSlots(st, snap)
-  defer:
-    releaseVolSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onCrash.isNil:
-      continue
-    if not enterVolSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    slot.hooks.onCrash(slot.hooks.ctx, v, recoveredSeq)
-    leaveVolSlotCall(st, slot)
+  dispatchMuxVoid(
+    cast[ptr VolumeMuxState](ctx),
+    VolumeHooks,
+    onCrash,
+    slot.hooks.onCrash(slot.hooks.ctx, v, recoveredSeq),
+  )
 
 proc volMuxOnClose(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr VolumeMuxState](ctx)
-  retainVolMuxState(st)
-  defer:
-    releaseVolMuxState(st)
-  withLock st.lock:
-    if st.closing or st.closed:
-      return ok()
-    st.closing = true
-    let myOps = tlsCountHookRaw(st)
-    while st.inFlightOps > myOps:
-      wait(st.cond, st.lock)
-  var firstErr: CowError
-  var hadErr = false
-  # Step-by-step LIFO teardown: popping one slot at a time keeps lower-priority
-  # slots active in `st.slots` while higher-priority slots drain (e.g. a flusher
-  # at priority 0 flushing to a shipper at priority -10).
-  while true:
-    var slot: VolumeMuxSlot = nil
-    withLock st.lock:
-      if st.slots.len == 0:
-        st.closed = true
-        st.attached = false
-        st.volId = 0'u32
-        broadcast(st.cond)
-        break
-      slot = st.slots[st.slots.len - 1]
-      dec st.slots.len
-      slot.detached.store(true, moRelease)
-      waitVolSlotDrainLocked(st, slot)
-    if slot.attached.load(moAcquire) and
-        not slot.closeOnce.exchange(true, moAcquireRelease):
-      if not slot.hooks.onClose.isNil:
-        discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        let cr = slot.hooks.onClose(slot.hooks.ctx, v)
-        if cr.isErr:
-          recordVolSlotError(slot, cr.error)
-          if not st.onError.isNil:
-            st.onError(st.errorCtx, v, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error)
-          if slot.critical and not hadErr:
-            firstErr = cr.error
-            hadErr = true
-    releaseVolSlot(slot)
-  if hadErr:
-    return err(firstErr)
-  ok()
+  muxOnCloseImpl[Volume, VolumeHooks, VolumeMuxErrorProc](cast[ptr VolumeMuxState](ctx), v)
 
 proc volMuxOnDestroy(ctx: pointer) {.nimcall, gcsafe, raises: [].} =
-  releaseVolMuxState(cast[ptr VolumeMuxState](ctx))
+  releaseMuxState(cast[ptr VolumeMuxState](ctx))
 
 proc add*(
     m: VolumeMux,
@@ -550,103 +843,9 @@ proc add*(
   ## Ownership of `hooks` transfers immediately: if `m` is nil/closed, self-nested,
   ## or live `onAttach` fails, `hooks.onDestroy(hooks.ctx)` is guaranteed to run
   ## outside `m`'s internal lock. Safe before `openVolume` OR live while open.
-  var owned = hooks
-  if m.raw.isNil:
-    destroy(owned)
-    return err(cowErr(cowInvalidArg, "VolumeMux is nil"))
-  let raw = m.raw
-  retainVolMuxState(raw)
-  defer:
-    releaseVolMuxState(raw)
-  if owned.onAttach == volMuxOnAttach and owned.ctx == raw:
-    destroy(owned)
-    return err(cowErr(cowInvalidArg, "cannot nest a VolumeMux inside itself"))
-
-  let slot = cast[VolumeMuxSlot](cCalloc(1, sizeof(VolumeMuxSlotObj)))
-  slot.priority = priority
-  slot.name = initCBytes(name)
-  slot.critical = critical
-  slot.enabled = enabled
-  slot.hooks = owned
-  owned = default(VolumeHooks)
-  slot.refs.store(1, moRelaxed)
-
-  var rejectedClosed = false
-  var needLiveAttach = false
-  var vid = 0'u32
-  withLock raw.lock:
-    if raw.closing or raw.closed:
-      rejectedClosed = true
-    else:
-      inc raw.nextId
-      inc raw.nextOrder
-      slot.id = raw.nextId
-      slot.order = raw.nextOrder
-      if not raw.attached:
-        insertVolSlotSortedLocked(raw, slot)
-      else:
-        needLiveAttach = true
-        vid = raw.volId
-        inc raw.inFlightOps
-  if rejectedClosed:
-    releaseVolSlot(slot)
-    return err(cowErr(cowClosed, "VolumeMux is closed"))
-
-  if needLiveAttach:
-    tlsPushHookRaw(raw)
-    defer:
-      tlsPopHookRaw()
-      withLock raw.lock:
-        dec raw.inFlightOps
-        if raw.closing:
-          broadcast(raw.cond)
-    let vRes = volumeById(vid)
-    if vRes.isErr:
-      releaseVolSlot(slot)
-      return err(cowErr(cowClosed, "attached volume is closed or unavailable"))
-    let vol = vRes.value
-    let hadAttachFn = not slot.hooks.onAttach.isNil
-    if hadAttachFn:
-      discard slot.calls.fetchAdd(1'u64, moRelaxed)
-      enterExternalHookScope(vol)
-      let ar =
-        try:
-          slot.hooks.onAttach(slot.hooks.ctx, vol)
-        finally:
-          leaveExternalHookScope(vol)
-      if ar.isErr:
-        recordVolSlotError(slot, ar.error)
-        if not raw.onError.isNil:
-          raw.onError(
-            raw.errorCtx, vol, slot.id, slot.name.toString(), CowHookPhase.Attach, ar.error
-          )
-        releaseVolSlot(slot)
-        return err(ar.error)
-    var closedDuringAttach = false
-    withLock raw.lock:
-      if raw.closing or raw.closed:
-        closedDuringAttach = true
-      else:
-        slot.attached.store(true, moRelease)
-        insertVolSlotSortedLocked(raw, slot)
-    if closedDuringAttach:
-      if hadAttachFn and not slot.closeOnce.exchange(true, moAcquireRelease) and
-          not slot.hooks.onClose.isNil:
-        discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        enterExternalHookScope(vol)
-        let cr =
-          try:
-            slot.hooks.onClose(slot.hooks.ctx, vol)
-          finally:
-            leaveExternalHookScope(vol)
-        if cr.isErr and not raw.onError.isNil:
-          raw.onError(
-            raw.errorCtx, vol, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error
-          )
-      releaseVolSlot(slot)
-      return err(cowErr(cowClosed, "VolumeMux closed during live hook attach"))
-    return ok(slot.id)
-  ok(slot.id)
+  muxAddImpl[Volume, VolumeHooks, VolumeMuxErrorProc](
+    m.raw, hooks, volMuxOnAttach, "VolumeMux", "volume", name, priority, critical, enabled
+  )
 
 proc detach*(m: VolumeMux, id: HookId): Result[bool, CowError] =
   ## Unplugs slot `id` from `m`. Idempotent: returns `ok(false)` if `id` is
@@ -654,134 +853,21 @@ proc detach*(m: VolumeMux, id: HookId): Result[bool, CowError] =
   ## volume, drains concurrent callbacks on `id`, invokes `slot.onClose(v)`
   ## outside the mux lock while keeping `close()` synchronized, and runs
   ## `slot.onDestroy` once all in-flight callbacks finish. Safe on self-detach.
-  if m.raw.isNil:
-    return err(cowErr(cowInvalidArg, "VolumeMux is nil"))
-  let raw = m.raw
-  retainVolMuxState(raw)
-  defer:
-    releaseVolMuxState(raw)
-  var tempSlot: VolumeMuxSlot = nil
-  var slot: VolumeMuxSlot = nil
-  var vid = 0'u32
-  var trackOp = false
-  withLock raw.lock:
-    if raw.closing or raw.closed:
-      return ok(false)
-    for i in 0 ..< raw.slots.len:
-      if raw.slots[i].id == id:
-        tempSlot = raw.slots[i]
-        break
-    if tempSlot.isNil:
-      return ok(false)
-    # Mark detached and drain active callbacks BEFORE removing from raw.slots or
-    # incrementing inFlightOps, preventing AB-BA deadlock if a callback calls v.close().
-    tempSlot.detached.store(true, moRelease)
-    retainVolSlot(tempSlot)
-    waitVolSlotDrainLocked(raw, tempSlot)
-    if not (raw.closing or raw.closed):
-      for i in 0 ..< raw.slots.len:
-        if raw.slots[i] == tempSlot:
-          slot = tempSlot
-          for j in i ..< raw.slots.len - 1:
-            raw.slots[j] = raw.slots[j + 1]
-          dec raw.slots.len
-          vid = raw.volId
-          if raw.attached:
-            inc raw.inFlightOps
-            trackOp = true
-          break
-  defer:
-    if not tempSlot.isNil:
-      releaseVolSlot(tempSlot)
-  if slot.isNil:
-    return ok(false)
-
-  if trackOp:
-    tlsPushHookRaw(raw)
-  defer:
-    if trackOp:
-      tlsPopHookRaw()
-      withLock raw.lock:
-        dec raw.inFlightOps
-        if raw.closing:
-          broadcast(raw.cond)
-
-  var closeErr: CowError
-  var hadCloseErr = false
-  if trackOp and slot.attached.load(moAcquire) and
-      not slot.closeOnce.exchange(true, moAcquireRelease):
-    if not slot.hooks.onClose.isNil:
-      let vRes = volumeById(vid)
-      if vRes.isOk:
-        let vol = vRes.value
-        discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        enterExternalHookScope(vol)
-        let cr =
-          try:
-            slot.hooks.onClose(slot.hooks.ctx, vol)
-          finally:
-            leaveExternalHookScope(vol)
-        if cr.isErr:
-          recordVolSlotError(slot, cr.error)
-          if not raw.onError.isNil:
-            raw.onError(
-              raw.errorCtx, vol, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error
-            )
-          closeErr = cr.error
-          hadCloseErr = true
-  releaseVolSlot(slot)
-  if hadCloseErr:
-    return err(closeErr)
-  ok(true)
+  muxDetachImpl[Volume, VolumeHooks, VolumeMuxErrorProc](m.raw, id, "VolumeMux")
 
 proc setEnabled*(m: VolumeMux, id: HookId, enabled: bool): bool =
   ## Pauses (`enabled = false`) or resumes (`enabled = true`) slot `id` live.
   ## Returns `true` if `id` was found.
-  if m.raw.isNil:
-    return false
-  withLock m.raw.lock:
-    for i in 0 ..< m.raw.slots.len:
-      if m.raw.slots[i].id == id:
-        m.raw.slots[i].enabled = enabled
-        return true
-  false
+  muxSetEnabled(m.raw, id, enabled)
 
 proc isEnabled*(m: VolumeMux, id: HookId): bool =
   ## Returns `true` if slot `id` exists in `m` and is currently enabled.
-  if m.raw.isNil:
-    return false
-  withLock m.raw.lock:
-    for i in 0 ..< m.raw.slots.len:
-      if m.raw.slots[i].id == id:
-        return m.raw.slots[i].enabled
-  false
+  muxIsEnabled(m.raw, id)
 
 proc list*(m: VolumeMux): seq[HookSlotInfo] =
   ## Returns a point-in-time introspection snapshot of every mounted slot in
   ## execution priority order.
-  if m.raw.isNil:
-    return
-  withLock m.raw.lock:
-    result = newSeqOfCap[HookSlotInfo](m.raw.slots.len)
-    for i in 0 ..< m.raw.slots.len:
-      let s = m.raw.slots[i]
-      let hasErr = s.hasError.load(moAcquire)
-      let errKind =
-        if hasErr: CowErrorKind(s.lastErrorKind.load(moRelaxed))
-        else: cowInvalidArg
-      result.add(
-        HookSlotInfo(
-          id: s.id,
-          name: s.name.toString(),
-          priority: s.priority,
-          enabled: s.enabled,
-          critical: s.critical,
-          calls: s.calls.load(moRelaxed),
-          errors: s.errors.load(moRelaxed),
-          hasError: hasErr,
-          lastErrorKind: errKind,
-        )
-      )
+  muxList(m.raw)
 
 proc toHooks*(m: VolumeMux): VolumeHooks =
   ## Converts `m` into a Layer 0 `VolumeHooks` ready to pass to
@@ -790,7 +876,7 @@ proc toHooks*(m: VolumeMux): VolumeHooks =
   ## abort before passing the result to `openVolume` or `add`, call `destroy(h)`.
   if m.raw.isNil:
     return default(VolumeHooks)
-  retainVolMuxState(m.raw)
+  retainMuxState(m.raw)
   VolumeHooks(
     ctx: m.raw,
     onAttach: volMuxOnAttach,
@@ -825,124 +911,18 @@ proc chainVolumeHooks*(hooks: varargs[VolumeHooks]): VolumeHooks =
 # SegmentMux
 # =============================================================================
 
-type
-  SegmentMuxSlotObj = object
-    id: HookId
-    order: uint64
-    priority: int
-    name: CBytes
-    critical: bool
-    enabled: bool
-    hooks: SegmentHooks
-    refs: Atomic[int]
-    attached: Atomic[bool]
-    detached: Atomic[bool]
-    closeOnce: Atomic[bool]
-    activeCalls: int
-    calls: Atomic[uint64]
-    errors: Atomic[uint64]
-    hasError: Atomic[bool]
-    lastErrorKind: Atomic[int32]
-
-  SegmentMuxSlot = ptr SegmentMuxSlotObj
-
-  SegmentMuxState = object
-    lock: Lock
-    cond: Cond
-    handleRefs: Atomic[int]
-    attached: bool
-    closing: bool
-    closed: bool
-    inFlightOps: int
-    storeId: uint32
-    nextId: uint64
-    nextOrder: uint64
-    slots: CVec[SegmentMuxSlot]
-    onError: SegmentMuxErrorProc
-    errorCtx: pointer
-    onErrorDestroy: MuxErrorDestroyProc
-
-  SegmentMux* = object
-    ## Copyable, thread-safe Layer 1 hook multiplexer for a `SegmentStore`.
-    ## Pass `mux.toHooks()` to `openSegmentStore(..., hooks = ...)`.
-    raw: ptr SegmentMuxState
-
-proc retainSegSlot(slot: SegmentMuxSlot) {.inline, gcsafe.} =
-  if not slot.isNil:
-    discard slot.refs.fetchAdd(1, moRelaxed)
-
-proc releaseSegSlot(slot: SegmentMuxSlot) {.gcsafe.} =
-  if not slot.isNil:
-    if slot.refs.fetchSub(1, moAcquireRelease) == 1:
-      var h = slot.hooks
-      slot.hooks = default(SegmentHooks)
-      freeCBytes(slot.name)
-      cFree(slot)
-      destroy(h)
-
-proc recordSegSlotError(slot: SegmentMuxSlot, err: CowError) {.inline, gcsafe.} =
-  discard slot.errors.fetchAdd(1'u64, moRelaxed)
-  slot.lastErrorKind.store(int32(err.kind), moRelaxed)
-  slot.hasError.store(true, moRelease)
-
-proc insertSegSlotSortedLocked(st: ptr SegmentMuxState, slot: SegmentMuxSlot) {.gcsafe.} =
-  var pos = st.slots.len
-  while pos > 0:
-    let prev = st.slots[pos - 1]
-    if prev.priority < slot.priority or
-        (prev.priority == slot.priority and prev.order <= slot.order):
-      break
-    dec pos
-  st.slots.add(slot)
-  var i = st.slots.len - 1
-  while i > pos:
-    st.slots[i] = st.slots[i - 1]
-    dec i
-  st.slots[pos] = slot
-
-proc destroySegMuxState(raw: ptr SegmentMuxState) {.gcsafe.} =
-  if raw.isNil:
-    return
-  var toRelease: CVec[SegmentMuxSlot]
-  withLock raw.lock:
-    raw.closed = true
-    raw.attached = false
-    raw.storeId = 0'u32
-    for i in countdown(raw.slots.len - 1, 0):
-      toRelease.add(raw.slots[i])
-    raw.slots.freeVec()
-  let errDestroy = raw.onErrorDestroy
-  let errCtx = raw.errorCtx
-  deinitCond(raw.cond)
-  deinitLock(raw.lock)
-  cFree(raw)
-  for i in 0 ..< toRelease.len:
-    releaseSegSlot(toRelease[i])
-  toRelease.freeVec()
-  if not errDestroy.isNil:
-    errDestroy(errCtx)
-
-proc retainSegMuxState(raw: ptr SegmentMuxState) {.inline, gcsafe.} =
-  if not raw.isNil:
-    discard raw.handleRefs.fetchAdd(1, moRelaxed)
-
-proc releaseSegMuxState(raw: ptr SegmentMuxState) {.inline, gcsafe.} =
-  if not raw.isNil:
-    if raw.handleRefs.fetchSub(1, moAcquireRelease) == 1:
-      destroySegMuxState(raw)
-
 proc `=destroy`*(m: SegmentMux) =
-  releaseSegMuxState(m.raw)
+  releaseMuxState(m.raw)
 
 proc `=copy`*(dest: var SegmentMux, src: SegmentMux) =
   if dest.raw == src.raw:
     return
-  retainSegMuxState(src.raw)
-  releaseSegMuxState(dest.raw)
+  retainMuxState(src.raw)
+  releaseMuxState(dest.raw)
   dest.raw = src.raw
 
 proc `=dup`*(src: SegmentMux): SegmentMux =
-  retainSegMuxState(src.raw)
+  retainMuxState(src.raw)
   result.raw = src.raw
 
 func isNil*(m: SegmentMux): bool {.inline.} =
@@ -955,14 +935,7 @@ proc newSegmentMux*(
     onErrorDestroy: MuxErrorDestroyProc = nil,
 ): SegmentMux =
   ## Creates a new off-GC, thread-safe `SegmentMux`.
-  let raw = cast[ptr SegmentMuxState](cCalloc(1, sizeof(SegmentMuxState)))
-  initLock(raw.lock)
-  initCond(raw.cond)
-  raw.handleRefs.store(1, moRelease)
-  raw.onError = onError
-  raw.errorCtx = errorCtx
-  raw.onErrorDestroy = onErrorDestroy
-  SegmentMux(raw: raw)
+  SegmentMux(raw: newMuxState[SegmentHooks, SegmentMuxErrorProc](onError, errorCtx, onErrorDestroy))
 
 proc len*(m: SegmentMux): int =
   ## Returns the number of currently mounted hook slots.
@@ -985,306 +958,68 @@ proc isClosed*(m: SegmentMux): bool =
   withLock m.raw.lock:
     result = m.raw.closed
 
-proc snapshotActiveSegSlots(
-    st: ptr SegmentMuxState, outSlots: var CVec[SegmentMuxSlot]
-) {.gcsafe.} =
-  withLock st.lock:
-    for i in 0 ..< st.slots.len:
-      let s = st.slots[i]
-      if s.enabled and s.attached.load(moAcquire) and not s.detached.load(moAcquire):
-        retainSegSlot(s)
-        outSlots.add(s)
-
-proc releaseSegSlotList(list: var CVec[SegmentMuxSlot]) {.gcsafe.} =
-  for i in countdown(list.len - 1, 0):
-    releaseSegSlot(list[i])
-  list.freeVec()
-
-proc enterSegSlotCall(st: ptr SegmentMuxState, slot: SegmentMuxSlot): bool {.inline, gcsafe.} =
-  withLock st.lock:
-    if not slot.enabled or slot.detached.load(moAcquire) or not slot.attached.load(moAcquire):
-      return false
-    inc slot.activeCalls
-  tlsPushHookRaw(slot)
-  true
-
-proc leaveSegSlotCall(st: ptr SegmentMuxState, slot: SegmentMuxSlot) {.inline, gcsafe.} =
-  tlsPopHookRaw()
-  withLock st.lock:
-    dec slot.activeCalls
-    if slot.detached.load(moAcquire) or st.closing:
-      broadcast(st.cond)
-
-proc waitSegSlotDrainLocked(st: ptr SegmentMuxState, slot: SegmentMuxSlot) {.inline, gcsafe.} =
-  let myDepth = tlsCountHookRaw(slot)
-  while slot.activeCalls > myDepth:
-    wait(st.cond, st.lock)
-
 proc segMuxOnAttach(
     ctx: pointer, s: SegmentStore
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr SegmentMuxState](ctx)
-  retainSegMuxState(st)
-  defer:
-    releaseSegMuxState(st)
-
-  var initial: CVec[SegmentMuxSlot]
-  withLock st.lock:
-    if st.attached or st.closing or st.closed:
-      return err(cowErr(cowInvalidArg, "SegmentMux is already attached or closed"))
-    st.attached = true
-    st.storeId = s.id()
-    for i in 0 ..< st.slots.len:
-      retainSegSlot(st.slots[i])
-      initial.add(st.slots[i])
-  defer:
-    releaseSegSlotList(initial)
-
-  for i in 0 ..< initial.len:
-    let slot = initial[i]
-    var skip = false
-    var muxClosedNow = false
-    withLock st.lock:
-      if st.closing or st.closed:
-        muxClosedNow = true
-      elif slot.detached.load(moAcquire):
-        skip = true
-    if muxClosedNow:
-      return err(cowErr(cowClosed, "SegmentMux closed during attach"))
-    if skip:
-      continue
-
-    if not slot.hooks.onAttach.isNil:
-      discard slot.calls.fetchAdd(1'u64, moRelaxed)
-      let ar = slot.hooks.onAttach(slot.hooks.ctx, s)
-      if ar.isErr:
-        recordSegSlotError(slot, ar.error)
-        if not st.onError.isNil:
-          st.onError(st.errorCtx, s, slot.id, slot.name.toString(), CowHookPhase.Attach, ar.error)
-        if not slot.critical:
-          # Non-critical slot failed attach: detach & remove it without aborting openSegmentStore.
-          var removedFromList = false
-          withLock st.lock:
-            slot.detached.store(true, moRelease)
-            for k in 0 ..< st.slots.len:
-              if st.slots[k] == slot:
-                for j in k ..< st.slots.len - 1:
-                  st.slots[j] = st.slots[j + 1]
-                dec st.slots.len
-                removedFromList = true
-                break
-          if removedFromList:
-            releaseSegSlot(slot)
-          continue
-        withLock st.lock:
-          st.closing = true
-          let myOps = tlsCountHookRaw(st)
-          while st.inFlightOps > myOps:
-            wait(st.cond, st.lock)
-        while true:
-          var rb: SegmentMuxSlot = nil
-          withLock st.lock:
-            if st.slots.len == 0:
-              st.closed = true
-              st.attached = false
-              st.storeId = 0'u32
-              broadcast(st.cond)
-              break
-            rb = st.slots[st.slots.len - 1]
-            dec st.slots.len
-            rb.detached.store(true, moRelease)
-            waitSegSlotDrainLocked(st, rb)
-          if rb.attached.load(moAcquire) and
-              not rb.closeOnce.exchange(true, moAcquireRelease):
-            if not rb.hooks.onClose.isNil:
-              discard rb.calls.fetchAdd(1'u64, moRelaxed)
-              let cr = rb.hooks.onClose(rb.hooks.ctx, s)
-              if cr.isErr:
-                recordSegSlotError(rb, cr.error)
-                if not st.onError.isNil:
-                  st.onError(st.errorCtx, s, rb.id, rb.name.toString(), CowHookPhase.Close, cr.error)
-          releaseSegSlot(rb)
-        return err(ar.error)
-
-    var abortedMidAttach = false
-    var muxClosingAfter = false
-    withLock st.lock:
-      if st.closing or st.closed:
-        muxClosingAfter = true
-        abortedMidAttach = true
-      elif slot.detached.load(moAcquire):
-        abortedMidAttach = true
-      else:
-        slot.attached.store(true, moRelease)
-
-    if abortedMidAttach:
-      if not slot.closeOnce.exchange(true, moAcquireRelease) and not slot.hooks.onClose.isNil:
-        discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        let cr = slot.hooks.onClose(slot.hooks.ctx, s)
-        if cr.isErr:
-          recordSegSlotError(slot, cr.error)
-          if not st.onError.isNil:
-            st.onError(st.errorCtx, s, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error)
-      if muxClosingAfter:
-        return err(cowErr(cowClosed, "SegmentMux closed during attach"))
-  ok()
+  muxOnAttachImpl[SegmentStore, SegmentHooks, SegmentMuxErrorProc](
+    cast[ptr SegmentMuxState](ctx), s, "SegmentMux"
+  )
 
 proc segMuxOnAppend(
     ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr SegmentMuxState](ctx)
-  retainSegMuxState(st)
-  defer:
-    releaseSegMuxState(st)
-  var snap: CVec[SegmentMuxSlot]
-  snapshotActiveSegSlots(st, snap)
-  defer:
-    releaseSegSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onAppend.isNil:
-      continue
-    if not enterSegSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    let ar = slot.hooks.onAppend(slot.hooks.ctx, s, ev)
-    leaveSegSlotCall(st, slot)
-    if ar.isErr:
-      recordSegSlotError(slot, ar.error)
-      if not st.onError.isNil:
-        st.onError(st.errorCtx, s, slot.id, slot.name.toString(), CowHookPhase.Append, ar.error)
-      if slot.critical:
-        return err(ar.error)
-  ok()
+  dispatchMuxFallible(
+    cast[ptr SegmentMuxState](ctx),
+    SegmentHooks,
+    s,
+    CowHookPhase.Append,
+    onAppend,
+    slot.hooks.onAppend(slot.hooks.ctx, s, ev),
+  )
 
 proc segMuxOnSync(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr SegmentMuxState](ctx)
-  retainSegMuxState(st)
-  defer:
-    releaseSegMuxState(st)
-  var snap: CVec[SegmentMuxSlot]
-  snapshotActiveSegSlots(st, snap)
-  defer:
-    releaseSegSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onSync.isNil:
-      continue
-    if not enterSegSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    slot.hooks.onSync(slot.hooks.ctx, s, segId)
-    leaveSegSlotCall(st, slot)
+  dispatchMuxVoid(
+    cast[ptr SegmentMuxState](ctx),
+    SegmentHooks,
+    onSync,
+    slot.hooks.onSync(slot.hooks.ctx, s, segId),
+  )
 
 proc segMuxOnSealIndex(
     ctx: pointer, s: SegmentStore, segId: uint64, indexBytes: uint64
 ) {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr SegmentMuxState](ctx)
-  retainSegMuxState(st)
-  defer:
-    releaseSegMuxState(st)
-  var snap: CVec[SegmentMuxSlot]
-  snapshotActiveSegSlots(st, snap)
-  defer:
-    releaseSegSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onSealIndex.isNil:
-      continue
-    if not enterSegSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    slot.hooks.onSealIndex(slot.hooks.ctx, s, segId, indexBytes)
-    leaveSegSlotCall(st, slot)
+  dispatchMuxVoid(
+    cast[ptr SegmentMuxState](ctx),
+    SegmentHooks,
+    onSealIndex,
+    slot.hooks.onSealIndex(slot.hooks.ctx, s, segId, indexBytes),
+  )
 
 proc segMuxOnDrop(
     ctx: pointer, s: SegmentStore, segId: uint64, totalBytes: uint64
 ) {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr SegmentMuxState](ctx)
-  retainSegMuxState(st)
-  defer:
-    releaseSegMuxState(st)
-  var snap: CVec[SegmentMuxSlot]
-  snapshotActiveSegSlots(st, snap)
-  defer:
-    releaseSegSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onDrop.isNil:
-      continue
-    if not enterSegSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    slot.hooks.onDrop(slot.hooks.ctx, s, segId, totalBytes)
-    leaveSegSlotCall(st, slot)
+  dispatchMuxVoid(
+    cast[ptr SegmentMuxState](ctx),
+    SegmentHooks,
+    onDrop,
+    slot.hooks.onDrop(slot.hooks.ctx, s, segId, totalBytes),
+  )
 
 proc segMuxOnCrash(ctx: pointer, s: SegmentStore) {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr SegmentMuxState](ctx)
-  retainSegMuxState(st)
-  defer:
-    releaseSegMuxState(st)
-  var snap: CVec[SegmentMuxSlot]
-  snapshotActiveSegSlots(st, snap)
-  defer:
-    releaseSegSlotList(snap)
-  for i in 0 ..< snap.len:
-    let slot = snap[i]
-    if slot.hooks.onCrash.isNil:
-      continue
-    if not enterSegSlotCall(st, slot):
-      continue
-    discard slot.calls.fetchAdd(1'u64, moRelaxed)
-    slot.hooks.onCrash(slot.hooks.ctx, s)
-    leaveSegSlotCall(st, slot)
+  dispatchMuxVoid(
+    cast[ptr SegmentMuxState](ctx),
+    SegmentHooks,
+    onCrash,
+    slot.hooks.onCrash(slot.hooks.ctx, s),
+  )
 
 proc segMuxOnClose(
     ctx: pointer, s: SegmentStore
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  let st = cast[ptr SegmentMuxState](ctx)
-  retainSegMuxState(st)
-  defer:
-    releaseSegMuxState(st)
-  withLock st.lock:
-    if st.closing or st.closed:
-      return ok()
-    st.closing = true
-    let myOps = tlsCountHookRaw(st)
-    while st.inFlightOps > myOps:
-      wait(st.cond, st.lock)
-  var firstErr: CowError
-  var hadErr = false
-  while true:
-    var slot: SegmentMuxSlot = nil
-    withLock st.lock:
-      if st.slots.len == 0:
-        st.closed = true
-        st.attached = false
-        st.storeId = 0'u32
-        broadcast(st.cond)
-        break
-      slot = st.slots[st.slots.len - 1]
-      dec st.slots.len
-      slot.detached.store(true, moRelease)
-      waitSegSlotDrainLocked(st, slot)
-    if slot.attached.load(moAcquire) and
-        not slot.closeOnce.exchange(true, moAcquireRelease):
-      if not slot.hooks.onClose.isNil:
-        discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        let cr = slot.hooks.onClose(slot.hooks.ctx, s)
-        if cr.isErr:
-          recordSegSlotError(slot, cr.error)
-          if not st.onError.isNil:
-            st.onError(st.errorCtx, s, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error)
-          if slot.critical and not hadErr:
-            firstErr = cr.error
-            hadErr = true
-    releaseSegSlot(slot)
-  if hadErr:
-    return err(firstErr)
-  ok()
+  muxOnCloseImpl[SegmentStore, SegmentHooks, SegmentMuxErrorProc](cast[ptr SegmentMuxState](ctx), s)
 
 proc segMuxOnDestroy(ctx: pointer) {.nimcall, gcsafe, raises: [].} =
-  releaseSegMuxState(cast[ptr SegmentMuxState](ctx))
+  releaseMuxState(cast[ptr SegmentMuxState](ctx))
 
 proc add*(
     m: SegmentMux,
@@ -1296,235 +1031,28 @@ proc add*(
 ): Result[HookId, CowError] =
   ## Mounts `hooks` into `m` with optional `name`, `priority`, `critical`, and
   ## `enabled` settings. Takes ownership immediately; safe before open or live.
-  var owned = hooks
-  if m.raw.isNil:
-    destroy(owned)
-    return err(cowErr(cowInvalidArg, "SegmentMux is nil"))
-  let raw = m.raw
-  retainSegMuxState(raw)
-  defer:
-    releaseSegMuxState(raw)
-  if owned.onAttach == segMuxOnAttach and owned.ctx == raw:
-    destroy(owned)
-    return err(cowErr(cowInvalidArg, "cannot nest a SegmentMux inside itself"))
-
-  let slot = cast[SegmentMuxSlot](cCalloc(1, sizeof(SegmentMuxSlotObj)))
-  slot.priority = priority
-  slot.name = initCBytes(name)
-  slot.critical = critical
-  slot.enabled = enabled
-  slot.hooks = owned
-  owned = default(SegmentHooks)
-  slot.refs.store(1, moRelaxed)
-
-  var rejectedClosed = false
-  var needLiveAttach = false
-  var sid = 0'u32
-  withLock raw.lock:
-    if raw.closing or raw.closed:
-      rejectedClosed = true
-    else:
-      inc raw.nextId
-      inc raw.nextOrder
-      slot.id = raw.nextId
-      slot.order = raw.nextOrder
-      if not raw.attached:
-        insertSegSlotSortedLocked(raw, slot)
-      else:
-        needLiveAttach = true
-        sid = raw.storeId
-        inc raw.inFlightOps
-  if rejectedClosed:
-    releaseSegSlot(slot)
-    return err(cowErr(cowClosed, "SegmentMux is closed"))
-
-  if needLiveAttach:
-    tlsPushHookRaw(raw)
-    defer:
-      tlsPopHookRaw()
-      withLock raw.lock:
-        dec raw.inFlightOps
-        if raw.closing:
-          broadcast(raw.cond)
-    let sRes = segmentStoreById(sid)
-    if sRes.isErr:
-      releaseSegSlot(slot)
-      return err(cowErr(cowClosed, "attached segment store is closed or unavailable"))
-    let store = sRes.value
-    let hadAttachFn = not slot.hooks.onAttach.isNil
-    if hadAttachFn:
-      discard slot.calls.fetchAdd(1'u64, moRelaxed)
-      enterExternalHookScope(store)
-      let ar =
-        try:
-          slot.hooks.onAttach(slot.hooks.ctx, store)
-        finally:
-          leaveExternalHookScope(store)
-      if ar.isErr:
-        recordSegSlotError(slot, ar.error)
-        if not raw.onError.isNil:
-          raw.onError(
-            raw.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Attach, ar.error
-          )
-        releaseSegSlot(slot)
-        return err(ar.error)
-    var closedDuringAttach = false
-    withLock raw.lock:
-      if raw.closing or raw.closed:
-        closedDuringAttach = true
-      else:
-        slot.attached.store(true, moRelease)
-        insertSegSlotSortedLocked(raw, slot)
-    if closedDuringAttach:
-      if hadAttachFn and not slot.closeOnce.exchange(true, moAcquireRelease) and
-          not slot.hooks.onClose.isNil:
-        discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        enterExternalHookScope(store)
-        let cr =
-          try:
-            slot.hooks.onClose(slot.hooks.ctx, store)
-          finally:
-            leaveExternalHookScope(store)
-        if cr.isErr and not raw.onError.isNil:
-          raw.onError(
-            raw.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error
-          )
-      releaseSegSlot(slot)
-      return err(cowErr(cowClosed, "SegmentMux closed during live hook attach"))
-    return ok(slot.id)
-  ok(slot.id)
+  muxAddImpl[SegmentStore, SegmentHooks, SegmentMuxErrorProc](
+    m.raw, hooks, segMuxOnAttach, "SegmentMux", "segment store", name, priority, critical, enabled
+  )
 
 proc detach*(m: SegmentMux, id: HookId): Result[bool, CowError] =
   ## Unplugs slot `id` from `m`. Idempotent; drains concurrent callbacks on `id`,
   ## invokes `slot.onClose(s)` outside the mux lock while keeping `close()`
   ## synchronized, and defers `slot.onDestroy` until all in-flight callbacks finish.
-  if m.raw.isNil:
-    return err(cowErr(cowInvalidArg, "SegmentMux is nil"))
-  let raw = m.raw
-  retainSegMuxState(raw)
-  defer:
-    releaseSegMuxState(raw)
-  var tempSlot: SegmentMuxSlot = nil
-  var slot: SegmentMuxSlot = nil
-  var sid = 0'u32
-  var trackOp = false
-  withLock raw.lock:
-    if raw.closing or raw.closed:
-      return ok(false)
-    for i in 0 ..< raw.slots.len:
-      if raw.slots[i].id == id:
-        tempSlot = raw.slots[i]
-        break
-    if tempSlot.isNil:
-      return ok(false)
-    # Mark detached and drain active callbacks BEFORE removing from raw.slots or
-    # incrementing inFlightOps, preventing AB-BA deadlock if a callback calls s.close().
-    tempSlot.detached.store(true, moRelease)
-    retainSegSlot(tempSlot)
-    waitSegSlotDrainLocked(raw, tempSlot)
-    if not (raw.closing or raw.closed):
-      for i in 0 ..< raw.slots.len:
-        if raw.slots[i] == tempSlot:
-          slot = tempSlot
-          for j in i ..< raw.slots.len - 1:
-            raw.slots[j] = raw.slots[j + 1]
-          dec raw.slots.len
-          sid = raw.storeId
-          if raw.attached:
-            inc raw.inFlightOps
-            trackOp = true
-          break
-  defer:
-    if not tempSlot.isNil:
-      releaseSegSlot(tempSlot)
-  if slot.isNil:
-    return ok(false)
-
-  if trackOp:
-    tlsPushHookRaw(raw)
-  defer:
-    if trackOp:
-      tlsPopHookRaw()
-      withLock raw.lock:
-        dec raw.inFlightOps
-        if raw.closing:
-          broadcast(raw.cond)
-
-  var closeErr: CowError
-  var hadCloseErr = false
-  if trackOp and slot.attached.load(moAcquire) and
-      not slot.closeOnce.exchange(true, moAcquireRelease):
-    if not slot.hooks.onClose.isNil:
-      let sRes = segmentStoreById(sid)
-      if sRes.isOk:
-        let store = sRes.value
-        discard slot.calls.fetchAdd(1'u64, moRelaxed)
-        enterExternalHookScope(store)
-        let cr =
-          try:
-            slot.hooks.onClose(slot.hooks.ctx, store)
-          finally:
-            leaveExternalHookScope(store)
-        if cr.isErr:
-          recordSegSlotError(slot, cr.error)
-          if not raw.onError.isNil:
-            raw.onError(
-              raw.errorCtx, store, slot.id, slot.name.toString(), CowHookPhase.Close, cr.error
-            )
-          closeErr = cr.error
-          hadCloseErr = true
-  releaseSegSlot(slot)
-  if hadCloseErr:
-    return err(closeErr)
-  ok(true)
+  muxDetachImpl[SegmentStore, SegmentHooks, SegmentMuxErrorProc](m.raw, id, "SegmentMux")
 
 proc setEnabled*(m: SegmentMux, id: HookId, enabled: bool): bool =
   ## Pauses or resumes slot `id` live. Returns `true` if `id` was found.
-  if m.raw.isNil:
-    return false
-  withLock m.raw.lock:
-    for i in 0 ..< m.raw.slots.len:
-      if m.raw.slots[i].id == id:
-        m.raw.slots[i].enabled = enabled
-        return true
-  false
+  muxSetEnabled(m.raw, id, enabled)
 
 proc isEnabled*(m: SegmentMux, id: HookId): bool =
   ## Returns `true` if slot `id` exists in `m` and is currently enabled.
-  if m.raw.isNil:
-    return false
-  withLock m.raw.lock:
-    for i in 0 ..< m.raw.slots.len:
-      if m.raw.slots[i].id == id:
-        return m.raw.slots[i].enabled
-  false
+  muxIsEnabled(m.raw, id)
 
 proc list*(m: SegmentMux): seq[HookSlotInfo] =
   ## Returns a point-in-time introspection snapshot of every mounted slot in
   ## execution priority order.
-  if m.raw.isNil:
-    return
-  withLock m.raw.lock:
-    result = newSeqOfCap[HookSlotInfo](m.raw.slots.len)
-    for i in 0 ..< m.raw.slots.len:
-      let s = m.raw.slots[i]
-      let hasErr = s.hasError.load(moAcquire)
-      let errKind =
-        if hasErr: CowErrorKind(s.lastErrorKind.load(moRelaxed))
-        else: cowInvalidArg
-      result.add(
-        HookSlotInfo(
-          id: s.id,
-          name: s.name.toString(),
-          priority: s.priority,
-          enabled: s.enabled,
-          critical: s.critical,
-          calls: s.calls.load(moRelaxed),
-          errors: s.errors.load(moRelaxed),
-          hasError: hasErr,
-          lastErrorKind: errKind,
-        )
-      )
+  muxList(m.raw)
 
 proc toHooks*(m: SegmentMux): SegmentHooks =
   ## Converts `m` into a Layer 0 `SegmentHooks` ready to pass to
@@ -1533,7 +1061,7 @@ proc toHooks*(m: SegmentMux): SegmentHooks =
   ## abort before passing the result to `openSegmentStore` or `add`, call `destroy(h)`.
   if m.raw.isNil:
     return default(SegmentHooks)
-  retainSegMuxState(m.raw)
+  retainMuxState(m.raw)
   SegmentHooks(
     ctx: m.raw,
     onAttach: segMuxOnAttach,
@@ -1911,6 +1439,22 @@ proc syncOnRotateOnDrop(
 ) {.nimcall, gcsafe, raises: [].} =
   syncOnRotateOnSync(ctx, s, segId)
 
+proc syncOnRotateOnCrash(
+    ctx: pointer, s: SegmentStore
+) {.nimcall, gcsafe, raises: [].} =
+  let c = cast[ptr SyncOnRotateCtx](ctx)
+  let segs = s.listSegments()
+  withLock c.lock:
+    var i = c.dirtySegs.len - 1
+    while i >= 0:
+      if not s.segmentNeedsSync(c.dirtySegs[i]):
+        c.dirtySegs[i] = c.dirtySegs[c.dirtySegs.len - 1]
+        dec c.dirtySegs.len
+      dec i
+    for id in segs:
+      if s.segmentNeedsSync(id):
+        addDirtySegLocked(c, id)
+
 proc syncOnRotateOnClose(
     ctx: pointer, s: SegmentStore
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
@@ -1966,6 +1510,7 @@ proc syncOnRotate*(syncOnClose = true): SegmentHooks =
     onSync: syncOnRotateOnSync,
     onSealIndex: syncOnRotateOnSealIndex,
     onDrop: syncOnRotateOnDrop,
+    onCrash: syncOnRotateOnCrash,
     onClose: syncOnRotateOnClose,
     onDestroy: syncOnRotateDestroy,
   )

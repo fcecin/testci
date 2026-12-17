@@ -16,6 +16,8 @@
 ##    reopens cleanly to a valid atomic prefix with zero corruption.
 
 import std/[os, tables, unittest]
+when compileOption("threads"):
+  import std/[atomics, typedthreads]
 import ../cow
 import ../cow/private/fsops
 from ../cow/segments import SegHeaderSize
@@ -656,7 +658,27 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
       check badPatch.isErr and badPatch.error.kind == cowFull and gFailTriggered
       check v.readString("k1").get() == "VAL1"
 
+      # Regression: commit(flushNow = true, sync = false) and tx.commit(flushNow = true, sync = false)
+      # on a syncOnWrite = true volume MUST still call osSync (never silently downgrade sync!).
       resetHooks()
+      armFault(dir, ffSync, after = 1, kind = cowIo, suffix = "wal.cow")
+      var bNoSync: WriteBatch
+      bNoSync.put("nosync_batch", "never")
+      let bRes = v.commit(bNoSync, flushNow = true, sync = false)
+      check bRes.isErr and bRes.error.kind == cowIo and gFailTriggered
+      check not v.exists("nosync_batch")
+      resetHooks()
+      # Heal WAL poison via save() so tx.commit test runs on healthy WAL.
+      discard v.save().get()
+      armFault(dir, ffSync, after = 1, kind = cowIo, suffix = "wal.cow")
+      let tx = v.beginTx().get()
+      tx.put("nosync_tx", "never")
+      let txRes = tx.commit(flushNow = true, sync = false)
+      check txRes.isErr and txRes.error.kind == cowIo and gFailTriggered
+      check not v.exists("nosync_tx")
+      resetHooks()
+      discard v.save().get()
+
       # Subsequent healthy delete persists immediately
       check v.del("k3").get() == true
       check v.stats().pendingOps == 0
@@ -670,3 +692,359 @@ suite "nim-cow syscall fault injection & POSIX crash-reordering model checker":
       not v2.exists("k3")
       v2.readString("k4").get() == "linked-val"
       not v2.exists("ghost")
+
+  test "iterRecords recovers brand-new segment poisoned on first append when rollback truncate fails":
+    proc runTest() =
+      let dir = getTempDir() / ("nim_cow_poison_first_seg_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      proc failSyncAndTrunc(
+          op: FsFaultOp, path: string, extra: string, arg: int64
+      ): Result[void, CowError] {.gcsafe, raises: [].} =
+        if (op == ffSync or op == ffTruncate) and
+            path.len >= 4 and path[path.len - 4 .. ^1] == ".dat":
+          return err(cowErr(cowIo, "injected " & $op & " failure on new segment"))
+        ok()
+
+      block:
+        let s = openSegmentStore(dir).get()
+        defer: s.close()
+        setFsFaultHook(failSyncAndTrunc)
+        let bad = s.append(1'u64, "hello", sync = true)
+        setFsFaultHook(nil)
+        check bad.isErr and bad.error.kind == cowIo
+        # Segment 1 is poisoned with 0 committed bytes (not in datSizes) yet >= 20B on disk.
+        check s.append(1'u64, "blocked", sync = true).error.kind == cowIo
+        check s.syncSegment(1'u64).error.kind == cowIo
+
+        # Live recovery via iterRecords MUST truncate the uncommitted file to 0 and clear poison!
+        var seen = 0
+        let rec = s.iterRecords(
+          1'u64,
+          proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+            inc seen
+            true
+        ).get()
+        check seen == 0 and rec.count == 0 and rec.validBytes == 0'i64 and rec.truncatedTail
+
+        # Subsequent append to segment 1 succeeds cleanly!
+        let loc = s.append(1'u64, "recovered-ok", sync = true).get()
+        check s.readString(loc).get() == "recovered-ok"
+
+      let s2 = openSegmentStore(dir).get()
+      defer: s2.close()
+      var seenReopen: seq[string]
+      discard s2.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          seenReopen.add(cowString(data))
+          true
+      ).get()
+      check seenReopen == @["recovered-ok"]
+    runTest()
+
+when compileOption("threads"):
+  type
+    SyncBarrierArg = object
+      volId: uint32
+      doFlush: bool
+      linkHandle: BlockRef
+      doLink: bool
+      doneOk: ptr Atomic[bool]
+
+    CloseHookOrderCtx = object
+      writesSeen: Atomic[int]
+      flushesSeen: Atomic[int]
+      closeSeen: Atomic[bool]
+      sawWriteAfterClose: Atomic[bool]
+      sawFlushAfterClose: Atomic[bool]
+
+  var
+    gBarrierActive: Atomic[bool]
+    gBarrierEntered: Atomic[bool]
+    gBarrierRelease: Atomic[bool]
+
+  proc barrierFaultHook(
+      op: FsFaultOp, path: string, extra: string, arg: int64
+  ): Result[void, CowError] {.gcsafe, raises: [].} =
+    if op == ffSync and path.len >= 7 and path[path.len - 7 .. ^1] == "wal.cow":
+      if gBarrierActive.exchange(false, moAcquireRelease):
+        gBarrierEntered.store(true, moRelease)
+        while not gBarrierRelease.load(moAcquire):
+          sleep(1)
+    ok()
+
+  proc syncBarrierWriter(a: SyncBarrierArg) {.thread, gcsafe.} =
+    let vr = volumeById(a.volId)
+    if vr.isErr:
+      return
+    let v = vr.value
+    if a.doLink:
+      let r = v.link(a.linkHandle, "k2")
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+    elif a.doFlush:
+      let r = v.flush(sync = true)
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+    else:
+      let r = v.put("k3", "v3")
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+
+  proc syncBarrierCloser(volId: uint32) {.thread, gcsafe.} =
+    let vr = volumeById(volId)
+    if vr.isOk:
+      vr.value.close()
+
+  proc orderOnWrite(
+      ctx: pointer, v: Volume, ev: VolumeWriteEvent
+  ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+    let c = cast[ptr CloseHookOrderCtx](ctx)
+    if c.closeSeen.load(moAcquire):
+      c.sawWriteAfterClose.store(true, moRelease)
+    discard c.writesSeen.fetchAdd(1, moRelaxed)
+    ok()
+
+  proc orderOnFlush(
+      ctx: pointer, v: Volume, ev: VolumeFlushEvent
+  ) {.nimcall, gcsafe, raises: [].} =
+    let c = cast[ptr CloseHookOrderCtx](ctx)
+    if c.closeSeen.load(moAcquire):
+      c.sawFlushAfterClose.store(true, moRelease)
+    discard c.flushesSeen.fetchAdd(1, moRelaxed)
+
+  proc orderOnClose(
+      ctx: pointer, v: Volume
+  ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+    cast[ptr CloseHookOrderCtx](ctx).closeSeen.store(true, moRelease)
+    ok()
+
+  suite "nim-cow lock-split concurrency under stalled fsync":
+    test "readers complete without blocking while writer is stalled inside ffSync":
+      let dir1 = getTempDir() / ("nim_cow_locksplit_flush_" & $getCurrentProcessId())
+      let dir2 = getTempDir() / ("nim_cow_locksplit_sow_" & $getCurrentProcessId())
+      if dirExists(dir1): removeDir(dir1)
+      if dirExists(dir2): removeDir(dir2)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir1): removeDir(dir1)
+        if dirExists(dir2): removeDir(dir2)
+
+      # Part A: buffered flush(sync = true) paused in ffSync MUST NOT block pure readers
+      block:
+        let v = openVolume(dir1).get()
+        defer: v.close()
+        discard v.put("k1", "v1").get()
+        discard v.flush(sync = true).get()
+        discard v.put("k2", "v2").get()
+
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+
+        var doneOk: Atomic[bool]
+        doneOk.store(false, moRelease)
+        var thr: Thread[SyncBarrierArg]
+        var joined = false
+        createThread(thr, syncBarrierWriter, SyncBarrierArg(
+          volId: v.id, doFlush: true, doneOk: addr doneOk
+        ))
+        defer:
+          gBarrierRelease.store(true, moRelease)
+          if not joined:
+            joined = true
+            joinThread(thr)
+          setFsFaultHook(nil)
+
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        # Writer is now parked inside osSync("wal.cow"): every pure reader completes immediately!
+        check v.readString("k1").get() == "v1"
+        check v.readString("k2").get() == "v2"
+        check v.exists("k1")
+        check v.stat("k1").get().size == 2'u64
+        let snap = v.snapshot().get()
+        check v.readString(v.lookupAt(snap, "k1").get()).get() == "v1"
+        v.releaseSnapshot(snap).get()
+        let cur = v.openCursor().get()
+        check cur.valid() and cur.key() == "k1"
+        cur.close()
+        check v.stats().liveKeys == 2
+
+        gBarrierRelease.store(true, moRelease)
+        joined = true
+        joinThread(thr)
+        setFsFaultHook(nil)
+        check doneOk.load(moAcquire)
+        check v.stats().pendingOps == 0
+
+      # Part B: syncOnWrite = true put paused in ffSync MUST NOT block pure readers
+      # AND MUST NOT expose the uncommitted key before fsync finishes (WAL-before-RAM)!
+      block:
+        let v2 = openVolume(dir2, syncOnWrite = true).get()
+        defer: v2.close()
+        discard v2.put("seed", "ok").get()
+
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+
+        var doneOk: Atomic[bool]
+        doneOk.store(false, moRelease)
+        var thr: Thread[SyncBarrierArg]
+        var joined = false
+        createThread(thr, syncBarrierWriter, SyncBarrierArg(
+          volId: v2.id, doFlush: false, doneOk: addr doneOk
+        ))
+        defer:
+          gBarrierRelease.store(true, moRelease)
+          if not joined:
+            joined = true
+            joinThread(thr)
+          setFsFaultHook(nil)
+
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        check v2.readString("seed").get() == "ok"
+        check not v2.exists("k3")
+        check v2.stats().liveKeys == 1
+
+        gBarrierRelease.store(true, moRelease)
+        joined = true
+        joinThread(thr)
+        setFsFaultHook(nil)
+        check doneOk.load(moAcquire)
+        check v2.readString("k3").get() == "v3"
+        check v2.stats().pendingOps == 0
+
+    test "link() of snapshot-only BlockRef under syncOnWrite survives concurrent releaseSnapshot during ffSync":
+      let dir = getTempDir() / ("nim_cow_link_snap_race_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      block:
+        let v = openVolume(dir, syncOnWrite = true).get()
+        defer: v.close()
+        discard v.put("k1", "snap-only-payload").get()
+        let snap = v.snapshot().get()
+        let h = v.lookupAt(snap, "k1").get()
+        discard v.del("k1").get() # h is now owned solely by snap!
+
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+
+        var doneOk: Atomic[bool]
+        doneOk.store(false, moRelease)
+        var thr: Thread[SyncBarrierArg]
+        var joined = false
+        createThread(thr, syncBarrierWriter, SyncBarrierArg(
+          volId: v.id, doLink: true, linkHandle: h, doneOk: addr doneOk
+        ))
+        defer:
+          gBarrierRelease.store(true, moRelease)
+          if not joined:
+            joined = true
+            joinThread(thr)
+          setFsFaultHook(nil)
+
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        # Release the sole snapshot owner while link() is blocked inside unlocked osSync!
+        v.releaseSnapshot(snap).get()
+
+        gBarrierRelease.store(true, moRelease)
+        joined = true
+        joinThread(thr)
+        setFsFaultHook(nil)
+
+        check doneOk.load(moAcquire)
+        check v.readString("k2").get() == "snap-only-payload"
+        check v.stats().liveBlocks == 1
+
+      let vReopen = openVolume(dir).get()
+      defer: vReopen.close()
+      check vReopen.readString("k2").get() == "snap-only-payload"
+
+    test "close(flushFirst = false) synchronizes on writeLock so in-flight syncOnWrite hooks run before onClose":
+      let dir = getTempDir() / ("nim_cow_close_sync_race_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      var hctx: CloseHookOrderCtx
+      let v = openVolume(
+        dir,
+        syncOnWrite = true,
+        hooks = VolumeHooks(
+          ctx: addr hctx,
+          onWrite: orderOnWrite,
+          onFlush: orderOnFlush,
+          onClose: orderOnClose,
+        ),
+      ).get()
+
+      gBarrierEntered.store(false, moRelease)
+      gBarrierRelease.store(false, moRelease)
+      gBarrierActive.store(true, moRelease)
+      setFsFaultHook(barrierFaultHook)
+
+      var doneOk: Atomic[bool]
+      doneOk.store(false, moRelease)
+      var writerThr: Thread[SyncBarrierArg]
+      var closerThr: Thread[uint32]
+      var wJoined = false
+      var cJoined = false
+      createThread(writerThr, syncBarrierWriter, SyncBarrierArg(
+        volId: v.id, doFlush: false, doneOk: addr doneOk
+      ))
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        if not wJoined:
+          wJoined = true
+          joinThread(writerThr)
+        if not cJoined:
+          cJoined = true
+          joinThread(closerThr)
+        setFsFaultHook(nil)
+
+      while not gBarrierEntered.load(moAcquire):
+        sleep(1)
+
+      createThread(closerThr, syncBarrierCloser, v.id)
+      sleep(20)
+      # Closer MUST NOT fire onClose while writer is still finishing its unlocked sync!
+      check not hctx.closeSeen.load(moAcquire)
+
+      gBarrierRelease.store(true, moRelease)
+      wJoined = true
+      joinThread(writerThr)
+      cJoined = true
+      joinThread(closerThr)
+      setFsFaultHook(nil)
+
+      check doneOk.load(moAcquire)
+      check hctx.writesSeen.load(moAcquire) == 1
+      check hctx.flushesSeen.load(moAcquire) == 1
+      check hctx.closeSeen.load(moAcquire)
+      check not hctx.sawWriteAfterClose.load(moAcquire)
+      check not hctx.sawFlushAfterClose.load(moAcquire)

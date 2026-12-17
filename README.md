@@ -10,10 +10,10 @@
 
 **Embedded Copy-on-Write persistent memory and append-only cold segment archives for Nim.**
 
-`nim-cow` is a small, zero-async-runtime Nim storage library with two complementary primitives:
+`nim-cow` is a zero-async-runtime Nim storage library with two complementary primitives:
 
 - **In-memory Copy-on-Write key-value store (`Volume` + `Collection[T]`):** working state lives in off-GC libc RAM behind a persistent path-copying B-tree with O(1) MVCC snapshots, 24-byte POD `BlockRef` / 16-byte `SnapId` handles, serializable multi-key optimistic transactions (`VolumeTx` / `transact` / `withTx`), sequential CRC32 WAL persistence, and streaming non-blocking CoW snapshot compaction (`save()`).
-- **Append-only cold segment archive (`SegmentStore` + `ZoneMap`):** larger history and blobs live on disk in sequential CRC32-framed `.dat` files + sealed `.idx` sidecars, read concurrently via unlocked `pread()` riding the OS page cache, pruned with min/max + Bloom `ZoneMap` summaries, and reclaimed in O(1) via `dropSegment()`.
+- **Append-only cold segment archive (`SegmentStore` + `SegmentZoneMap`):** larger history and blobs live on disk in sequential CRC32-framed `.dat` files + sealed `.idx` sidecars, read concurrently via unlocked `pread()` riding the OS page cache, pruned with min/max + Bloom `SegmentZoneMap` summaries, and reclaimed in O(1) via `dropSegment()`.
 - **Composable zero-thread policies (`cow/hooks`):** configure durability, compaction, and cold retention once at open (`syncOnWrite = true`, `manualFlush()`, `writeThrough()`, `coalescedFlush()`, `walCompactor()`, `retentionBudget()`, `syncOnRotate()`), or compose custom replication and telemetry pipelines inside `VolumeMux` / `SegmentMux`.
 
 Read the **[Guide (`docs/index.html`)](https://fcecin.github.io/nim-cow/)** or the **[Policies & Operational Guide](docs/POLICIES.md)**.
@@ -28,18 +28,18 @@ Read the **[Guide (`docs/index.html`)](https://fcecin.github.io/nim-cow/)** or t
   - `snapshot()` increments a persistent B-tree root refcount in O(1).
   - `clone(src, dst)` shares physical block storage in O(1) in RAM and logs a compact `Clone` WAL op; `save()` deduplicates shared blocks on disk.
   - `patch(key, offset, delta)` updates in place when unshared (advancing `gen` so pre-patch `BlockRef`s return `cowStaleHandle`) or copies on write automatically when shared.
-  - `beginTx()` / `transact()` / `withTx` run serializable optimistic multi-key transactions over an O(1) MVCC snapshot, validating every read key's `(existed, version, slot, gen)` atomically under `vol.lock` (defeating delete-and-recreate ABA and write skew).
+  - `beginTx()` / `transact()` / `withTx` run serializable optimistic multi-key transactions over an O(1) MVCC snapshot, validating every read key's `(existed, version, slot, gen)` atomically under the volume lock (defeating delete-and-recreate ABA and write skew).
 - **Checked raw-FD durability & crash recovery:**
-  - Direct OS descriptors (`open`/`write`/`pread`/`fsync`/`ftruncate` with `O_CLOEXEC`, `EINTR` retry loops, `_FILE_OFFSET_BITS=64` on 32-bit POSIX, and `F_FULLFSYNC` on macOS; `CreateFileW`/`WriteFile`/`FlushFileBuffers`/`SetEndOfFile`/`MoveFileExW` on Windows).
+  - Direct OS descriptors (`open`/`write`/`pread`/`fsync`/`ftruncate` with `O_CLOEXEC`, `EINTR` retry loops, `_FILE_OFFSET_BITS=64` on 32-bit Linux, and `F_FULLFSYNC` on macOS; `CreateFileW`/`WriteFile`/`FlushFileBuffers`/`SetEndOfFile`/`MoveFileExW` on Windows).
   - Strict WAL-before-RAM durability via `openVolume(dir = ..., syncOnWrite = true)`, `vol.commit(batch, flushNow = true)`, `tx.commit(flushNow = true)`, or `col.put(..., flushNow = true)`.
   - Streaming non-blocking CoW `save()` (64 KiB rolling-CRC buffer, 64-block batched reader pins, atomic `snapshot.cow.tmp -> fsync -> rename -> fsyncDir`, atomic WAL tail compaction when concurrent flushes land mid-save) and streaming `openVolume()` / `crash()` disk recovery.
-  - Rollback on `ENOSPC`/`EIO`, fsync-error poisoning (preventing blind retry after a failed `fsync` from certifying lost writes), strict `fsyncDir` error propagation (never swallowing `EROFS` or `EBADF`), exclusive `<dir>/.lock`, per-frame `headerCrc` + IEEE CRC32 distinguishing torn EOF tails from mid-file bit-flips, and single-leader log shipping (`exportFramesEx` / `applyFrames` / `exportSnapshot` / `applySnapshot`).
+  - Rollback on `ENOSPC`/`EIO`, fsync-error poisoning (preventing blind retry after a failed `fsync` from certifying lost writes), strict `fsyncDir` error propagation (never swallowing `EROFS` or `EBADF`), exclusive `<dir>/.lock`, per-frame `headerCrc` + IEEE CRC32 distinguishing torn EOF tails from mid-file bit-flips (ignoring obsolete WAL corruption strictly `<= snapshot.cow`'s sequence number when `snapshot.cow` is intact), and single-leader log shipping (`exportFramesEx` / `applyFrames` / `exportSnapshot` / `applySnapshot`).
 - **Typed collections, self-describing binary codec & cold archives:**
   - `cow/keyenc`: order-preserving binary tuple encoding (`bool`, `int8..int64`, `uint8..uint64`, canonical `float32`/`float64`, ascending/descending strings and numbers).
-  - `cow/codec`: zero-dependency portable little-endian codec using self-describing length-prefixed named fields for `object` types — adding defaultable fields, removing fields, or reordering fields decodes cleanly without rewriting existing data. Includes `cowInspectObject` for schema-free offline field inspection, strict scalar/float range checks, holey enum checks, depth limits, and symmetric encode/decode byte budgets.
-  - `cow/index`: atomic secondary-indexed `Collection[T]` with per-namespace write serialization, versioned index catalog (`IndexDef.version`), crash-atomic shadow-generation `rebuildIndex` / `autoSyncIndexes`, `verifyCollection` integrity checking, and O(min * log max) ZigZag `intersect`.
-  - `cow/segments` + `cow/zonemap`: append-only `CREC` header-CRC + payload-CRC32 cold segments with unlocked concurrent `pread()` via a refcounted read-FD LRU, sealed `.idx` immutability, `.drop` crash markers, atomic `meta_*.meta` files, and content-fingerprinted min/max + Bloom zone maps.
-- **Deterministic fault simulation & crash-model testing:** `crash(corruptTail = true)`, `injectBitRot(h)`, `maxBytes` quotas, plus compile-time `-d:cowFaultHooks` syscall fault injection and a POSIX crash-reordering test harness (`tests/test_cow_crash_model.nim`).
+  - `cow/codec`: zero-dependency portable little-endian codec using self-describing length-prefixed named fields for `object` types (trading modest per-field name/length byte overhead for automatic schema evolution: adding defaultable fields, removing fields, or reordering fields decodes cleanly without rewriting existing data; pass custom encoders to `openCollection` or `putVal` for dense fixed-layout records). Includes `cowInspectObject` for schema-free offline field inspection, strict scalar/float range checks, holey enum checks, depth limits, and symmetric encode/decode byte budgets.
+  - `cow/index`: atomic secondary-indexed `Collection[T]` with per-namespace write serialization, versioned index catalog (`IndexDef.version`) with ABA-free per-handle prefix caching, crash-atomic shadow-generation `rebuildIndex` / `autoSyncIndexes`, `verifyCollection` integrity checking, and O(min * log max) ZigZag `intersect`.
+  - `cow/segments` + `cow/zonemap`: append-only `CREC` header-CRC + payload-CRC32 cold segments with unlocked concurrent `pread()` via a configurable refcounted read-FD LRU (`maxOpenReadFds`), sealed `.idx` immutability, `.drop` crash markers, atomic `meta_*.meta` files, and content-fingerprinted min/max + Bloom `SegmentZoneMap` summaries.
+- **Deterministic fault simulation & crash-model testing:** `crash(corruptTail = true)`, `injectBitRot(h)`, `maxBytes` & `maxKeys` quotas, plus compile-time `-d:cowFaultHooks` syscall fault injection and a POSIX crash-reordering test harness (`tests/test_cow_crash_model.nim`).
 
 ---
 
@@ -167,8 +167,9 @@ Importing `cow` re-exports all public modules while keeping internal storage plu
 | `releaseSnapshot()` / `cursor.close()` | **O(1)** uncontended / **O(M log N)** | Frees only nodes whose refcount reaches 0 (`M` = keys mutated while pinned). |
 | `lookup()`, `lookupAt()`, `put()`, `del()`, `patch()` | **O(log N)** | Path-copies shared B-tree nodes only along the modified root-to-leaf path. |
 | `clone(src, dst)` | **O(1)** | Physical block sharing in RAM and compact `Clone` WAL op; deduplicated in `save()`. |
-| `readView(h, visitor)` | **O(1)** lock + **O(len)** unlocked | Pins `readerRefs` briefly under `vol.lock`; CRC32 verification and `visitor` run unlocked across threads. `VolumeCursor` iteration is lock-free. |
-| `save()` (healthy disk volume) | **O(N)** unlocked streaming | Streams via 64 KiB rolling-CRC buffer over an internal CoW snapshot while readers, writers, and `flush()` continue; acquires `vol.lock` briefly for 64-block pins and final atomic rename / WAL compaction. |
+| `readView(h, visitor)` | **O(1)** lock + **O(len)** unlocked | Pins `readerRefs` briefly under the inner state lock; CRC32 verification and `visitor` run unlocked across threads. `VolumeCursor` iteration is lock-free, and pure reads never block on writer `fsync()`, WAL compaction, or `exportSnapshot()`. |
+| `flush(sync = true)` / `syncOnWrite = true` | **O(bytes)** WAL append + `fsync` | Serializes writers on an outer `writeLock` while releasing the inner state lock during disk writes and `fsync` (when `maxBytes == 0`), so concurrent readers keep reading at RAM speed. |
+| `save()` (healthy disk volume) | **O(N)** unlocked streaming | Streams via 64 KiB rolling-CRC buffer over an internal CoW snapshot while readers, writers, and `flush()` continue; acquires the inner state lock briefly for 64-block pins and final metadata swap while atomic rename and WAL tail compaction run under `writeLock` with readers unblocked. |
 | `SegmentStore.read(loc)` | **O(1)** lock + **O(len)** unlocked | Pins a refcounted read-FD LRU entry under store lock; `verifyDataFile`, `pread()`, and CRC32 run concurrently unlocked. |
 | `Collection.intersect(terms)` | **O(min * log max)** | Leapfrog `seek(prefix & maxPk)` over lock-free MVCC cursors. |
 
@@ -192,7 +193,7 @@ Every fallible core API returns `Result[T, CowError]` (`cow/sugar` wraps failure
 | `cowStaleHandle` | `BlockRef` or `SnapId` invalidated by delete, in-place patch, close, or crash |
 | `cowVersionMismatch` | Optimistic CAS `putIfVersion` or `VolumeTx` read-set conflict |
 | `cowAlreadyLocked` | Directory `<dir>/.lock` is held by another handle or process |
-| `cowFull` | `maxBytes` quota, disk `ENOSPC`/`EDQUOT`, or 4 GiB wire/block limit exceeded |
+| `cowFull` | `maxBytes` or `maxKeys` quota, disk `ENOSPC`/`EDQUOT`, or 4 GiB wire/block limit exceeded |
 | `cowBitRot` | Per-block or per-record IEEE CRC32 mismatch on read |
 | `cowCorrupt` | Corrupted WAL, snapshot, segment, index, or zone map on disk |
 | `cowSeqGap` | Replication sequence gap, duplicate/out-of-order frame, or snapshot catch-up required |
@@ -205,7 +206,7 @@ Every fallible core API returns `Result[T, CowError]` (`cow/sugar` wraps failure
 ## Limits & Scope
 
 - **Single-process exclusive ownership:** `<dir>/.lock` enforces one active `Volume` or `SegmentStore` handle per directory; `nim-cow` is not a multi-process shared-disk database.
-- **In-memory hot working set:** `Volume` holds its live key tree and block arena in RAM (streaming `save()` and `openVolume()` avoid multi-copy whole-file RAM spikes, while live keys still reside in memory). Keep `Volume` sized to working state and store multi-gigabyte cold history in `SegmentStore`.
+- **In-memory hot working set:** `Volume` holds its live key tree and block arena in RAM (streaming `save()` and `openVolume()` avoid multi-copy whole-file RAM spikes, while live keys still reside in memory). Set `maxBytes` to cap live payload bytes and `maxKeys` to cap total live keys (including 0-byte values and `Collection[T]` secondary-index entries), and store multi-gigabyte cold history in `SegmentStore`.
 - **4 GiB per-item ceiling:** Individual blocks, single WAL frames, and single `.dat` segment files use 32-bit length fields (`< 4 GiB`). Rotate to ascending `segId`s for larger cold archives.
 - **Replication model:** `exportFramesEx` / `applyFrames` / `exportSnapshot` / `applySnapshot` provide single-leader WAL/snapshot log shipping to standby followers, not multi-leader consensus or automatic failover.
 - **Transaction scope:** `VolumeTx` / `transact` / `withTx` provide ABA-free optimistic serializability over point reads (`exists`, `readBytes`, `readString`, `readVal`) on raw `Volume` keys; they do not provide range-predicate/phantom serializability or participate in `Collection[T]` secondary-index mutations.

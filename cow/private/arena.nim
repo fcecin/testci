@@ -333,20 +333,12 @@ proc patchBlock*(
   let oldLen = int(oldLen64)
   let newLen = int(newLen64)
 
-  # Fast path: sole unshared owner with sufficient capacity -> mutate in place!
-  if oldHdr.logicalRefs == 1 and oldHdr.readerRefs == 0 and newLen64 <= uint64(oldHdr.cap):
-    let growth = newLen64 - oldLen64
-    let used = arena.activeBytes()
-    if growth > 0'u64 and arena.maxBytes > 0'u64 and (growth > arena.maxBytes or used > arena.maxBytes - growth):
-      return err(cowErr(cowFull, "volume full (ENOSPC)"))
+  # Fast path: sole unshared owner with unchanged length -> mutate in place!
+  if oldHdr.logicalRefs == 1 and oldHdr.readerRefs == 0 and newLen64 == oldLen64:
     let dp = dataPtr(oldHdr)
     let offInt = int(offset)
-    if offInt > oldLen:
-      zeroMem(addr dp[oldLen], offInt - oldLen)
     if delta.len > 0:
       copyMem(addr dp[offInt], unsafeAddr delta[0], delta.len)
-    oldHdr.len = uint32(newLen64)
-    arena.liveBytes += growth
     oldHdr.crc = crc32(dp, newLen)
     # Advance generation so pre-patch BlockRefs fail cleanly with cowStaleHandle!
     arena.slots[idx].gen = nextGen(arena.slots[idx].gen)

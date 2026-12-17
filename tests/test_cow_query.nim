@@ -1061,3 +1061,65 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
         autoSyncIndexes = true,
       ).get()
       check cOld.verifyCollection().error.kind == cowSchemaMismatch
+
+    # Regression (Slice 2): ABA-free IndexCatalog cache stays coherent across two
+    # Collection handles on rebuildIndex, schema growth (autoSyncIndexes), dropIndex,
+    # and pinned snapshot queries across generations.
+    block:
+      let vol = openVolume().get()
+      defer: vol.close()
+      let idxValley = @[indexDef[PlotV2]("by_valley", func(p: PlotV2): seq[string] = @[p.valley])]
+      let idxBoth = @[
+        indexDef[PlotV2]("by_valley", func(p: PlotV2): seq[string] = @[p.valley]),
+        indexDef[PlotV2]("by_crop", func(p: PlotV2): seq[string] = @[p.crop]),
+      ]
+      let c1 = openCollection[PlotV2](vol, "cache_coh", indexes = idxValley).get()
+      let c2 = openCollection[PlotV2](vol, "cache_coh", indexes = idxValley).get()
+
+      c1.put("p1", PlotV2(valley: "north", crop: "apples")).get()
+      # Populate c1's catalog cache on query + write.
+      check c1.queryExact("by_valley", "north").get().len == 1
+      let snapGen1 = vol.snapshot().get()
+      defer: discard vol.releaseSnapshot(snapGen1)
+
+      # c2 rebuilds "by_valley" -> new catalog generation (same key, same size, new version/gen!).
+      discard c2.rebuildIndex("by_valley").get()
+
+      # c1 MUST detect the catalog version/block change, invalidate cache, and write/query gen 2!
+      c1.put("p2", PlotV2(valley: "north", crop: "pears")).get()
+      let liveNorth = c1.queryExact("by_valley", "north").get()
+      check liveNorth.len == 2
+      check c1.queryPrefix("by_valley", "nor").get().len == 2
+      check c1.verifyCollection().get() == 2
+
+      # Even after c1's cache moved to gen 2, snapGen1 still sees only p1!
+      check c1.getAt(snapGen1, "p1").get().crop == "apples"
+      check c1.getAt(snapGen1, "p2").error.kind == cowNotFound
+
+      # c3 grows schema via autoSyncIndexes = true -> c1 MUST reject writes with cowSchemaMismatch,
+      # while read queries on the unchanged "by_valley" index continue to see valid data.
+      discard openCollection[PlotV2](
+        vol, "cache_coh", indexes = idxBoth, autoSyncIndexes = true
+      ).get()
+      check c1.put("p3", PlotV2(valley: "south", crop: "oats")).error.kind == cowSchemaMismatch
+      check c1.queryExact("by_valley", "north").get().len == 2
+
+      # Reopening with idxValley + autoSyncIndexes=true removes "by_crop" -> c1 writes succeed again!
+      let c3Back = openCollection[PlotV2](
+        vol, "cache_coh", indexes = idxValley, autoSyncIndexes = true
+      ).get()
+      discard c3Back.dropIndex("by_crop").get()
+      c1.put("p3", PlotV2(valley: "south", crop: "oats")).get()
+      check c1.queryExact("by_valley", "south").get().len == 1
+      check c1.verifyCollection().get() == 3
+
+      # c4 bumps "by_valley" to version = 2 -> even read-only query on c1 MUST fail with cowSchemaMismatch!
+      let c4 = openCollection[PlotV2](
+        vol,
+        "cache_coh",
+        indexes = @[indexDef[PlotV2]("by_valley", func(p: PlotV2): seq[string] = @[p.valley], version = 2'u32)],
+        autoSyncIndexes = true,
+      ).get()
+      check c1.queryExact("by_valley", "south").error.kind == cowSchemaMismatch
+      check c4.queryExact("by_valley", "south").get().len == 1
+      check c4.verifyCollection().get() == 3

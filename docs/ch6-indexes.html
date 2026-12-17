@@ -58,10 +58,10 @@
 
       <p>
         Inside a <code>Volume</code>, you can store ordinary Nim <code>object</code> values in a
-        <code>Collection[T]</code> opened with <code>openCollection[Plot](vol, "plots", indexes = ...).get()</code>.
-        A <code>Collection[T]</code> places its records under that namespace prefix, serializes fields
-        automatically into portable binary bytes, and updates every secondary index atomically whenever you write
-        or delete a record.
+        <code>Collection[T]</code> opened with <code>openCollection[Plot](vol, "plots", indexes = ...).get()</code>,
+        where <code>"plots"</code> names the collection's namespace prefix inside the volume. A
+        <code>Collection[T]</code> stores its records under that prefix, serializes fields automatically into
+        portable binary bytes, and updates every secondary index atomically whenever you write or delete a record.
       </p>
 
       <p>
@@ -162,7 +162,7 @@ north + apples:
       <h2 id="zigzag-intersection">ZigZag intersection</h2>
 
       <p>
-        Notice how <code>intersect</code> answers multi-index queries without loading whole lists into memory.
+        <code>intersect</code> answers multi-index queries without loading whole lists into memory.
         Because each index keeps matching primary keys sorted (<code>by_valley="north"</code> holds
         <code>[p1, p3, p4]</code> and <code>by_crop="apples"</code> holds <code>[p1, p2, p4]</code>),
         <code>intersect</code> opens one cursor per index and seeks the lagging cursor straight to the leading
@@ -230,10 +230,21 @@ north + apples:
       <p>
         Calling <code>v2.dropIndex("by_crop").get()</code> is the explicit cleanup helper for any undeclared or
         orphaned index entries (returning the removed entry count, which is <code>0</code> once already cleared
-        and discarded below). The default binary codec encodes object fields by name with length prefixes, so
-        adding new defaultable fields, removing retired fields, or reordering fields on <code>Plot</code> also
-        decodes existing records automatically without rewriting them, and <code>v2.verifyCollection()</code>
-        checks that every primary record and secondary index entry match 1:1.
+        and discarded below).
+      </p>
+
+      <p>
+        The default binary codec encodes object fields by name with length prefixes, so adding new defaultable
+        fields, removing retired fields, or reordering fields on <code>Plot</code> decodes existing records
+        automatically without rewriting existing records. Calling <code>v2.verifyCollection().get()</code> checks
+        that every primary record and secondary index entry match 1:1 (returning the verified record count).
+      </p>
+
+      <p>
+        The program below opens a fresh <code>./coop_v2</code> folder with <code>deleteData = true</code>, writes
+        two plots under the first index schema, then reopens <code>./coop_v2</code> with
+        <code>autoSyncIndexes = true</code> to migrate, verifies the collection, and calls <code>vol.sync()</code>
+        so the updated index catalog persists to disk.
       </p>
 
       <pre><code>import cow
@@ -281,6 +292,8 @@ withVolume(vol, "coop_v2"):
     autoSyncIndexes = true,
   ).get()
   discard v2.dropIndex("by_crop").get()
+  discard v2.verifyCollection().get()
+  vol.sync()
 
   var lo = newKeyEncoder()
   lo.addString("north"); lo.addU32(1'u32)

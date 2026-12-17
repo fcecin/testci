@@ -114,11 +114,14 @@ bit-rot caught: true</code></pre>
       </p>
 
       <p>
-        Because callbacks can run concurrently from any thread writing to the volume, a custom observer wraps a
-        non-raising <code>{.nimcall, gcsafe, raises: [].}</code> procedure taking a user <code>ctx: pointer</code>
-        and a <code>VolumeWriteEvent</code> (returning <code>ok()</code>) inside
-        <code>VolumeHooks(ctx: addr writes, onWrite: countWrite)</code>, using an <code>Atomic[int]</code>
-        counter so concurrent thread increments stay race-free.
+        Because callbacks can run concurrently from any thread writing to the volume, the program imports
+        <code>std/atomics</code> and wraps a non-raising <code>{.nimcall, gcsafe, raises: [].}</code> procedure
+        taking a user <code>ctx: pointer</code> and a <code>VolumeWriteEvent</code> (returning <code>ok()</code>)
+        inside <code>VolumeHooks(ctx: addr writes, onWrite: countWrite)</code>. Inside <code>countWrite</code>,
+        <code>fetchAdd(1, moRelaxed)</code> increments the <code>Atomic[int]</code> counter without data races,
+        and <code>writes.load(moAcquire)</code> reads the final total after closing. As in Chapter 2,
+        <code>walCompactor</code> takes an <code>onError</code> callback (<code>onCompactError</code>) so
+        compaction failures are reported explicitly.
       </p>
 
       <p>
@@ -129,6 +132,14 @@ bit-rot caught: true</code></pre>
       <pre><code>import std/atomics
 import cow
 
+proc onCompactError(
+    ctx: pointer, v: Volume, err: CowError
+) {.nimcall, gcsafe, raises: [].} =
+  try:
+    stderr.writeLine("compaction failed: ", $err)
+  except IOError:
+    discard
+
 proc countWrite(
     ctx: pointer, v: Volume, ev: VolumeWriteEvent
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
@@ -136,12 +147,14 @@ proc countWrite(
   ok()
 
 var writes: Atomic[int]
-var mux = newVolumeMux()
+let mux = newVolumeMux()
 discard mux.add(
   coalescedFlush(maxOps = 4), name = "flush", priority = 0
 ).get()
 discard mux.add(
-  walCompactor(maxWalBytes = 64 * 1024), name = "compact", priority = 10
+  walCompactor(maxWalBytes = 64 * 1024, onError = onCompactError),
+  name = "compact",
+  priority = 10,
 ).get()
 let counterId = mux.add(
   VolumeHooks(ctx: addr writes, onWrite: countWrite),

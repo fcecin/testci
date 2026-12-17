@@ -1,7 +1,7 @@
 # Package
 version       = "0.1.0"
 author        = "Fabiana Cecin"
-description   = "Single-level Copy-on-Write persistent shared memory for Nim: generational binary handles, MVCC snapshots, CRC32 WAL, zero-copy cross-thread sharing, and deterministic crash/fault simulation."
+description   = "Embedded Copy-on-Write persistent memory (Volume, MVCC snapshots, OCC transactions, Collection[T] secondary indexes, self-describing cow/codec) and append-only cold segment archives (SegmentStore, SegmentZoneMap, composable cow/hooks) for Nim."
 license       = "Unlicense"
 skipDirs      = @["tests", "examples", "docs", "local", "build", "tmp"]
 

@@ -118,10 +118,13 @@
       </p>
 
       <p>
-        To query those zone maps across restarts, the first block saves <code>maps</code> atomically via
-        <code>segs.saveZoneMaps(maps).get()</code> (passing <code>deleteData = true</code> so re-running starts
-        from a clean <code>./shelves</code> folder). The second block reopens <code>./shelves</code> and reloads
-        them with <code>segs.loadZoneMaps().get()</code>.
+        To query those zone maps across restarts, the first block passes <code>deleteData = true</code> so
+        re-running starts from a clean <code>./shelves</code> folder. Rotating from <code>2022</code> to
+        <code>2023</code> to <code>2024</code> automatically synced segments <code>2022</code> and
+        <code>2023</code> via <code>syncOnRotate()</code>; calling <code>segs.syncSegment(2024'u64).get()</code>
+        syncs the active <code>2024</code> segment before saving <code>maps</code> atomically via
+        <code>segs.saveZoneMaps(maps).get()</code>. The second block reopens <code>./shelves</code> and reloads
+        the zone maps with <code>segs.loadZoneMaps().get()</code>.
       </p>
 
       <p>
@@ -158,6 +161,7 @@ withSegmentStore(
     zm.observeField("crop", item[1])
     zm.observeLoc(item[2])
     maps.add(zm)
+  segs.syncSegment(2024'u64).get()
   segs.saveZoneMaps(maps).get()
 
 withSegmentStore(segs, "shelves"):
@@ -179,8 +183,9 @@ withSegmentStore(segs, "shelves"):
 read from 2024: Oct 14: Apples 42</code></pre>
 
       <p>
-        If a segment file on disk changed size or contents after its zone map was saved, <code>loadZoneMaps</code>
-        marks that map stale so queries conservatively scan that segment rather than missing new records.
+        If a segment file on disk was appended to or dropped and rewritten after its zone map was saved,
+        <code>loadZoneMaps</code> marks that map stale so queries conservatively scan that segment rather than
+        missing new records.
       </p>
 
       <figure class="tv" id="zonemap-tv" aria-label="Animated diagram of ZoneMap and Bloom pruning followed by a single cold pread">

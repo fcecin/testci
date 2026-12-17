@@ -29,32 +29,31 @@
       </div>
 
       <p>
-        A lot of storage ideas come down to combining a few well-understood building blocks in a clean way.
-      </p>
-
-      <p>
-        Write-ahead logs and periodic snapshots make in-memory state crash-recoverable without mutating complex
-        pages in place. Copy-on-Write B-trees let readers inspect frozen point-in-time snapshots across threads
-        while writers move forward along path-copied branches.
+        Write-ahead logs and periodic snapshots make in-memory state crash-recoverable without overwriting complex
+        structures in place. Copy-on-Write B-trees let readers inspect frozen point-in-time snapshots across
+        threads while writers move forward along path-copied branches.
       </p>
 
       <p>
         When historical data outgrows RAM, append-only immutable segment files let the operating system's page
-        cache serve cold reads through <code>pread</code>, while compact per-segment zone maps and Bloom filters
-        skip files that cannot match a query and O(1) segment drops reclaim expired space cleanly.
+        cache serve cold reads through <code>pread</code>. Compact per-segment zone maps and Bloom filters skip
+        files that cannot match a query, and constant-time segment drops reclaim expired space without compaction.
       </p>
 
       <p>
         <code>nim-cow</code> puts those pieces together as an embedded Nim library with no separate daemon and no
-        async runtime requirement: instead of replaying serialized application commands (which couples old
-        journals to old code), it journals data mutations and atomic multi-key frames in self-describing binary
-        logs, encodes record fields by name so schemas can evolve cleanly, and streams compacted snapshots over
+        async runtime requirement.
+      </p>
+
+      <p>
+        <code>nim-cow</code> journals data mutations and atomic multi-key frames in checksummed binary logs,
+        encodes record fields by name so schemas can evolve over time, and streams compacted snapshots over
         Copy-on-Write roots.
       </p>
 
       <p>
         The goal is modest: let an ordinary program keep its working state in off-GC memory, commit changes
-        cleanly to a directory on disk, offload cold history to append-only segments, and ship checksummed logs
+        safely to a directory on disk, offload cold history to append-only segments, and ship checksummed logs
         to a standby neighbor when needed.
       </p>
 

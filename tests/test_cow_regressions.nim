@@ -1533,3 +1533,168 @@ suite "nim-cow adversarial regression suite":
     check not compiles(cowDecode[seq[DistZeroBytes]](@[]))
     check not compiles(cowEncode(default(seq[Arr2OfZeroBytes])))
     check not compiles(cowDecode[seq[Arr2OfZeroBytes]](@[]))
+
+  test "Pass 8 regressions: callback handle-drop UAFs, holey enum defaults, re-entrant close hook order, empty VolumeTx validation, and CWAL torn-tail budget":
+    # 1. Dropping the last Volume handle inside readView / readKeyView must NOT UAF or leak.
+    block:
+      var v = openVolume().get()
+      let h = v.put("k", "hello").get()
+      var got = ""
+      let r1 = v.readView(
+        h,
+        proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            got = cowString(bytes)
+            v = Volume()
+      )
+      check r1.isOk and got == "hello"
+
+      var v2 = openVolume().get()
+      discard v2.put("k2", "world").get()
+      var got2 = ""
+      let r2 = v2.readKeyView(
+        "k2",
+        proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            got2 = cowString(bytes)
+            v2 = Volume()
+      )
+      check r2.isOk and got2 == "world"
+
+    # 2. Dropping the last SegmentStore handle inside iterRecords must NOT UAF (RAM & disk).
+    let tmpIterDrop = getTempDir() / ("cow_p8_iterdrop_" & $epochTime().int64)
+    removeDir(tmpIterDrop)
+    defer: removeDir(tmpIterDrop)
+    for dir in ["", tmpIterDrop]:
+      var s = openSegmentStore(dir = dir, deleteData = dir.len > 0).get()
+      discard s.append(1'u64, "rec1").get()
+      var seen = ""
+      let ir = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            seen = cowString(data)
+            s = SegmentStore()
+          true,
+      )
+      check ir.isOk and seen == "rec1"
+
+    # 3. Holey enum with tuple-negative / const-ordinal must NOT fabricate illegal 0 default;
+    #    zero-containing enum subrange MUST allow default on schema evolution.
+    block:
+      const BaseOrd = 10
+      type
+        TupleNegEnum = enum
+          tneErr = (-1, "err")
+          tneOk = (1, "ok")
+        ConstEnum = enum
+          ceA = BaseOrd
+          ceB = 20
+        Palette = enum
+          palRed = 0
+          palGreen = 1
+          palBlue = 2
+        WarmPalette = range[palRed .. palGreen]
+        V1 = object
+          id*: int
+        V2Neg = object
+          id*: int
+          st*: TupleNegEnum
+        V2Const = object
+          id*: int
+          code*: ConstEnum
+        V2Sub = object
+          id*: int
+          color*: WarmPalette
+      let rawV1 = cowEncode(V1(id: 42))
+      check cowDecode[V2Neg](rawV1).error.kind == cowCodec
+      check cowDecode[V2Const](rawV1).error.kind == cowCodec
+      let decSub = cowDecode[V2Sub](rawV1).get()
+      check decSub.id == 42 and decSub.color == palRed
+
+    # 4. Re-entrant v.close() inside onWrite/onFlush must NEVER fire onFlush/onSave after onClose.
+    let tmpHookOrder = getTempDir() / ("cow_p8_hookorder_" & $epochTime().int64)
+    removeDir(tmpHookOrder)
+    defer: removeDir(tmpHookOrder)
+    block:
+      var events: seq[string]
+      proc cbWrite(ctx: pointer, v: Volume, ev: VolumeWriteEvent): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        cast[ptr seq[string]](ctx)[].add("write")
+        v.close()
+        ok()
+      proc cbFlush(ctx: pointer, v: Volume, ev: VolumeFlushEvent) {.nimcall, gcsafe, raises: [].} =
+        cast[ptr seq[string]](ctx)[].add("flush")
+      proc cbSave(ctx: pointer, v: Volume, ev: VolumeSaveEvent) {.nimcall, gcsafe, raises: [].} =
+        cast[ptr seq[string]](ctx)[].add("save")
+      proc cbClose(ctx: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+        cast[ptr seq[string]](ctx)[].add("close")
+        ok()
+      let v = openVolume(
+        dir = tmpHookOrder,
+        deleteData = true,
+        syncOnWrite = true,
+        autoCompactWalBytes = 1,
+        hooks = VolumeHooks(
+          ctx: addr events,
+          onWrite: cbWrite,
+          onFlush: cbFlush,
+          onSave: cbSave,
+          onClose: cbClose,
+        ),
+      ).get()
+      discard v.put("a", "12345678").get()
+      check events == @["write", "close"]
+
+    # 5. Empty-batch VolumeTx.commit() must detect v.crash() and concurrent writes to read keys.
+    block:
+      let v = openVolume().get()
+      defer: v.close()
+      discard v.put("k", "unflushed").get()
+      let tx1 = v.beginTx().get()
+      check tx1.readString("k").get() == "unflushed"
+      discard v.crash().get()
+      check tx1.commit().error.kind == cowVersionMismatch
+
+      discard v.put("k", "v1").get()
+      let tx2 = v.beginTx().get()
+      check tx2.readString("k").get() == "v1"
+      discard v.put("k", "v2").get()
+      check tx2.commit().error.kind == cowVersionMismatch
+
+    # 6. Torn WAL tail containing >65 KiB of repeated "CWAL" bytes must NOT trigger false corruptMiddle.
+    let tmpCwal = getTempDir() / ("cow_p8_cwal_" & $epochTime().int64)
+    removeDir(tmpCwal)
+    defer: removeDir(tmpCwal)
+    block:
+      let v = openVolume(dir = tmpCwal, deleteData = true).get()
+      discard v.put("ok", "good").get()
+      discard v.flush(sync = true).get()
+      v.close()
+      # Append a damaged torn frame header followed by 80 KiB of "CWAL" bytes (not valid frames).
+      let wp = tmpCwal / "wal.cow"
+      var raw = readFile(wp)
+      var junk = newString(80 * 1024)
+      for i in 0 ..< junk.len:
+        junk[i] = "CWAL"[i mod 4]
+      raw.add("BAD!")
+      raw.add(junk)
+      writeFile(wp, raw)
+      let v2 = openVolume(dir = tmpCwal).get()
+      defer: v2.close()
+      check v2.readString("ok").get() == "good"
+
+    # 7. Collection.rebuildAllIndexes(flushNow = true) leaves zero pendingOps even with orphan gens.
+    block:
+      type Rec8 = object
+        tag*: string
+      let v = openVolume().get()
+      defer: v.close()
+      let c = openCollection[Rec8](
+        v, "r8",
+        indexes = @[indexDef[Rec8]("by_tag", func(r: Rec8): seq[string] = @[r.tag])],
+      ).get()
+      c.put("1", Rec8(tag: "x"), flushNow = true).get()
+      # Plant an orphan index key under the index prefix.
+      discard v.put("r8\x00i\x00" & encodeString("by_tag") & encodeU64(999'u64) & "orphan", "").get()
+      discard c.rebuildAllIndexes(flushNow = true).get()
+      check v.stats().pendingOps == 0

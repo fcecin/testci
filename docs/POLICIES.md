@@ -15,7 +15,7 @@
 | Profile | Startup config | Crash loss window (`SIGKILL` / power cut) | RAM/disk consistency on `ENOSPC`/`EIO` | Best fit |
 | --- | --- | --- | --- | --- |
 | **1. Explicit / Deterministic** *(default)* | `openVolume(dir = path, hooks = manualFlush())` | **Zero** per `commit(batch, flushNow = true)`, `tx.commit(flushNow = true)`, or `col.put(..., flushNow = true)`; otherwise writes since the last `flush()` / `save()`. | **WAL-before-RAM:** `flushNow = true` paths write and `fsync` the WAL *before* mutating RAM (no ghost RAM writes on `ENOSPC`). | Explicit batch boundaries, transactional updates, deterministic `crash()` simulation |
-| **2. Strict Core `syncOnWrite`** | `openVolume(dir = path, syncOnWrite = true, hooks = walCompactor(4 shl 20, onError = myErr))` | **Zero** once any write (`put`, `putIfVersion`, `patch`, `clone`, `del`, `delRange`, `link`, `commit`) returns `ok()`. | **WAL-before-RAM on every call:** WAL frame is written and `fsync`ed under `vol.lock` *before* live RAM is mutated — zero ghost writes on `ENOSPC`/`EIO` and zero un-fsynced multi-thread reads. | Control tables, auth/key state, low-to-moderate write rate workloads wanting strict WAL-first durability without wrapping every write in a `WriteBatch` |
+| **2. Strict Core `syncOnWrite`** | `openVolume(dir = path, syncOnWrite = true, hooks = walCompactor(4 shl 20, onError = myErr))` | **Zero** once any write (`put`, `putIfVersion`, `patch`, `clone`, `del`, `delRange`, `link`, `commit`) returns `ok()`. | **WAL-before-RAM on every call:** WAL frame is written and `fsync`ed under the outer `writeLock` *before* live RAM is mutated (leaving pure readers unblocked during `fsync` when `maxBytes == 0`) — zero ghost writes on `ENOSPC`/`EIO` and zero un-fsynced multi-thread reads. | Control tables, auth/key state, low-to-moderate write rate workloads wanting strict WAL-first durability without wrapping every write in a `WriteBatch` |
 | **3. Hook `writeThrough()`** | `chainVolumeHooks(writeThrough(), walCompactor(4 shl 20, onError = myErr))` | **Zero** once a write returns `ok()` (every op runs `fsync`; single-SSD latency bound, no group commit). | **Post-RAM hook:** `onWrite` runs *after* live RAM is updated — if `flush()` fails with `ENOSPC`/`EIO`, the error is returned while the op stays in RAM + `pendingOps` until space frees or `crash()`/reopen discards it. | Dynamic `VolumeMux` setups that need to toggle per-write flushing live via `mux.setEnabled(...)` (prefer Profile 2 `syncOnWrite = true` when strict WAL-before-RAM is required) |
 | **4. Count/Byte Coalesced + Compaction** | `chainVolumeHooks(coalescedFlush(maxOps = 64, maxBytes = 64 * 1024), walCompactor(4 shl 20, onError = myErr))` | **Count/byte-bounded only (no wall-clock timer):** up to `maxOps - 1` ops and `< maxBytes` on abrupt crash; **zero** on graceful `closeChecked().get()`. | Same post-RAM hook semantics; ops `1..N-1` already returned `ok()`, op `N` surfaces `ENOSPC`/`EIO`. | Continuous-traffic stores, batch pipelines, flash wear reduction (pair with a periodic timer in §4 if idle writes need a wall-clock bound) |
 
@@ -55,7 +55,7 @@ archive.closeChecked().get() # Non-discardable: surfaces any final syncSegment e
 1. **Hot working state (`Volume` + `Collection[T]`):**
    - Live keys, secondary indexes, and physical block arenas reside in off-GC libc RAM behind a persistent path-copying CoW B-tree.
    - Disk persistence is sequential (`wal.cow`) plus streaming deduplicated snapshots (`snapshot.cow.tmp -> fsync -> rename -> fsyncDir -> truncate or trim wal.cow`).
-2. **Cold immutable history (`SegmentStore` + `ZoneMap`):**
+2. **Cold immutable history (`SegmentStore` + `SegmentZoneMap`):**
    - Multi-gigabyte payloads stay on disk in write-once `.dat` files + sealed `.idx` sidecars.
    - Reads use unlocked concurrent `pread()` riding the OS kernel page cache (avoiding `mmap` `SIGBUS` and unmap hazards). Retention is O(1) `dropSegment()`, not in-place compaction.
 
@@ -63,19 +63,20 @@ archive.closeChecked().get() # Non-discardable: surfaces any final syncSegment e
 
 - **Single-process exclusive ownership:** `<dir>/.lock` permits one active handle per directory.
 - **In-RAM hot dataset:** `Volume` holds live keys and blocks in memory. `save()` and `openVolume()` stream through a 64 KiB buffer (avoiding whole-file multi-copy RAM spikes), while the live dataset itself still fits in RAM. Keep `Volume` sized to working state and place large historical payloads in `SegmentStore`.
-- **Memory quota (`maxBytes`) & OS OOM:** `maxBytes` strictly caps `BlockArena` payload bytes (`CowStats.liveBytes`); it does not cap B-tree node headers or buffered `pendingOpBuf` before flush. If libc allocation returns `NULL` under OS/cgroup OOM, `nim-cow` raises `OutOfMemDefect` cleanly.
+- **Memory & key quotas (`maxBytes`, `maxKeys`) & OS OOM:** `maxBytes` strictly caps `BlockArena` payload bytes (`CowStats.liveBytes`); `maxKeys` strictly caps total live keys (`CowStats.liveKeys`, including 0-byte values and `Collection[T]` secondary-index entries, enforced across writes, batches, `applySnapshot`, and reopen). Neither caps buffered `pendingOpBuf` before flush. If libc allocation returns `NULL` under OS/cgroup OOM, `nim-cow` raises `OutOfMemDefect` cleanly.
 - **Single-leader replication:** `exportFramesEx` / `applyFrames` / `exportSnapshot` / `applySnapshot` provide single-leader log shipping to standby followers, not distributed consensus or automatic failover.
 - **Transaction scope:** `VolumeTx` / `transact` / `withTx` validate point reads (`exists`, `readBytes`, `readString`, `readVal`) on raw `Volume` keys; range-scan predicate serializability and `Collection[T]` multi-record transactions are not provided.
 
 ### Locking & Concurrency Behavior
 
 1. **`Volume` reads, writes, `flush()`, and streaming `save()`:**
+   - **Two-tier `writeLock -> stateLock` concurrency:** `Volume` separates its outer `writeLock` (serializing mutations, WAL appends, `fsync`, WAL tail compaction, and `exportSnapshot()`) from its inner `stateLock` (guarding brief in-RAM B-tree/arena metadata transitions).
    - **`VolumeCursor` traversal** (`seek`, `next`, `prev`, `key`, `handle`) runs **lock-free** over its pinned immutable CoW B-tree root.
-   - **`readView` / `readBytes`** acquires `vol.lock` briefly to pin/unpin `readerRefs`; CRC32 verification and the user `visitor` run concurrently outside `vol.lock`.
-   - **`flush(sync = true)`** holds `vol.lock` across the sequential WAL append and `fsync`.
-   - **`save()`** (on healthy directory volumes, including `autoCompactWalBytes` and `walCompactor`) pins an O(1) internal CoW snapshot under `vol.lock`, then **streams `snapshot.cow.tmp` and `osSync` completely unlocked** using a 64 KiB rolling-CRC buffer and 64-block batched reader pins. Concurrent readers, writers, and `flush()` calls continue unblocked; if concurrent flushes advance `durableFrameSeq` while `save()` streams, `save()` atomically trims `wal.cow` via `wal.cow.tmp -> fsync -> rename -> fsyncDir` keeping only post-snapshot frames. Exclusive whole-volume operations (`save`, `crash`, `applySnapshot`, `close`) serialize cleanly on `saveCond`.
+   - **Pure readers (`readView`, `readBytes`, `readString`, `exists`, `stat`, `lookup`, `snapshot`, `openCursor`, `stats`)** acquire only the inner `stateLock` briefly (and run CRC32 verification + `readView` visitors completely unlocked), so they **never block on writer `fsync()`, WAL append, WAL tail compaction, or `exportSnapshot()`**.
+   - **`flush(sync = true)` and `syncOnWrite = true` writes** serialize writers on `writeLock` while releasing `stateLock` across disk writes and `fsync()` (for disk volumes with `maxBytes == 0`; when `maxBytes > 0`, `syncOnWrite` / `flushNow` holds `stateLock` across the WAL write and `fsync` to keep peak quota accounting exact).
+   - **`save()`** (on healthy directory volumes, including `autoCompactWalBytes` and `walCompactor`) pins an O(1) internal CoW snapshot under `stateLock`, then **streams `snapshot.cow.tmp` and `osSync` completely unlocked** using a 64 KiB rolling-CRC buffer and 64-block batched reader pins. Concurrent readers, writers, and `flush()` calls continue unblocked; Phase 3 takes `writeLock` to run the atomic `rename` + `fsyncDir` and WAL truncate/trim (`wal.cow.tmp -> fsync -> rename -> fsyncDir`) while keeping `stateLock` released during disk I/O so readers stay unblocked. Exclusive whole-volume operations (`save`, `crash`, `applySnapshot`, `close`) serialize cleanly on `saveCond`.
 2. **`SegmentStore` concurrent reads:**
-   - **`SegmentStore.read()`** acquires `s.raw.lock` briefly to validate bounds and pin a refcounted `ReadFdBox` from the bounded read-FD LRU, then executes `verifyDataFile`, `pread()`, and CRC32 verification **completely unlocked**. Concurrent readers scale across OS threads without serializing on the store lock, while `closeChecked()` and `crash()` wait for in-flight reads to finish before releasing descriptors and `<dir>/.lock`.
+   - **`SegmentStore.read()`** acquires `s.raw.lock` briefly to validate bounds and pin a refcounted `ReadFdBox` from the configurable bounded read-FD LRU (`maxOpenReadFds`, default `32`), then executes `verifyDataFile`, `pread()`, and CRC32 verification **completely unlocked**. Concurrent readers scale across OS threads without serializing on the store lock, while `closeChecked()`, `crash()`, and Windows `dropSegment()` wait for in-flight reads and `iterRecords` scans to finish before releasing descriptors and `<dir>/.lock`.
 3. **Shutdown drain (`csClosing` / `scsClosing`):**
    - Once `closeChecked()` / `close()` begins, new mutating calls are immediately rejected with `cowClosed`. In-flight hooks and active `save()` / `read()` operations drain before `onClose` finishes, descriptors close, and `<dir>/.lock` is released.
    - `flush(sync = true)` tracks `walSynced` and `walDirSynced`, so calling `flush(sync = true)` or `closeChecked(flushFirst = true)` after an unsynced flush or failed directory sync retries the pending `fsync` / `fsyncDir` even when `pendingOps == 0`.
@@ -169,7 +170,7 @@ Wake waiters with `targetSeq <= ev.seqNo` in `onFlush` when `ev.synced == true`;
 1. **No Nim GC heap references in cross-thread `ctx`:** allocate shared hook `ctx` via C `malloc`/`calloc`/`free` (`{.importc, header: "<stdlib.h>".}`) and use `std/atomics` or `std/locks` for shared counters/flags.
 2. **Signatures:** every callback is `{.nimcall, gcsafe, raises: [].}`.
 3. **Teardown:** worker threads joined inside `onClose` must exit by dropping their handle copy, never calling `close()`.
-4. **No unguarded recursion:** mutating the same store inside `onWrite`/`onAppend` won't deadlock, but an unguarded loop will recurse.
+4. **No unguarded recursion (depth limit `64`):** mutating the same store inside `onWrite`/`onAppend` won't deadlock, but an unguarded loop will recurse; per-thread re-entrant hook tracking (`MaxTlsHookStack`) is bounded to 64 nested active hook scopes.
 5. **Cleanup on early abort:** if you construct a hook (`coalescedFlush()`, `mux.toHooks()`, `chain*Hooks()`) and abort before passing it to `open*` / `add`, call `destroy(h)`.
 
 ---
@@ -178,7 +179,7 @@ Wake waiters with `targetSeq <= ev.seqNo` in `onFlush` when `ev.synced == true`;
 
 `nim-cow` is an embedded library (no standalone server or CLI daemon). Expose a small `admin inspect` / `admin verify` / `admin compact` command in your service binary using the library APIs directly:
 
-- **Schema-free offline inspection (`cowInspectObject`):** when inspecting raw `Collection[T]` or `cowEncode` payloads without the original Nim struct definition, iterate keys via `vol.openCursor()` and call `cowInspectObject(bytes)` to list every stored field name and raw value slice.
+- **Schema-free offline inspection (`cowInspectObject`):** when inspecting raw `Collection[T]` or `cowEncode` payloads without the original Nim object definition, iterate keys via `vol.openCursor()` and call `cowInspectObject(bytes)` to list every stored field name and raw value slice.
 - **Secondary index verification (`Collection.verifyCollection`):** run `col.verifyCollection()` on a live or offline volume to verify the index catalog, decode every primary record, and confirm an exact 1:1 match with every secondary index entry (catching missing or orphan index rows). If drift is detected after external tampering, repair atomically with `col.rebuildAllIndexes()`.
 - **`openVolume` refuses to start with `cowCorrupt` (mid-WAL bit-flip):**
   1. Copy the entire directory (`snapshot.cow`, `wal.cow`) to a forensic backup first.
@@ -187,6 +188,6 @@ Wake waiters with `targetSeq <= ev.seqNo` in `onFlush` when `ev.synced == true`;
 - **Disk full (`cowFull`) or poisoned writer (`cowIo` after failed `osSync` or rollback):**
   1. Free disk space.
   2. For a poisoned `Volume` WAL: call `vol.save().get()` (writes a fresh streaming `snapshot.cow` and resets `wal.cow`, clearing `walPoisoned` live) or reopen.
-  3. For a poisoned `SegmentStore` segment: reopen (runs `iterRecords` tail repair) or `dropSegment(segId)` if expendable.
+  3. For a poisoned `SegmentStore` segment: repair live with `s.iterRecords(segId, ...)` (if unsealed), reopen the store, or `dropSegment(segId)` if expendable.
 - **`cowSchemaMismatch` on startup:** declared `Collection` indexes or `IndexDef.version` changed without `autoSyncIndexes = true`. Re-open with `autoSyncIndexes = true` for a crash-atomic shadow-generation index rebuild.
 - **Inspecting a live directory offline:** `<dir>/.lock` is exclusive. Stop the service — or copy `<dir>` excluding `.lock` after a quiescent `save()` — before opening it offline.

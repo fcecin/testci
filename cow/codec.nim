@@ -210,7 +210,50 @@ macro codecObjectError(T: typedesc): untyped =
   while impl.kind in {nnkSym, nnkDistinctTy}:
     impl = getTypeImpl(impl)
   var seen: seq[string]
-  newLit(inspectNode(impl, typeName, seen))
+  let errMsg = inspectNode(impl, typeName, seen)
+  if errMsg.len > 0:
+    return newLit(errMsg)
+
+  # Reject cross-module inherited private field name shadowing, which would
+  # otherwise emit duplicate wire field names rejected on decode.
+  if impl.kind == nnkObjectTy:
+    proc checkDupFields(n: NimNode, names: var seq[string], tName: string): string =
+      if n.isNil:
+        return ""
+      case n.kind
+      of nnkIdentDefs:
+        if n.len >= 2:
+          for i in 0 ..< n.len - 2:
+            var idn = n[i]
+            if idn.kind == nnkPragmaExpr and idn.len >= 1:
+              idn = idn[0]
+            if idn.kind == nnkPostfix and idn.len >= 2:
+              idn = idn[1]
+            let fn = $idn
+            if fn in names:
+              return "cow/codec does not support shadowed inherited field name `" &
+                fn & "` in `" & tName & "`"
+            names.add(fn)
+      of nnkOfInherit:
+        if n.len >= 1:
+          var bImpl = getTypeImpl(n[0])
+          while bImpl.kind in {nnkSym, nnkDistinctTy}:
+            bImpl = getTypeImpl(bImpl)
+          let r = checkDupFields(bImpl, names, tName)
+          if r.len > 0:
+            return r
+      else:
+        for ch in n:
+          let r = checkDupFields(ch, names, tName)
+          if r.len > 0:
+            return r
+      ""
+    var fNames: seq[string]
+    let dupErr = checkDupFields(impl, fNames, typeName)
+    if dupErr.len > 0:
+      return newLit(dupErr)
+
+  newLit("")
 
 macro assignHoleyEnum(T: typedesc, ordVal: int64, outVal: untyped): untyped =
   ## Generates an O(1) `case` checking `ordVal` against every declared member
@@ -578,32 +621,24 @@ macro countObjectFields(T: typedesc): int =
   newLit(countFields(impl))
 
 macro enumHasZeroOrd(T: typedesc): bool =
-  ## Compile-time check whether enum `T` (regular or holey) has a member with ordinal 0.
+  ## Compile-time check whether enum `T` (regular or holey, including negative
+  ## tuples, consts, or expressions) has a member with ordinal 0.
   var impl = getTypeImpl(T)
   if impl.kind == nnkBracketExpr and impl.len >= 2:
     impl = getTypeImpl(impl[1])
   while impl.kind in {nnkSym, nnkDistinctTy}:
     impl = getTypeImpl(impl)
-  var curOrd = 0'i64
-  var foundZero = false
+  result = newLit(false)
   if impl.kind == nnkEnumTy:
     for i in 1 ..< impl.len:
       let ch = impl[i]
-      if ch.kind == nnkEnumFieldDef and ch.len >= 2:
-        let valNode = ch[1]
-        if valNode.kind in nnkIntLit .. nnkUInt64Lit:
-          curOrd = valNode.intVal
-        elif valNode.kind == nnkPrefix and valNode.len == 2 and $valNode[0] == "-" and
-            valNode[1].kind in nnkIntLit .. nnkUInt64Lit:
-          curOrd = -valNode[1].intVal
-        elif valNode.kind == nnkTupleConstr and valNode.len >= 1 and
-            valNode[0].kind in nnkIntLit .. nnkUInt64Lit:
-          curOrd = valNode[0].intVal
-      if curOrd == 0'i64:
-        foundZero = true
-        break
-      inc curOrd
-  newLit(foundZero)
+      let sym = if ch.kind == nnkEnumFieldDef: ch[0] else: ch
+      let cmp = infix(
+        newCall(bindSym"int64", newCall(bindSym"ord", sym)),
+        "==",
+        newLit(0'i64),
+      )
+      result = infix(result, "or", cmp)
 
 proc hasValidZeroDefault[T](): bool {.compileTime.}
 
@@ -668,7 +703,10 @@ proc hasValidZeroDefault[T](): bool {.compileTime.} =
     else:
       true
   elif T is enum:
-    enumHasZeroOrd(T)
+    when T is range:
+      int64(ord(low(T))) <= 0'i64 and int64(ord(high(T))) >= 0'i64
+    else:
+      enumHasZeroOrd(T)
   elif T is string or T is seq or T is set or T is Option or T is Opt or
       T is Table or T is OrderedTable or T is HashSet or T is OrderedSet:
     true

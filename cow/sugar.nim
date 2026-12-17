@@ -240,18 +240,19 @@ macro withTx*(vol: typed, tx: untyped, args: varargs[untyped]): untyped =
   ## * `sync = true`
   ##
   ## Exits cleanly without committing if the body raises an exception or exits
-  ## early (`return` / `break`). Because `withTx` expands to a retry loop, a
-  ## bare `break` aborts the transaction; use a labeled `break outer` to break
-  ## an enclosing loop.
+  ## early (`return` / `break` / `continue`). Because `withTx` expands to a
+  ## retry loop, a bare `break` or `continue` aborts the transaction once; use
+  ## a labeled `break outer` to break an enclosing loop.
   if args.len < 1:
     error("expected a body block", tx)
   let body = args[^1]
   let vRef = genSym(nskLet, "vRef")
   let maxRetSym = genSym(nskLet, "maxRet")
-  let attemptSym = genSym(nskForVar, "txAttempt")
+  let attemptSym = genSym(nskVar, "txAttempt")
+  let keepGoingSym = genSym(nskVar, "txKeepGoing")
   let committedSym = genSym(nskVar, "txCommitted")
-  let retrySym = genSym(nskVar, "txRetry")
   let errVarSym = genSym(nskLet, "txErr")
+  let excSym = genSym(nskLet, "txExc")
   let beginTxSym = bindSym("beginTx")
   let commitSym = bindSym("commit")
   let abortSym = bindSym("abort")
@@ -266,7 +267,7 @@ macro withTx*(vol: typed, tx: untyped, args: varargs[untyped]): untyped =
   var commitCall = newCall(commitSym, tx)
   for i in 0 ..< args.len - 1:
     let a = args[i]
-    if a.kind == nnkExprEqExpr and a[0].kind == nnkIdent and $a[0] == "maxRetries":
+    if a.kind == nnkExprEqExpr and a[0].kind in {nnkIdent, nnkSym} and eqIdent(a[0], "maxRetries"):
       maxRetriesExpr = a[1]
     else:
       commitCall.add(a)
@@ -277,30 +278,33 @@ macro withTx*(vol: typed, tx: untyped, args: varargs[untyped]): untyped =
       let `maxRetSym` = `maxRetriesExpr`
       if `maxRetSym` < 0:
         `raiseCowSym`(`cowErrSym`(`invArgSym`, "negative maxRetries"))
-      for `attemptSym` in 0 .. `maxRetSym`:
+      var `attemptSym` = 0
+      var `keepGoingSym` = true
+      while `keepGoingSym` and `attemptSym` <= `maxRetSym`:
+        `keepGoingSym` = false
         let `tx` = `unwrapSym`(`beginTxSym`(`vRef`))
         var `committedSym` = false
-        var `retrySym` = false
         try:
           try:
-            `body`
+            if true:
+              `body`
             let `errVarSym` = `commitCall`
             if `errVarSym`.isOk:
               `committedSym` = true
             elif `errVarSym`.error.kind == `verMisSym` and `attemptSym` < `maxRetSym`:
-              `retrySym` = true
+              `keepGoingSym` = true
+              inc `attemptSym`
             else:
               `raiseCowSym`(`errVarSym`.error)
-          except `cowExcSym` as e:
-            if e.err.kind == `verMisSym` and `attemptSym` < `maxRetSym`:
-              `retrySym` = true
+          except `cowExcSym` as `excSym`:
+            if `excSym`.err.kind == `verMisSym` and `attemptSym` < `maxRetSym`:
+              `keepGoingSym` = true
+              inc `attemptSym`
             else:
               raise
         finally:
           if not `committedSym`:
             `abortSym`(`tx`)
-        if not `retrySym`:
-          break
 
 # --- Volume map-like operators & durability helpers --------------------------
 
@@ -419,7 +423,7 @@ proc compact*(v: Volume) {.gcsafe, raises: [CowException].} =
   if r.isErr:
     raiseCow(r.error)
 
-# --- Lock-free MVCC snapshot iterators ---------------------------------------
+# --- MVCC snapshot iterators (lock-free cursor traversal; pins values briefly) ---
 
 iterator pairs*(v: Volume): tuple[key, val: string] {.raises: [CowException].} =
   ## Iterates over all `(key, value)` string pairs in sorted byte order over a

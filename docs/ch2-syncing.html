@@ -40,14 +40,14 @@
 
       <p>
         There is a second problem with a plain write-ahead log: because <code>wal.cow</code> only appends new
-        lines, updating the same key a thousand times leaves a thousand old lines on disk. Startup has to replay
-        every single one of them.
+        frames, updating the same key a thousand times leaves a thousand old frames on disk. Startup has to replay
+        every single frame in <code>wal.cow</code>.
       </p>
 
       <p>
-        Compaction removes that growth by streaming one fresh, deduplicated copy of only the live keys into
-        <code>snapshot.cow</code> over an internal Copy-on-Write snapshot (so readers and writers can keep
-        working), swapping <code>snapshot.cow</code> into place atomically, and trimming or emptying
+        Compaction removes that growth. It pins an instant internal Copy-on-Write view of the live keys so
+        readers and writers can keep working, streams one deduplicated copy of those live keys into
+        <code>snapshot.cow</code>, swaps <code>snapshot.cow</code> into place atomically, and trims or empties
         <code>wal.cow</code>.
       </p>
 
@@ -61,8 +61,9 @@
       <p>
         Without hooks (and with the default <code>syncOnWrite = false</code>), a volume uses the manual flush
         policy (<code>manualFlush()</code>): nothing syncs automatically until you call <code>vol.sync()</code>.
-        For strict WAL-before-RAM durability on every individual write, you can also pass
-        <code>syncOnWrite = true</code> directly to <code>withVolume</code> or <code>openVolume</code>.
+        If you want every individual write to write and sync <code>wal.cow</code> <em>before</em> updating RAM
+        (so a disk-full error never leaves an unpersisted value in memory), pass <code>syncOnWrite = true</code>
+        directly to <code>withVolume</code> or <code>openVolume</code>.
       </p>
 
       <p>
@@ -71,13 +72,15 @@
       </p>
 
       <p>
-        <code>nim-cow</code> includes three built-in policies for volumes:
+        <code>nim-cow</code> includes three automatic hook policies for volumes:
       </p>
 
       <ul>
         <li>
-          <code>writeThrough()</code> syncs every write to <code>wal.cow</code> immediately before returning.
-          Nothing waits in memory, and no manual <code>vol.sync()</code> calls are needed.
+          <code>writeThrough()</code> runs after each write updates RAM and immediately syncs <code>wal.cow</code>
+          before returning, without manual <code>vol.sync()</code> calls (and can be toggled live inside a
+          <code>VolumeMux</code>; prefer <code>syncOnWrite = true</code> when strict WAL-before-RAM ordering is
+          required).
         </li>
         <li>
           <code>coalescedFlush(maxOps = 4)</code> buffers writes in RAM at memory speed, automatically syncs one
@@ -85,23 +88,37 @@
           when the <code>withVolume</code> block closes.
         </li>
         <li>
-          <code>walCompactor(maxWalBytes = 64 * 1024)</code> watches the size of <code>wal.cow</code> after each
-          sync and automatically writes a fresh <code>snapshot.cow</code> whenever the log outgrows its budget.
+          <code>walCompactor(maxWalBytes = 64 * 1024, onError = ...)</code> watches the size of
+          <code>wal.cow</code> after each sync and automatically writes a fresh <code>snapshot.cow</code> whenever
+          the log outgrows its budget. Because compaction runs from an observer callback, supply an
+          <code>onError</code> handler in real services (a <code>{.nimcall, gcsafe, raises: [].}</code> procedure
+          receiving <code>ctx</code>, <code>vol</code>, and <code>err</code>) so disk errors during compaction are
+          never ignored.
         </li>
       </ul>
 
       <p>
-        To combine multiple policies, pass them to <code>chainVolumeHooks</code>. The program below opens a folder
-        named <code>./harvest</code> with <code>coalescedFlush(maxOps = 4)</code> and <code>walCompactor</code>,
-        writes five baskets without calling <code>vol.sync()</code> once, and reopens <code>./harvest</code> to
-        check the total key count with <code>vol.len</code>.
+        To combine multiple policies, pass them to <code>chainVolumeHooks</code>. The program below defines a
+        small <code>onCompactError</code> callback (wrapping <code>stderr.writeLine</code> in <code>try</code>
+        because hook callbacks cannot raise), opens a folder named <code>./harvest</code> with
+        <code>coalescedFlush(maxOps = 4)</code> and <code>walCompactor</code>, writes five baskets without calling
+        <code>vol.sync()</code> once, and reopens <code>./harvest</code> to check the total key count with
+        <code>vol.len</code>.
       </p>
 
       <pre><code>import cow
 
+proc onCompactError(
+    ctx: pointer, v: Volume, err: CowError
+) {.nimcall, gcsafe, raises: [].} =
+  try:
+    stderr.writeLine("compaction failed: ", $err)
+  except IOError:
+    discard
+
 let policies = chainVolumeHooks(
   coalescedFlush(maxOps = 4),
-  walCompactor(maxWalBytes = 64 * 1024),
+  walCompactor(maxWalBytes = 64 * 1024, onError = onCompactError),
 )
 
 withVolume(vol, "harvest", hooks = policies):
@@ -208,9 +225,8 @@ market: 6</code></pre>
 
       <p>
         When loading thousands of existing records into a volume, leave the default manual flush policy active so
-        every insert runs purely in RAM without touching <code>wal.cow</code>. A single <code>vol.compact()</code>
-        at the end writes one deduplicated <code>snapshot.cow</code> while leaving <code>wal.cow</code> at zero
-        bytes.
+        every insert runs in RAM without repeated disk syncs. A single <code>vol.compact()</code> at the end
+        writes one deduplicated <code>snapshot.cow</code> and truncates <code>wal.cow</code> back to zero bytes.
       </p>
 
       <p>

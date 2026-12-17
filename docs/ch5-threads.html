@@ -139,6 +139,14 @@ pending WAL ops: 0</code></pre>
         threads.
       </p>
 
+      <p>
+        Keep one boundary in mind across threads: <code>Volume</code>, <code>SnapId</code>, and
+        <code>BlockRef</code> are safe to share across OS threads, while <code>VolumeCursor</code>,
+        <code>VolumeTx</code>, and <code>Collection[T]</code> are thread-local Nim handles. In a worker thread,
+        look up the shared volume with <code>volumeById</code> and open your cursor, transaction, or collection on
+        that worker thread.
+      </p>
+
       <figure class="tv" id="threads-tv" aria-label="Animated diagram of two OS threads sharing one off-GC Volume with optional ephemeral zero-WAL mode">
         <div class="story-bars" id="threads-bars">
           <div class="story-bar" data-beat="0" title="Main writes eggs = 6"></div>

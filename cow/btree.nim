@@ -15,6 +15,9 @@
 
 import std/atomics
 import ./private/cmem
+import ./types
+
+export types.prefixStop
 
 when not (defined(gcArc) or defined(gcOrc) or defined(gcAtomicArc)):
   {.error: "nim-cow requires --mm:orc, --mm:arc, or --mm:atomicArc (--mm:refc is unsupported)".}
@@ -241,23 +244,6 @@ proc cloneShallow*[K, V](t: BTree[K, V]): BTree[K, V] {.inline, gcsafe.} =
   ## Returns an O(1) Copy-on-Write snapshot of `t` (increments root refCount).
   retainNode(t.root)
   BTree[K, V](root: t.root, count: t.count)
-
-func prefixStop*(prefix: string): tuple[hasStop: bool, stop: string] =
-  ## Computes the exclusive upper bound `prefix++` for half-open prefix range
-  ## `[prefix, stop)`. If `prefix` is empty or all `0xFF` bytes, `hasStop` is
-  ## `false` (open-ended upper bound).
-  if prefix.len == 0:
-    return (false, "")
-  var s = prefix
-  var i = s.len - 1
-  while i >= 0:
-    let b = uint8(s[i])
-    if b != 0xFF'u8:
-      s[i] = char(b + 1'u8)
-      s.setLen(i + 1)
-      return (true, s)
-    dec i
-  (false, "")
 
 # --- Point lookups -----------------------------------------------------------
 

@@ -382,3 +382,31 @@ suite "nim-cow ergonomic sugar layer (cow/sugar)":
     except ValueError as e:
       reraisedUnmasked = (e.msg == "must not be masked")
     check reraisedUnmasked
+
+    # Regression: bare `continue` inside `withTx` aborts the tx once (does NOT loop 17x)
+    withVolume(v):
+      var runs = 0
+      for i in 0 ..< 1:
+        withTx(v, tx, maxRetries = 16):
+          inc runs
+          tx["k"] = "never"
+          continue
+      check runs == 1
+      check "k" notin v
+      check v.stats().liveSnapshots == 0
+
+    # Regression: lazy `Collection[T].pairs` compiles & works for `Opt` + non-zero `range` (`requiresInit`)
+    type ReqInitOrder = object
+      qty*: Positive
+      note*: Opt[string]
+    withVolume(v):
+      let orders = openCollection[ReqInitOrder](v, "orders").get()
+      orders["o1"] = ReqInitOrder(qty: 3, note: Opt.some("ok"))
+      orders["o2"] = ReqInitOrder(qty: 7, note: Opt.none(string))
+      var tot = 0
+      for pk, ord in orders:
+        tot += ord.qty
+        if pk == "o1":
+          check ord.note.get() == "ok"
+      check tot == 10
+      check v.stats().liveSnapshots == 0

@@ -1121,7 +1121,7 @@
         svgEl(
           "text",
           { x: 590, y: 132, "text-anchor": "end", class: "svg-mono", "font-size": 10, fill: eph ? "#216e49" : "#8f5600" },
-          eph ? "withEphemeralVolume · tracksWal = false" : "withVolume(vol) · tracksWal = true",
+          eph ? "withEphemeralVolume · trackWal = false" : "withVolume(vol) · trackWal = true",
         ),
       );
 

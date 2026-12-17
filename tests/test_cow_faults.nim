@@ -2,7 +2,7 @@
 ## crash() dropping unflushed writes + torn tails, bit-rot CRC32 detection,
 ## ENOSPC quota enforcement, and 50-seed shadow-model fuzzing.
 
-import std/[strutils, tables, unittest]
+import std/[os, strutils, tables, unittest]
 import ../cow
 
 type MiniRng = object
@@ -285,6 +285,107 @@ suite "nim-cow deterministic fault injection (crash, bit-rot, ENOSPC, chaos fuzz
       vol.stats().walBytes == 0
     vol.release(scratch).get()
     check vol.commit(batch, flushNow = true).isOk
+
+  test "maxKeys enforces key-count quota across 0-byte values, WriteBatch, Collection indexes, applySnapshot, and reopen":
+    block:
+      let vol = openVolume(maxKeys = 3).get()
+      defer: vol.close()
+      check vol.stats().maxKeys == 3'u64
+
+      # 0-byte values bypass maxBytes payload quota, so maxKeys caps metadata growth.
+      discard vol.put("a", "").get()
+      discard vol.put("b", "").get()
+      discard vol.put("c", "").get()
+      check vol.stats().liveBytes == 0'u64 and vol.stats().liveKeys == 3
+
+      # Overwriting or patching existing keys stays within quota.
+      discard vol.put("a", "hi").get()
+      discard vol.patch("a", 0, "HI").get()
+      discard vol.clone("a", "b").get()
+
+      # Every new-key path rejects the 4th key with cowFull.
+      check vol.put("d", "").error.kind == cowFull
+      check vol.patch("d", 0, "x").error.kind == cowFull
+      check vol.clone("a", "d").error.kind == cowFull
+      let scratch = vol.alloc("sc").get()
+      check vol.link(scratch, "d").error.kind == cowFull
+      # Scratch remains valid and can overwrite an existing key.
+      discard vol.link(scratch, "c").get()
+      check vol.readString("c").get() == "sc"
+
+      # WriteBatch: replacing a deleted key in the same batch succeeds; exceeding peak fails atomically.
+      var swapBatch: WriteBatch
+      swapBatch.del("c")
+      swapBatch.put("d", "")
+      check vol.commit(swapBatch).isOk
+      check not vol.exists("c") and vol.exists("d")
+
+      var overPeak: WriteBatch
+      overPeak.put("e", "")
+      overPeak.del("a")
+      check vol.commit(overPeak).error.kind == cowFull
+      check vol.exists("a") and not vol.exists("e")
+
+      # WriteBatch delRange reclaims key slots for subsequent puts in the same batch.
+      var rangeReplace: WriteBatch
+      rangeReplace.delRange("a", "c") # deletes "a", "b"
+      rangeReplace.put("x", "1")
+      rangeReplace.put("y", "2")
+      check vol.commit(rangeReplace).isOk
+      check vol.stats().liveKeys == 3
+
+      # applySnapshot rejects snapshots exceeding maxKeys without altering follower state.
+      discard vol.flush().get()
+      let src = openVolume().get()
+      defer: src.close()
+      for k in ["s1", "s2", "s3", "s4"]:
+        discard src.put(k, "").get()
+      discard src.save().get()
+      let snapBytes = src.exportSnapshot().get()
+      check vol.applySnapshot(snapBytes).error.kind == cowFull
+      check vol.stats().liveKeys == 3 and vol.readString("x").get() == "1"
+
+    # Collection[T]: secondary index entries are 0-byte keys counted by maxKeys!
+    block:
+      type NoteRec = object
+        tag: string
+      let vol = openVolume(maxKeys = 4).get()
+      defer: vol.close()
+      # Catalog takes 1 key; each record takes 1 primary + 1 secondary = 2 keys.
+      let col = openCollection[NoteRec](
+        vol,
+        "notes",
+        indexes = @[indexDef[NoteRec]("by_tag", func(r: NoteRec): seq[string] = @[r.tag])],
+      ).get()
+      col.put("n1", NoteRec(tag: "t1")).get() # 1 + 2 = 3 keys <= 4
+      check vol.stats().liveKeys == 3
+      let r2 = col.put("n2", NoteRec(tag: "t2")) # 3 + 2 = 5 > 4 -> cowFull!
+      check r2.isErr and r2.error.kind == cowFull
+      check col.verifyCollection().get() == 1
+
+    # Disk reopen enforces maxKeys against both snapshot.cow and wal.cow replay.
+    let dir = getTempDir() / ("nim_cow_maxkeys_reopen_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir).get()
+      defer: v.close()
+      discard v.put("k1", "").get()
+      discard v.put("k2", "").get()
+      discard v.save().get()
+      discard v.put("k3", "").get()
+      discard v.flush(sync = true).get()
+    # Snapshot alone has 2 keys, WAL adds 3rd -> maxKeys = 2 fails during WAL replay.
+    let rWal = openVolume(dir, maxKeys = 2)
+    check rWal.isErr and rWal.error.kind == cowFull
+    # Snapshot alone has 2 keys -> maxKeys = 1 fails immediately while loading snapshot.
+    let rSnap = openVolume(dir, maxKeys = 1)
+    check rSnap.isErr and rSnap.error.kind == cowFull
+    # Exact quota = 3 reopens cleanly.
+    let rOk = openVolume(dir, maxKeys = 3).get()
+    check rOk.stats().liveKeys == 3
+    rOk.close()
 
   test "50-seed randomized chaos fuzz against shadow reference model (put/patch/clone/del/snap/flush/save/crash)":
     for seed in 1'u64 .. 50'u64:

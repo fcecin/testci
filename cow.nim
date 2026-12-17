@@ -19,7 +19,7 @@ import ./cow/[crc32, types, btree, keyenc, codec, volume, index, segments, zonem
 
 export crc32, types, keyenc, codec, zonemap, hooks, sugar
 export index except readPrimaryCursorEntry
-export segments except segmentDataSnapshot, segmentNeedsSync,
+export segments except segmentDataSnapshot, segmentDataInfo, segmentNeedsSync,
   enterExternalHookScope, leaveExternalHookScope, mixSegmentFingerprint,
   SegDataMagic, SegRecMagic, SegIdxMagic, SegMetaMagic,
   SegFormatVersion, SegHeaderSize, SegTaggedHeaderSize

@@ -341,6 +341,23 @@ proc validateOpsPayload*(raw: openArray[byte], payloadStart, frameEnd: int): boo
       return false
   pPos == frameEnd
 
+proc peekWalFrameHeaderMeta*(
+    hdr: openArray[byte],
+    outSeqNo: var uint64,
+    outPayLen: var uint32,
+): bool {.inline.} =
+  ## Fast pre-CRC check for WAL header magic, format version, and sequence bounds.
+  if hdr.len < WalHeaderSize:
+    return false
+  if hdr[0] != WalMagic[0] or hdr[1] != WalMagic[1] or
+      hdr[2] != WalMagic[2] or hdr[3] != WalMagic[3]:
+    return false
+  var pos = 4
+  var ver: uint32
+  getU32(hdr, pos, ver) and ver == FormatVersion and
+    getU64(hdr, pos, outSeqNo) and outSeqNo > 0'u64 and outSeqNo < high(uint64) and
+    getU32(hdr, pos, outPayLen)
+
 proc parseWalFrameHeader*(
     hdr: openArray[byte],
     outSeqNo: var uint64,
