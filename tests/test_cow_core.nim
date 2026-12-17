@@ -275,3 +275,46 @@ suite "nim-cow core: binary handles, CoW, snapshots, CAS, volatile promotion":
     check attempts == 2
     check readVal[int64](vol, "acct/b").get() == 115'i64
     check vol.stats().liveSnapshots == 0
+
+  test "slicing-by-8 CRC32 matches 1-byte IEEE 802.3 reference across all lengths, alignments, and chunk splits":
+    proc refCrc32(data: openArray[byte]): uint32 =
+      var c = 0xFFFFFFFF'u32
+      for b in data:
+        c = c xor uint32(b)
+        for _ in 0 ..< 8:
+          if (c and 1'u32) != 0'u32:
+            c = 0xEDB88320'u32 xor (c shr 1)
+          else:
+            c = c shr 1
+      not c
+
+    # Standard IEEE 802.3 check vector ("123456789" -> 0xCBF43926)
+    let stdVec = cowBytes("123456789")
+    check crc32(stdVec) == 0xCBF43926'u32
+    check crc32(stdVec) == refCrc32(stdVec)
+
+    # All lengths 0..65 and unaligned start offsets 0..7
+    var buf = newSeq[byte](128)
+    for i in 0 ..< buf.len:
+      buf[i] = byte((i * 73 + 19) and 0xFF)
+    for n in 0 .. 65:
+      for off in 0 .. 7:
+        if n == 0:
+          var empty: array[0, byte]
+          check crc32(empty) == refCrc32(empty)
+        else:
+          let got = crc32(buf.toOpenArray(off, off + n - 1))
+          let exp = refCrc32(buf.toOpenArray(off, off + n - 1))
+          check got == exp
+
+    # 8 KiB buffer + arbitrary multi-chunk streaming splits
+    var big = newSeq[byte](8192)
+    for i in 0 ..< big.len:
+      big[i] = byte((i * 131 + (i shr 5) + 7) and 0xFF)
+    let bigExpected = refCrc32(big)
+    check crc32(big) == bigExpected
+    for split in [1, 3, 7, 8, 9, 15, 16, 17, 63, 64, 1000, 4095, 4096]:
+      var acc = 0xFFFFFFFF'u32
+      acc = crc32Update(acc, big.toOpenArray(0, split - 1))
+      acc = crc32Update(acc, big.toOpenArray(split, big.len - 1))
+      check (not acc) == bigExpected

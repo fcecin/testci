@@ -1048,3 +1048,56 @@ when compileOption("threads"):
       check hctx.closeSeen.load(moAcquire)
       check not hctx.sawWriteAfterClose.load(moAcquire)
       check not hctx.sawFlushAfterClose.load(moAcquire)
+
+    test "maxBytes > 0 unlocks readers, keys, scanRange, and countRange during stalled syncOnWrite ffSync":
+      let dir = getTempDir() / ("nim_cow_maxbytes_unlock_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      # Generous quota (64 KiB) so single-op syncOnWrite unlocks stateLock across ffSync!
+      let v = openVolume(dir, maxBytes = 65536'u64, syncOnWrite = true).get()
+      defer: v.close()
+      discard v.put("seed", "initial-value").get()
+
+      gBarrierEntered.store(false, moRelease)
+      gBarrierRelease.store(false, moRelease)
+      gBarrierActive.store(true, moRelease)
+      setFsFaultHook(barrierFaultHook)
+
+      var doneOk: Atomic[bool]
+      doneOk.store(false, moRelease)
+      var writerThr: Thread[SyncBarrierArg]
+      var joined = false
+      createThread(writerThr, syncBarrierWriter, SyncBarrierArg(
+        volId: v.id, doFlush: false, doneOk: addr doneOk
+      ))
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        if not joined:
+          joined = true
+          joinThread(writerThr)
+        setFsFaultHook(nil)
+
+      while not gBarrierEntered.load(moAcquire):
+        sleep(1)
+
+      # While writer is stalled inside ffSync with maxBytes > 0, ALL read & scan
+      # operations MUST complete immediately without blocking!
+      check v.readString("seed").get() == "initial-value"
+      check v.keys() == @["seed"]
+      check v.scanRange("a", "z").get().len == 1
+      check v.countRange("a", "z").get() == 1
+      check v.stats().liveKeys == 1
+
+      gBarrierRelease.store(true, moRelease)
+      joined = true
+      joinThread(writerThr)
+      setFsFaultHook(nil)
+
+      check doneOk.load(moAcquire)
+      check v.readString("k3").get() == "v3"
+      check v.keys() == @["k3", "seed"]

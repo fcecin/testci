@@ -12,7 +12,7 @@ proc runSegmentSuite(dir: string) =
   let s = openSegmentStore(dir = dir, createDir = true, deleteData = dir.len > 0).get()
   var locs: seq[(uint64, SegmentLoc, string)]
 
-  # Append across 12 segments (> MaxOpenReadFds = 8) to exercise FD LRU eviction too.
+  # Append across 12 segments to exercise FD LRU eviction too.
   for seg in 1'u64 .. 12'u64:
     for i in 0 ..< 15:
       let payload = "seg=" & $seg & ",idx=" & $i & ",body=0123456789abcdef"
@@ -119,7 +119,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
     let path = dir / "seg_0000000000000001.dat"
     for change in ["short", "header", "replaced", "missing"]:
       for action in ["append", "seal", "async seal"]:
-        let s = openSegmentStore(dir, deleteData = true).get()
+        let s = openSegmentStore(dir, deleteData = true, verifyExternalChanges = true).get()
         defer: s.close()
         let loc = s.append(1, "first").get()
         discard s.append(2, "other").get()
@@ -155,7 +155,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
     for rotated in [false, true]:
       for change in ["short", "header", "replaced", "missing"]:
         var syncs = 0
-        let s = openSegmentStore(dir, deleteData = true, hooks = chainSegmentHooks(
+        let s = openSegmentStore(dir, deleteData = true, verifyExternalChanges = true, hooks = chainSegmentHooks(
           SegmentHooks(ctx: addr syncs, onSync: onSync), syncOnRotate()
         )).get()
         defer: s.close()
@@ -202,7 +202,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       ok()
     for change in ["header", "replaced", "missing", "copy"]:
       var appends = 0
-      let s = openSegmentStore(dir, deleteData = true,
+      let s = openSegmentStore(dir, deleteData = true, verifyExternalChanges = true,
         hooks = SegmentHooks(ctx: addr appends, onAppend: onAppend)).get()
       defer: s.close()
       discard s.append(2, "other").get()
@@ -231,7 +231,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
     let path = dir / "seg_0000000000000001.dat"
     for sealed in [false, true]:
       for change in ["short", "empty", "long", "header", "replaced", "missing"]:
-        let s = openSegmentStore(dir, deleteData = true).get()
+        let s = openSegmentStore(dir, deleteData = true, verifyExternalChanges = true).get()
         defer: s.close()
         discard s.append(2, "other").get()
         discard s.append(2, "final").get()
@@ -563,3 +563,41 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       let s2 = openSegmentStore(dir).get()
       defer: s2.close()
       check s2.readString(loc1).get() == "survives-close-crash-race"
+
+  test "default verifyExternalChanges=false still catches CRC32 bit-rot, torn tails, pending drops, and reopen tamper":
+    let dir = getTempDir() / ("nim_cow_seg_verify_default_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let s = openSegmentStore(dir, deleteData = true).get()
+      defer: s.close()
+      let loc = s.append(1'u64, "hello-world-payload", sync = true).get()
+      check s.readString(loc).get() == "hello-world-payload"
+      # Flip payload byte in place: default read() still verifies record CRC32!
+      let p = dir / "seg_0000000000000001.dat"
+      var raw = readFile(p)
+      let flipPos = int(loc.offset) + SegRecordHeaderSize + 2
+      raw[flipPos] = char(uint8(raw[flipPos]) xor 0xFF'u8)
+      writeFile(p, raw)
+      let bad = s.read(loc)
+      check bad.isErr and bad.error.kind == cowBitRot
+      # Restore payload, then place a .drop marker + crash() -> pendingDrops blocks append!
+      raw[flipPos] = char(uint8(raw[flipPos]) xor 0xFF'u8)
+      writeFile(p, raw)
+      writeFile(dir / "seg_0000000000000001.drop", "")
+      s.crash().get()
+      let blocked = s.append(1'u64, "blocked-by-pending-drop")
+      check blocked.isErr and blocked.error.kind == cowIo
+    # Reopening cleans up the pending drop marker and removes segment 1 cleanly.
+    block:
+      let s2 = openSegmentStore(dir).get()
+      defer: s2.close()
+      check s2.listSegments().len == 0
+      let l2 = s2.append(2'u64, "survives-torn", sync = true).get()
+      s2.crash(corruptSegId = 2'u64, corruptTail = true).get()
+      # Reopening recovers the torn tail automatically.
+      s2.close()
+      let s3 = openSegmentStore(dir).get()
+      defer: s3.close()
+      check s3.readString(l2).get() == "survives-torn"

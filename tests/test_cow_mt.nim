@@ -7,7 +7,7 @@
 
 import std/unittest
 when compileOption("threads"):
-  import std/[atomics, os]
+  import std/[atomics, os, strutils]
   import ../cow
 
 when compileOption("threads"):
@@ -309,6 +309,92 @@ when compileOption("threads"):
       for a in 0 ..< NumAccts:
         total += readVal[int64](vol, uint64(a)).get()
       check total == int64(NumAccts) * InitBal
+      check vol.stats().liveSnapshots == 0
+
+    test "concurrent lock-free keys/scanRange/countRange, unlocked exportFramesEx, alloc/release, and mutations under TSan":
+      let dir = getTempDir() / ("nim_cow_mt_scans_export_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      let vol = openVolume(dir, maxBytes = 1024'u64 * 1024'u64, deleteData = true).get()
+      defer: vol.close()
+      for i in 0 ..< 64:
+        discard vol.put("k:" & align($i, 3, '0'), "init-" & $i).get()
+      discard vol.flush(sync = true).get()
+
+      type
+        ScanExportArg = object
+          vol: Volume
+          stop: ptr Atomic[bool]
+          errs: ptr Atomic[int]
+          ops: ptr Atomic[int]
+
+      proc scanWorker(arg: ScanExportArg) {.thread.} =
+        var it = 0
+        while not arg.stop[].load(moAcquire):
+          let ks = arg.vol.keys()
+          let sr = arg.vol.scanRange("k:000", "k:999", reverse = (it and 1) == 1, limit = 32)
+          let cr = arg.vol.countRange("k:010", "k:050")
+          if ks.len == 0 or sr.isErr or cr.isErr:
+            discard arg.errs[].fetchAdd(1, moRelaxed)
+            return
+          inc it
+          discard arg.ops[].fetchAdd(1, moRelaxed)
+
+      proc exportWorker(arg: ScanExportArg) {.thread.} =
+        var seqCursor = 0'u64
+        while not arg.stop[].load(moAcquire):
+          let ex = arg.vol.exportFramesEx(sinceSeq = seqCursor)
+          if ex.isErr:
+            if ex.error.kind != cowSeqGap:
+              discard arg.errs[].fetchAdd(1, moRelaxed)
+              return
+          else:
+            if ex.value.lastSeq > seqCursor:
+              seqCursor = ex.value.lastSeq
+          discard arg.ops[].fetchAdd(1, moRelaxed)
+          sleep(1)
+
+      proc mutWorker(arg: ScanExportArg) {.thread.} =
+        for i in 0 ..< 60:
+          let k = "k:" & align($(i mod 64), 3, '0')
+          let pr = arg.vol.put(k, "mut-" & $i)
+          if pr.isErr:
+            discard arg.errs[].fetchAdd(1, moRelaxed)
+            return
+          let ar = arg.vol.alloc("scratch-" & $i)
+          if ar.isErr:
+            discard arg.errs[].fetchAdd(1, moRelaxed)
+            return
+          if arg.vol.release(ar.value).isErr:
+            discard arg.errs[].fetchAdd(1, moRelaxed)
+            return
+          if (i mod 5) == 0:
+            let fr = arg.vol.flush(sync = (i mod 15) == 0)
+            if fr.isErr:
+              discard arg.errs[].fetchAdd(1, moRelaxed)
+              return
+          discard arg.ops[].fetchAdd(1, moRelaxed)
+
+      var stop: Atomic[bool]
+      var errs, ops: Atomic[int]
+      stop.store(false, moRelease)
+      errs.store(0, moRelaxed)
+      ops.store(0, moRelaxed)
+      var tScan1, tScan2, tExp, tMut: Thread[ScanExportArg]
+      let arg = ScanExportArg(vol: vol, stop: addr stop, errs: addr errs, ops: addr ops)
+      createThread(tScan1, scanWorker, arg)
+      createThread(tScan2, scanWorker, arg)
+      createThread(tExp, exportWorker, arg)
+      createThread(tMut, mutWorker, arg)
+      joinThread(tMut)
+      stop.store(true, moRelease)
+      joinThread(tScan1)
+      joinThread(tScan2)
+      joinThread(tExp)
+      check errs.load(moAcquire) == 0
+      check ops.load(moAcquire) > 60
+      check vol.stats().pinnedScratch == 0
       check vol.stats().liveSnapshots == 0
 else:
   suite "nim-cow multi-threaded zero-copy concurrency":

@@ -78,8 +78,11 @@ type
     pendingOps*: int
     pendingBytes*: int64
     durableFrameSeq*: uint64
+    walBaseSeq*: uint64
     walBytes*: int64
     snapshotBytes*: int64
+    walSynced*: bool
+    walPoisoned*: bool
     cowCopies*: uint64
     inPlacePatches*: uint64
     reclaimedBlocks*: uint64
@@ -113,6 +116,12 @@ static:
 func cowErr*(kind: CowErrorKind, msg: string): CowError {.inline.} =
   ## Constructs a structured `CowError`.
   CowError(kind: kind, msg: msg)
+
+proc cowErrResult*[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
+  ## Internal helper constructing an error `Result[T, CowError]` without
+  ## triggering Nim's `requiresInit` check on inactive `vResultPrivate` when
+  ## `T` combines `Opt` with non-zero `range` fields.
+  result.eResultPrivate = e
 
 func `$`*(e: CowError): string {.inline.} =
   ## Formats `e` as its human-readable error message.

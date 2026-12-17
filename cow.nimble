@@ -3,7 +3,7 @@ version       = "0.1.0"
 author        = "Fabiana Cecin"
 description   = "Embedded Copy-on-Write persistent memory (Volume, MVCC snapshots, OCC transactions, Collection[T] secondary indexes, self-describing cow/codec) and append-only cold segment archives (SegmentStore, SegmentZoneMap, composable cow/hooks) for Nim."
 license       = "Unlicense"
-skipDirs      = @["tests", "examples", "docs", "local", "build", "tmp"]
+skipDirs      = @["tests", "examples", "benchmarks", "docs", "local", "build", "tmp"]
 
 # Dependencies
 requires "nim >= 2.2.0"
@@ -22,6 +22,7 @@ const tests = [
   "test_cow_hooks",
   "test_cow_sugar",
   "test_cow_crash_model",
+  "test_cow_sigkill",
   "test_cow_regressions",
 ]
 
@@ -29,3 +30,6 @@ task test, "Run all cow test suites and runnable examples":
   for t in tests:
     exec "nim c -r --outdir:build --hints:off tests/" & t & ".nim"
   exec "nim c -r --path:. --outdir:build --hints:off examples/peer_and_archive_query.nim"
+
+task bench, "Run reproducible performance benchmarks (-d:release --threads:on)":
+  exec "nim c -r -d:release --threads:on --path:. --outdir:build --hints:off benchmarks/bench_cow.nim"

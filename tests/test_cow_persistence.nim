@@ -205,13 +205,13 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     for action in ["flush", "batch", "apply", "reopen"]:
       var syncs = 0
       let hooks = VolumeHooks(ctx: addr syncs, onFlush: countSync)
-      var v = openVolume(dir, deleteData = true, hooks = hooks).get()
+      var v = openVolume(dir, deleteData = true, hooks = hooks, verifyExternalChanges = true).get()
       defer: v.close()
       discard v.put("base", "base").get()
       discard v.flush().get()
       if action == "reopen":
         v.close()
-        v = openVolume(dir, hooks = hooks).get()
+        v = openVolume(dir, hooks = hooks, verifyExternalChanges = true).get()
       let original = readFile(wal)
       moveFile(wal, saved)
       if action != "reopen": writeFile(wal, original)
@@ -243,7 +243,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     defer:
       if dirExists(dir): removeDir(dir)
     for repair in [false, true]:
-      let v = openVolume(dir, deleteData = true).get()
+      let v = openVolume(dir, deleteData = true, verifyExternalChanges = true).get()
       defer: v.close()
       discard v.put("base", "original").get()
       check v.flush().get() == 1
@@ -274,7 +274,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     let saved = dir / "saved"
     for change in ["missing", "copy", "short", "long"]:
       var syncs = 0
-      let v = openVolume(dir, deleteData = true,
+      let v = openVolume(dir, deleteData = true, verifyExternalChanges = true,
         hooks = VolumeHooks(ctx: addr syncs, onFlush: countSync)).get()
       defer: v.close()
       discard v.put("k", "value").get()
@@ -319,7 +319,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
 
     for change in ["missing snapshot", "short snapshot", "different snapshot", "different log"]:
       for action in ["sync", "append", "reopen"]:
-        var v = openVolume(dir, deleteData = true).get()
+        var v = openVolume(dir, deleteData = true, verifyExternalChanges = true).get()
         defer: v.close()
         discard v.put("k", "first").get()
         let wal = dir / "wal.cow"
@@ -333,7 +333,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
             discard v.flush(sync = false).get()
         if action == "reopen":
           v.close()
-          v = openVolume(dir).get()
+          v = openVolume(dir, verifyExternalChanges = true).get()
         let good = readFile(path)
         let before = v.stats()
         case change
@@ -369,14 +369,14 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     check other.save().get() == 1
     let image = other.exportSnapshot().get()
     for action in ["first", "sync", "reopen"]:
-      var v = openVolume(dir, deleteData = true).get()
+      var v = openVolume(dir, deleteData = true, verifyExternalChanges = true).get()
       defer: v.close()
       discard v.put("k", "local").get()
       if action != "first":
         discard v.flush(sync = action == "reopen").get()
       if action == "reopen":
         v.close()
-        v = openVolume(dir).get()
+        v = openVolume(dir, verifyExternalChanges = true).get()
         discard v.put("next", "value").get()
       let wal = dir / "wal.cow"
       let path = dir / "snapshot.cow"
@@ -536,7 +536,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
     #    failing pre-flush and requiring a second save() call.
     block:
       let d1 = baseDir / "h4_heal"
-      let v = openVolume(d1, deleteData = true).get()
+      let v = openVolume(d1, deleteData = true, verifyExternalChanges = true).get()
       defer: v.close()
       discard v.put("a", "1").get()
       check v.flush(sync = false).get() == 1'u64
@@ -644,3 +644,35 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       writeFile(d4 / "wal.cow", postWal)
       let failOpen = openVolume(d4)
       check failOpen.isErr and failOpen.error.kind == cowCorrupt
+
+  test "default verifyExternalChanges=false protects CRC32, save/export, and reopen while opt-in catches live unlink":
+    let dir = getTempDir() / ("nim_cow_verify_ext_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir, deleteData = true).get()
+      defer: v.close()
+      discard v.put("k1", "value-1").get()
+      check v.save().get() == 1'u64
+      check:
+        v.stats().walBaseSeq == 1'u64
+        v.stats().walSynced
+        not v.stats().walPoisoned
+      discard v.put("k2", "value-2").get()
+      check v.flush(sync = false).get() == 2'u64
+      check not v.stats().walSynced
+      check v.flush(sync = true).get() == 2'u64
+      check:
+        v.stats().walBaseSeq == 1'u64
+        v.stats().walSynced
+        not v.stats().walPoisoned
+      # Corrupt snapshot.cow externally: save/exportSnapshot always verify the base!
+      var snapData = readFile(dir / "snapshot.cow")
+      snapData[snapData.len - 1] = char(uint8(snapData[^1]) xor 1'u8)
+      writeFile(dir / "snapshot.cow", snapData)
+      let ex = v.exportSnapshot()
+      check ex.isErr and ex.error.kind in {cowCorrupt, cowBitRot}
+    # Reopen always verifies snapshot.cow regardless of verifyExternalChanges!
+    let reopen = openVolume(dir)
+    check reopen.isErr and reopen.error.kind in {cowCorrupt, cowBitRot}

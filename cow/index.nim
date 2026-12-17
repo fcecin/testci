@@ -287,9 +287,7 @@ proc collectIndexKeys[T](
       sets.incl(result, buildIndexKey(pref, rawVal, pk))
 
 proc idxErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
-  ## Avoids Nim's `requiresInit` check on inactive `vResultPrivate` when `T`
-  ## combines `Opt` with non-zero `range` fields.
-  result.eResultPrivate = e
+  cowErrResult[T](e)
 
 proc encodeRecord[T](col: Collection[T], val: T): Result[seq[byte], CowError] {.inline.} =
   if col.useDefaultCodec:
@@ -1003,6 +1001,80 @@ proc put*[T](
         batch.put(k, newSeq[byte]())
     return col.vol.commit(batch, flushNow = flushNow, sync = sync)
 
+proc putBatch*[T](
+    col: Collection[T],
+    items: openArray[(string, T)],
+    flushNow = false,
+    sync = true,
+): Result[void, CowError] =
+  ## Atomically stores all `(pk, val)` pairs in `items` and diffs every derived
+  ## secondary index key inside ONE atomic `WriteBatch` (and one WAL frame /
+  ## `fsync` when `flushNow = true` or `syncOnWrite = true`).
+  ##
+  ## Duplicate primary keys in `items` use last-write-wins semantics while still
+  ## validating every item's encoding (`maxRecordBytes`). If any item fails
+  ## encoding, prior-record decoding, catalog validation, quota, or WAL write,
+  ## nothing is committed to RAM.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  if items.len == 0:
+    withLock col.writeLock[]:
+      let prefRes = col.resolveActivePrefixesLocked()
+      if prefRes.isErr:
+        return err(prefRes.error)
+      if flushNow:
+        var empty: WriteBatch
+        return col.vol.commit(empty, flushNow = true, sync = sync)
+    return ok()
+
+  var pkOrder = newSeqOfCap[string](items.len)
+  var staged = initTable[string, tuple[valIdx: int, encoded: seq[byte]]](items.len)
+  for i in 0 ..< items.len:
+    let encRes = col.encodeRecord(items[i][1])
+    if encRes.isErr:
+      return err(encRes.error)
+    let pk = items[i][0]
+    if pk notin staged:
+      pkOrder.add(pk)
+    staged[pk] = (i, encRes.value)
+
+  withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
+    let activePrefs = prefRes.value
+
+    var batch: WriteBatch
+    for pk in pkOrder:
+      let entry = staged.getOrDefault(pk)
+      let pKey = col.primaryKey(pk)
+      let newIdxKeys = col.collectIndexKeys(activePrefs, pk, items[entry.valIdx][1])
+      var oldIdxKeys = initHashSet[string]()
+      let existing = col.vol.readKeyBytes(pKey)
+      if existing.isOk:
+        let oldRec = col.decodeRecord(existing.value)
+        if oldRec.isErr:
+          let e = oldRec.unsafeError
+          return err(
+            cowErr(
+              e.kind,
+              "failed to decode previous record for index diff: " & $e,
+            )
+          )
+        oldIdxKeys = col.collectIndexKeys(activePrefs, pk, oldRec.value)
+      elif existing.error.kind != cowNotFound:
+        return err(existing.error)
+
+      batch.put(pKey, entry.encoded)
+      for k in sets.items(oldIdxKeys):
+        if not sets.contains(newIdxKeys, k):
+          batch.del(k)
+      for k in sets.items(newIdxKeys):
+        if not sets.contains(oldIdxKeys, k):
+          batch.put(k, newSeq[byte]())
+
+    return col.vol.commit(batch, flushNow = flushNow, sync = sync)
+
 proc del*[T](
     col: Collection[T],
     pk: string,
@@ -1042,6 +1114,61 @@ proc del*[T](
     if cr.isErr:
       return err(cr.error)
     return ok(true)
+
+proc delBatch*[T](
+    col: Collection[T],
+    pks: openArray[string],
+    flushNow = false,
+    sync = true,
+): Result[int, CowError] =
+  ## Atomically deletes all existing primary keys in `pks` and their secondary
+  ## index entries in ONE `WriteBatch`, returning the count of existing records
+  ## removed (duplicate or missing PKs are handled cleanly without double-counting).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  var seen = sets.initHashSet[string]()
+  var uniquePks = newSeqOfCap[string](pks.len)
+  for pk in pks:
+    if not sets.contains(seen, pk):
+      sets.incl(seen, pk)
+      uniquePks.add(pk)
+
+  withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
+    let activePrefs = prefRes.value
+
+    var batch: WriteBatch
+    var deleted = 0
+    for pk in uniquePks:
+      let pKey = col.primaryKey(pk)
+      let existing = col.vol.readKeyBytes(pKey)
+      if existing.isErr:
+        if existing.error.kind == cowNotFound:
+          continue
+        return err(existing.error)
+      let oldRec = col.decodeRecord(existing.value)
+      if oldRec.isErr:
+        let e = oldRec.unsafeError
+        return err(
+          cowErr(
+            e.kind,
+            "failed to decode record for index cleanup: " & $e,
+          )
+        )
+      let oldIdxKeys = col.collectIndexKeys(activePrefs, pk, oldRec.value)
+      batch.del(pKey)
+      for k in sets.items(oldIdxKeys):
+        batch.del(k)
+      inc deleted
+
+    if deleted == 0 and not flushNow:
+      return ok(0)
+    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    if cr.isErr:
+      return err(cr.error)
+    return ok(deleted)
 
 proc forceDelete*[T](
     col: Collection[T],

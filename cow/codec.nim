@@ -400,10 +400,7 @@ proc optionNoneOf[A](_: typedesc[Option[A]]): Option[A] {.inline, gcsafe, raises
   discard
 
 proc codecErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
-  ## Zero-initialized `Result[T, CowError]` has `oResultPrivate == false`; assigning
-  ## `eResultPrivate` avoids Nim's `requiresInit` error on inactive `vResultPrivate`
-  ## when `T` combines `Opt` with non-zero `range` fields.
-  result.eResultPrivate = e
+  cowErrResult[T](e)
 
 proc initCodecArray[I, E](_: typedesc[array[I, E]]): array[I, E] {.inline, gcsafe.} =
   when len(array[I, E]) > 0:
@@ -1623,7 +1620,8 @@ proc cowEncodeResult*[T](
 proc encodeInto*[T](dst: var seq[byte], val: T) {.gcsafe, raises: [].} =
   ## Appends the portable little-endian encoding of `val` into `dst`.
   ## Raises `AssertionDefect` if `val` exceeds `MaxCodecDepth` (64 levels;
-  ## 32 recursive object-in-seq levels) or the 4 GiB wire count limit — prefer
+  ## 32 recursive object-in-seq levels), exceeds the 4 GiB wire count limit,
+  ## or contains a `NaN` key/element inside a `Table`/`HashSet` — prefer
   ## `encodeIntoResult` / `cowEncodeResult` for untrusted or deeply nested values.
   var dummyBudget = high(int)
   let r = encodeIntoResultImpl(dst, val, 0, dummyBudget, enforceBudget = false)
@@ -1647,7 +1645,9 @@ proc decodeFrom*[T](
 
 proc cowEncode*[T](val: T): seq[byte] {.gcsafe, raises: [].} =
   ## Encodes a share-nothing Nim value `val` into portable little-endian bytes.
-  ## Prefer `cowEncodeResult` when encoding deeply nested or budget-checked values.
+  ## Raises `AssertionDefect` on `MaxCodecDepth`, 4 GiB wire count overflow, or
+  ## `NaN` keys/elements in `Table`/`HashSet` — prefer `cowEncodeResult` for
+  ## untrusted, deeply nested, or budget-checked values.
   result = newSeqOfCap[byte](64)
   encodeInto(result, val)
 

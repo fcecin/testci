@@ -146,13 +146,19 @@ proc initArena*(volId: uint32, maxBytes: uint64 = 0'u64, genBase: uint64 = 1'u64
   let base = if genBase == 0'u64: 1'u64 else: genBase
   BlockArena(volId: volId, maxBytes: maxBytes, genBase: base, maxGen: base)
 
-proc tryAllocHeader(cap: uint32): ptr BlockHeader {.gcsafe.} =
+proc tryAllocHeader(cap: uint32, zeroPayload = false): ptr BlockHeader {.gcsafe.} =
   let total64 = uint64(sizeof(BlockHeader)) + uint64(cap)
   if total64 > uint64(high(int)):
     return nil
-  let p = cTryCalloc(1, int(total64))
+  let p =
+    if zeroPayload:
+      cTryCalloc(1, int(total64))
+    else:
+      cTryMalloc(int(total64))
   if p.isNil:
     return nil
+  if not zeroPayload:
+    zeroMem(p, sizeof(BlockHeader))
   result = cast[ptr BlockHeader](p)
   result.cap = cap
 
@@ -218,13 +224,15 @@ proc allocZeroPaddedBlock*(
   if arena.maxBytes > 0'u64 and (endPos64 > arena.maxBytes or used > arena.maxBytes - endPos64):
     return err(cowErr(cowFull, "volume full (ENOSPC)"))
   let totalLen = uint32(endPos64)
-  let hdr = tryAllocHeader(totalLen)
+  let hdr = tryAllocHeader(totalLen, zeroPayload = false)
   if hdr.isNil:
     return err(cowErr(cowFull, "cannot allocate patched block (" & $endPos64 & " bytes)"))
   hdr.len = totalLen
   hdr.logicalRefs = 1
   hdr.readerRefs = 0
   let dp = dataPtr(hdr)
+  if offset > 0'i64:
+    zeroMem(dp, int(offset))
   if delta.len > 0:
     copyMem(addr dp[int(offset)], unsafeAddr delta[0], delta.len)
   hdr.crc = crc32(dp, int(totalLen))
@@ -362,7 +370,7 @@ proc patchBlock*(
   let used = arena.activeBytes()
   if arena.maxBytes > 0'u64 and (newLen64 > arena.maxBytes or used > arena.maxBytes - newLen64):
     return err(cowErr(cowFull, "volume full (ENOSPC)"))
-  let newHdr = tryAllocHeader(uint32(newLen64))
+  let newHdr = tryAllocHeader(uint32(newLen64), zeroPayload = (newLen64 > oldLen64))
   if newHdr.isNil:
     return err(cowErr(cowFull, "cannot allocate CoW patched block (" & $newLen64 & " bytes)"))
   newHdr.len = uint32(newLen64)

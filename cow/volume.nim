@@ -24,10 +24,12 @@ import std/[atomics, locks, os, tables, typetraits]
 import ./[btree, crc32, types]
 import ./private/[arena, cmem, fsops, wal]
 
-export types, crc32
+export crc32
+export types except cowErrResult
 export btree except BTreeOrder, BTreeNodeObj, BTreeNode, BTreeValHook, rootNode,
   retainNode, releaseNode, releaseNodeCow, clearCow, putCow, delCow,
-  ensurePathUniqueCow, initBorrowedCursor, tryGetCow
+  ensurePathUniqueCow, initBorrowedCursor, tryGetCow,
+  scanRangeNode, keysNode, countRangeNode
 
 type
   LiveEntry = object
@@ -114,7 +116,10 @@ type
     ## Every callback runs **outside** the volume's internal lock, so hooks may
     ## freely invoke `v.flush()`, `v.save()`, `v.exportFrames()`, `v.stats()`,
     ## etc. without deadlocking. Compose multiple independent policies with
-    ## `VolumeMux` (`cow/hooks.nim`).
+    ## `VolumeMux` (`cow/hooks.nim`). Note that hooks triggered during a
+    ## `Collection[T]` mutation still execute inside that collection's
+    ## per-namespace write lock and must not re-enter mutating `Collection`
+    ## methods or `openCollection` on the same `(Volume, namespace)`.
     ##
     ## Threading contract: if `onClose` joins a background worker thread owned
     ## by the hook, that worker thread must exit by dropping its handle copy
@@ -150,6 +155,7 @@ type
     handleRefs: Atomic[int]
     closed: bool
     verifyOnRead: bool
+    verifyExternalChanges: bool
     trackWal: bool
     syncOnWrite: bool
     walDirSynced: bool
@@ -166,6 +172,7 @@ type
     snapshots: CVec[SnapSlot]
     freeSnapSlots: CVec[uint32]
     liveSnapshotCount: int
+    activeRootPins: int
     nextSnapId: uint64
     scratchSlots: CVec[uint32]
     pendingOpBuf: CBuf
@@ -681,12 +688,14 @@ proc checkWalFileIo(
     hasLastFrame: bool,
     lastFrame: WalFrameIndexEntry,
     forAppend: bool,
+    verifyExternal = true,
 ): Result[void, CowError] {.gcsafe.} =
   ## Pure disk verification touching only `walFile` (owned by `writeLock`) and
   ## local snapshots so callers can execute it with `st.lock` unlocked.
-  let base = checkSnapshotBaseIo(snapPath(dirStr), snapSize, snapCrc)
-  if base.isErr:
-    return base
+  if verifyExternal:
+    let base = checkSnapshotBaseIo(snapPath(dirStr), snapSize, snapCrc)
+    if base.isErr:
+      return base
   let path = walPath(dirStr)
   if not walFile.open:
     let canCreate = forAppend and walSize == 0
@@ -696,6 +705,9 @@ proc checkWalFileIo(
     walFile = fRes.value
     if canCreate:
       walDirSynced = false
+
+  if not verifyExternal:
+    return ok()
 
   let curSz = osFileSize(walFile, path)
   if curSz.isErr:
@@ -727,7 +739,7 @@ proc checkWalFileLocked(
   let lastEnt = if hasLast: st.walFrameIndex[st.walFrameIndex.len - 1] else: default(WalFrameIndexEntry)
   let r = checkWalFileIo(
     st.walFile, dirSynced, dirStr, st.snapSize, st.snapCrc, st.walSize,
-    hasLast, lastEnt, forAppend = forAppend
+    hasLast, lastEnt, forAppend = forAppend, verifyExternal = st.verifyExternalChanges
   )
   st.walDirSynced = dirSynced
   r
@@ -743,6 +755,7 @@ proc appendWalFrameDiskUnderWriteLock(
   var snapCrc = 0'u32
   var walSize = 0'i64
   var dirSynced = false
+  var verifyExt = false
   var hasLast = false
   var lastEnt: WalFrameIndexEntry
   withLock st.lock:
@@ -753,6 +766,7 @@ proc appendWalFrameDiskUnderWriteLock(
     snapCrc = st.snapCrc
     walSize = st.walSize
     dirSynced = st.walDirSynced
+    verifyExt = st.verifyExternalChanges
     hasLast = st.walFrameIndex.len > 0
     if hasLast:
       lastEnt = st.walFrameIndex[st.walFrameIndex.len - 1]
@@ -760,7 +774,7 @@ proc appendWalFrameDiskUnderWriteLock(
   let path = walPath(dirStr)
   let checked = checkWalFileIo(
     st.walFile, dirSynced, dirStr, snapSize, snapCrc, walSize,
-    hasLast, lastEnt, forAppend = true
+    hasLast, lastEnt, forAppend = true, verifyExternal = verifyExt
   )
   if checked.isErr:
     withLock st.lock:
@@ -1129,6 +1143,7 @@ proc swapInStateLocked(
   ## retiring old slots safely (leaving any in-flight `readView` pins alive for
   ## `unpinReader` to free with zero UAF or leaks).
   inc st.stateEpoch
+  st.activeRootPins = 0
   st.entries.clear()
   clearSnapshotsLocked(st)
   st.scratchSlots.clear()
@@ -2657,7 +2672,7 @@ proc flushLocked(
           closeWalHandleLocked(st)
           return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
         st.walSynced = true
-      else:
+      elif st.verifyExternalChanges:
         let base = checkSnapshotBaseLocked(st, snapPath(dirStr))
         if base.isErr:
           return err(base.error)
@@ -2745,6 +2760,7 @@ proc flushUnderWriteLock(
   var snapCrc = 0'u32
   var walSize = 0'i64
   var walDirSynced = false
+  var verifyExt = false
   var hasLast = false
   var lastEnt: WalFrameIndexEntry
   var opsFlushed = 0
@@ -2773,6 +2789,7 @@ proc flushUnderWriteLock(
       snapCrc = st.snapCrc
       walSize = st.walSize
       walDirSynced = st.walDirSynced
+      verifyExt = st.verifyExternalChanges
       hasLast = st.walFrameIndex.len > 0
       if hasLast:
         lastEnt = st.walFrameIndex[st.walFrameIndex.len - 1]
@@ -2824,7 +2841,7 @@ proc flushUnderWriteLock(
     if needWalSync:
       let checked = checkWalFileIo(
         st.walFile, walDirSynced, dirStr, snapSize, snapCrc, walSize,
-        hasLast, lastEnt, forAppend = false
+        hasLast, lastEnt, forAppend = false, verifyExternal = verifyExt
       )
       if checked.isErr:
         withLock st.lock:
@@ -2840,7 +2857,7 @@ proc flushUnderWriteLock(
       withLock st.lock:
         st.walDirSynced = walDirSynced
         st.walSynced = true
-    else:
+    elif verifyExt:
       let base = checkSnapshotBaseIo(snapPath(dirStr), snapSize, snapCrc)
       if base.isErr:
         return err(base.error)
@@ -2908,6 +2925,7 @@ proc validateOpsBatchLocked(
     st: ptr VolumeState,
     ops: openArray[WalOp],
     includePendingWal: bool,
+    outWorstAlloc: ptr uint64 = nil,
 ): Result[void, CowError] {.gcsafe.} =
   var walBytes64 =
     if includePendingWal: 4'u64 + uint64(st.pendingOpBuf.len)
@@ -2915,14 +2933,46 @@ proc validateOpsBatchLocked(
   var totalOpCount =
     if includePendingWal: uint64(st.pendingOpCount)
     else: 0'u64
+  var worstAlloc = 0'u64
+  template addWorstAlloc(n: uint64) =
+    if n >= high(uint64) - worstAlloc:
+      worstAlloc = high(uint64)
+    else:
+      worstAlloc += n
+  let quota = st.arena.maxBytes
+  let keyQuota = st.maxKeys
+  if quota == 0'u64 and keyQuota == 0'u64:
+    var needsSim = false
+    for op in ops:
+      if op.kind in {CowOpKind.Patch, CowOpKind.Clone}:
+        needsSim = true
+        break
+    if not needsSim:
+      for op in ops:
+        inc totalOpCount
+        if totalOpCount > uint64(high(uint32)):
+          return err(cowErr(cowFull, "batch op count exceeds uint32 limit"))
+        let szRes = opEncodedSize(op)
+        if szRes.isErr:
+          return err(szRes.error)
+        if includePendingWal:
+          if szRes.value > WalMaxPayloadBytes or walBytes64 > WalMaxPayloadBytes - szRes.value:
+            return err(cowErr(cowFull, "WAL frame payload exceeds maximum 4GB limit"))
+          walBytes64 += szRes.value
+        if op.kind == CowOpKind.Put:
+          let need = uint64(op.data.len)
+          if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+            return err(cowErr(cowFull, "block exceeds maximum 4GB size"))
+          addWorstAlloc(need)
+      if not outWorstAlloc.isNil:
+        outWorstAlloc[] = worstAlloc
+      return ok()
   # Track only touched keys. Clones share one descriptor, so we can check the
   # original CRC and model peak allocation before committing any of the ops.
   type SimBlock = ref object
     size: uint64
     owners: int
     base: ptr BlockHeader
-  let quota = st.arena.maxBytes
-  let keyQuota = st.maxKeys
   var used = st.arena.activeBytes()
   var liveKeyCount = uint64(st.entries.len)
   var simulated = initTable[string, SimBlock]() # nil means deleted
@@ -2938,7 +2988,7 @@ proc validateOpsBatchLocked(
     var ent: LiveEntry
     var shared = false
     let found =
-      if quota > 0 and st.liveSnapshotCount > 0:
+      if quota > 0 and (st.liveSnapshotCount > 0 or st.activeRootPins > 0):
         st.entries.tryGetCow(k, ent, shared)
       else:
         st.entries.tryGet(k, ent)
@@ -3004,6 +3054,7 @@ proc validateOpsBatchLocked(
       let need = uint64(op.data.len)
       if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
         return err(cowErr(cowFull, "block exceeds maximum 4GB size"))
+      addWorstAlloc(need)
       if not allocate(op.key, need):
         return err(cowErr(cowFull, "volume full (ENOSPC)"))
     of CowOpKind.Patch:
@@ -3017,6 +3068,7 @@ proc validateOpsBatchLocked(
       let newLen = max(baseLen, endPos)
       if newLen > uint64(high(uint32)) or newLen + uint64(sizeof(BlockHeader)) > uint64(high(int)):
         return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
+      addWorstAlloc(newLen)
       if not cur.isNil and not cur.base.isNil:
         let verified = verifyBlockLocked(st, cur.base)
         if verified.isErr:
@@ -3060,6 +3112,8 @@ proc validateOpsBatchLocked(
           if quota > 0:
             dropOwner(entry)
           entry = nil
+  if not outWorstAlloc.isNil:
+    outWorstAlloc[] = worstAlloc
   ok()
 
 # --- Public constructors & lifecycle -----------------------------------------
@@ -3077,6 +3131,7 @@ proc openVolume*(
     trackWal = true,
     syncOnWrite = false,
     hooks: VolumeHooks = default(VolumeHooks),
+    verifyExternalChanges = false,
 ): Result[Volume, CowError] =
   ## Opens a persistent Copy-on-Write shared memory volume.
   ## * `dir = ""`: RAM-backed volume (identical CRC32 WAL & snapshot framing in
@@ -3099,6 +3154,11 @@ proc openVolume*(
   ##   (`put`, `putIfVersion`, `patch`, `clone`, `del`, `delRange`, `link`,
   ##   `commit`) persists and `fsync`s its WAL frame BEFORE mutating live RAM,
   ##   preventing ghost RAM writes on `ENOSPC`/`EIO` and multi-thread dirty reads.
+  ## * `verifyExternalChanges = true`: opt-in live per-flush external-file
+  ##   tamper checks (`snapshot.cow` footer CRC and `wal.cow` size/last-frame
+  ##   header re-verification on every `flush()` / `syncOnWrite`) for hostile
+  ##   directories. Default `false` relies on exclusive `<dir>/.lock`, per-frame
+  ##   CRC32, and open/recovery/export checks for low-syscall flush throughput.
   ## * `hooks`: optional Layer 0 POD callback table (or `VolumeMux.toHooks()`).
   ##   Ownership transfers immediately on call: if opening or `onAttach` fails,
   ##   `hooks.onDestroy(hooks.ctx)` is guaranteed to run.
@@ -3146,6 +3206,7 @@ proc openVolume*(
   raw.dir = initCBytes(dir)
   raw.dirLock = dirLock
   raw.verifyOnRead = verifyOnRead
+  raw.verifyExternalChanges = verifyExternalChanges
   raw.trackWal = trackWal
   raw.syncOnWrite = syncOnWrite
   raw.walSynced = true
@@ -3418,8 +3479,11 @@ proc stats*(v: Volume): CowStats =
       pendingOps: v.raw.pendingOpCount,
       pendingBytes: int64(v.raw.pendingOpBuf.len),
       durableFrameSeq: v.raw.durableFrameSeq,
+      walBaseSeq: v.raw.walBaseSeq,
       walBytes: v.raw.walSize,
       snapshotBytes: v.raw.snapSize,
+      walSynced: v.raw.walSynced,
+      walPoisoned: v.raw.walPoisoned,
       cowCopies: v.raw.arena.cowCopies,
       inPlacePatches: v.raw.arena.inPlacePatches,
       reclaimedBlocks: v.raw.arena.reclaimedBlocks,
@@ -3605,6 +3669,31 @@ proc runPostMutationAutoCompactAndHooks(
         raw.autoCompactFailedAtWalBytes = raw.walSize
   ok()
 
+proc canUnlockForQuotaLocked(st: ptr VolumeState, worstAlloc: uint64): bool {.inline, gcsafe.} =
+  ## Returns `true` when `st.lock` can safely be released across disk `osSync`
+  ## under `st.writeLock`: either `maxBytes == 0`, or even if concurrent
+  ## snapshots/readers prevent every in-place patch and intermediate block free,
+  ## `activeBytes() + worstAlloc <= maxBytes` guarantees Phase 3 cannot `ENOSPC`.
+  st.dir.len > 0 and (
+    st.arena.maxBytes == 0'u64 or
+    (worstAlloc <= st.arena.maxBytes and st.arena.activeBytes() <= st.arena.maxBytes - worstAlloc)
+  )
+
+proc finishWriteHooksLocked(
+    st: ptr VolumeState,
+    kind: VolumeWriteKind,
+    opCount: int,
+    needAutoCompact: bool,
+    didFlush: bool,
+    wantWrite: var bool,
+    writeEv: var VolumeWriteEvent,
+    reservedHooks: var bool,
+) {.inline, gcsafe.} =
+  wantWrite = not st.hooks.onWrite.isNil
+  if wantWrite:
+    writeEv = makeWriteEventLocked(st, kind, opCount)
+  reservedHooks = reservePostMutationHooksLocked(st, needAutoCompact, wantWrite, didFlush)
+
 proc putEx*(
     v: Volume, key: string, data: openArray[byte]
 ): Result[tuple[handle: BlockRef, replaced: bool], CowError] =
@@ -3626,6 +3715,35 @@ proc putEx*(
     var syncFrame: seq[byte]
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
+    template applyRamLocked(appendPending: bool) =
+      let hRes = v.raw.arena.allocBlock(data)
+      if hRes.isErr:
+        return err(hRes.error)
+      let h = hRes.value
+      var curOld: LiveEntry
+      let curExisted = v.raw.entries.tryGet(key, curOld)
+      let ver = if curExisted: curOld.version + 1'u64 else: 1'u64
+      var replacedEnt: LiveEntry
+      let didReplace = v.raw.entries.putCow(
+        key,
+        LiveEntry(slot: h.slot, gen: h.gen, version: ver, size: h.len),
+        replacedEnt,
+        addr v.raw.arena,
+        arenaRetainEntry,
+        arenaReleaseEntry,
+      )
+      if didReplace:
+        v.raw.arena.releaseSlot(replacedEnt.slot)
+      if appendPending and v.raw.trackWal:
+        appendRawPutOp(v.raw.pendingOpBuf, key, data)
+        inc v.raw.pendingOpCount
+      outHandle = h
+      outExisted = curExisted
+      finishWriteHooksLocked(
+        v.raw, VolumeWriteKind.Put, 1, needAutoCompact, flushInfo.didFlush,
+        wantWrite, writeEv, reservedHooks,
+      )
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
@@ -3643,7 +3761,7 @@ proc putEx*(
         var opBuf: CBuf
         defer: opBuf.freeBuf()
         appendRawPutOp(opBuf, key, data)
-        if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+        if canUnlockForQuotaLocked(v.raw, need):
           let prep = prepareSyncOnWriteFrameLocked(
             v.raw, opBuf, 1, syncFrame, syncOpsFlushed, syncNextSeq
           )
@@ -3655,33 +3773,7 @@ proc putEx*(
           if pr.isErr:
             return err(pr.error)
       if not needUnlockedSync:
-        let hRes = v.raw.arena.allocBlock(data)
-        if hRes.isErr:
-          return err(hRes.error)
-        let h = hRes.value
-        let ver = if existed: oldEnt.version + 1'u64 else: 1'u64
-        var replacedEnt: LiveEntry
-        let didReplace = v.raw.entries.putCow(
-          key,
-          LiveEntry(slot: h.slot, gen: h.gen, version: ver, size: h.len),
-          replacedEnt,
-          addr v.raw.arena,
-          arenaRetainEntry,
-          arenaReleaseEntry,
-        )
-        if didReplace:
-          v.raw.arena.releaseSlot(replacedEnt.slot)
-        if v.raw.trackWal and not v.raw.syncOnWrite:
-          appendRawPutOp(v.raw.pendingOpBuf, key, data)
-          inc v.raw.pendingOpCount
-        outHandle = h
-        outExisted = existed
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Put, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyRamLocked(appendPending = not v.raw.syncOnWrite)
     if needUnlockedSync:
       let a = appendWalFrameDiskUnderWriteLock(v.raw, syncFrame, sync = true)
       if a.isErr:
@@ -3690,32 +3782,7 @@ proc putEx*(
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = true, flushInfo, needAutoCompact
         )
-        let hRes = v.raw.arena.allocBlock(data)
-        if hRes.isErr:
-          return err(hRes.error)
-        let h = hRes.value
-        var oldEnt: LiveEntry
-        let existed = v.raw.entries.tryGet(key, oldEnt)
-        let ver = if existed: oldEnt.version + 1'u64 else: 1'u64
-        var replacedEnt: LiveEntry
-        let didReplace = v.raw.entries.putCow(
-          key,
-          LiveEntry(slot: h.slot, gen: h.gen, version: ver, size: h.len),
-          replacedEnt,
-          addr v.raw.arena,
-          arenaRetainEntry,
-          arenaReleaseEntry,
-        )
-        if didReplace:
-          v.raw.arena.releaseSlot(replacedEnt.slot)
-        outHandle = h
-        outExisted = existed
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Put, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyRamLocked(appendPending = false)
   let hr = runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
   )
@@ -3779,6 +3846,32 @@ proc putIfVersion*(
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
     var targetVer = 0'u64
+    template applyRamLocked(appendPending: bool) =
+      let hRes = v.raw.arena.allocBlock(data)
+      if hRes.isErr:
+        return err(hRes.error)
+      let h = hRes.value
+      var replacedEnt: LiveEntry
+      let didReplace = v.raw.entries.putCow(
+        key,
+        LiveEntry(slot: h.slot, gen: h.gen, version: targetVer, size: h.len),
+        replacedEnt,
+        addr v.raw.arena,
+        arenaRetainEntry,
+        arenaReleaseEntry,
+      )
+      if didReplace:
+        v.raw.arena.releaseSlot(replacedEnt.slot)
+      if appendPending and v.raw.trackWal:
+        appendRawPutOp(v.raw.pendingOpBuf, key, data)
+        inc v.raw.pendingOpCount
+      let hdr = v.raw.arena.slots[int(h.slot)].hdr
+      outMeta = EntryMeta(handle: h, version: targetVer, size: hdr.len, crc: hdr.crc)
+      finishWriteHooksLocked(
+        v.raw, VolumeWriteKind.Put, 1, needAutoCompact, flushInfo.didFlush,
+        wantWrite, writeEv, reservedHooks,
+      )
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
@@ -3805,7 +3898,7 @@ proc putIfVersion*(
         var opBuf: CBuf
         defer: opBuf.freeBuf()
         appendRawPutOp(opBuf, key, data)
-        if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+        if canUnlockForQuotaLocked(v.raw, need):
           let prep = prepareSyncOnWriteFrameLocked(
             v.raw, opBuf, 1, syncFrame, syncOpsFlushed, syncNextSeq
           )
@@ -3817,32 +3910,7 @@ proc putIfVersion*(
           if pr.isErr:
             return err(pr.error)
       if not needUnlockedSync:
-        let hRes = v.raw.arena.allocBlock(data)
-        if hRes.isErr:
-          return err(hRes.error)
-        let h = hRes.value
-        var replacedEnt: LiveEntry
-        let didReplace = v.raw.entries.putCow(
-          key,
-          LiveEntry(slot: h.slot, gen: h.gen, version: targetVer, size: h.len),
-          replacedEnt,
-          addr v.raw.arena,
-          arenaRetainEntry,
-          arenaReleaseEntry,
-        )
-        if didReplace:
-          v.raw.arena.releaseSlot(replacedEnt.slot)
-        if v.raw.trackWal and not v.raw.syncOnWrite:
-          appendRawPutOp(v.raw.pendingOpBuf, key, data)
-          inc v.raw.pendingOpCount
-        let hdr = v.raw.arena.slots[int(h.slot)].hdr
-        outMeta = EntryMeta(handle: h, version: targetVer, size: hdr.len, crc: hdr.crc)
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Put, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyRamLocked(appendPending = not v.raw.syncOnWrite)
     if needUnlockedSync:
       let a = appendWalFrameDiskUnderWriteLock(v.raw, syncFrame, sync = true)
       if a.isErr:
@@ -3851,29 +3919,7 @@ proc putIfVersion*(
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = true, flushInfo, needAutoCompact
         )
-        let hRes = v.raw.arena.allocBlock(data)
-        if hRes.isErr:
-          return err(hRes.error)
-        let h = hRes.value
-        var replacedEnt: LiveEntry
-        let didReplace = v.raw.entries.putCow(
-          key,
-          LiveEntry(slot: h.slot, gen: h.gen, version: targetVer, size: h.len),
-          replacedEnt,
-          addr v.raw.arena,
-          arenaRetainEntry,
-          arenaReleaseEntry,
-        )
-        if didReplace:
-          v.raw.arena.releaseSlot(replacedEnt.slot)
-        let hdr = v.raw.arena.slots[int(h.slot)].hdr
-        outMeta = EntryMeta(handle: h, version: targetVer, size: hdr.len, crc: hdr.crc)
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Put, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyRamLocked(appendPending = false)
   let hr = runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
   )
@@ -3925,6 +3971,19 @@ proc patch*(
     var syncFrame: seq[byte]
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
+    template applyRamLocked(appendPending: bool) =
+      let r = applyPatchDirectLocked(v.raw, key, int64(offset), delta)
+      if r.isErr:
+        return err(r.error)
+      if appendPending and v.raw.trackWal:
+        appendRawPatchOp(v.raw.pendingOpBuf, key, uint32(offset), delta)
+        inc v.raw.pendingOpCount
+      outHandle = r.value
+      finishWriteHooksLocked(
+        v.raw, VolumeWriteKind.Patch, 1, needAutoCompact, flushInfo.didFlush,
+        wantWrite, writeEv, reservedHooks,
+      )
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
@@ -3934,13 +3993,14 @@ proc patch*(
         return err(cowErr(cowFull, "volume maxKeys quota exceeded (ENOSPC)"))
       if v.raw.syncOnWrite:
         let op = WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offset), data: @delta)
-        let vr = validateOpsBatchLocked(v.raw, [op], includePendingWal = true)
+        var worstAlloc = 0'u64
+        let vr = validateOpsBatchLocked(v.raw, [op], includePendingWal = true, outWorstAlloc = addr worstAlloc)
         if vr.isErr:
           return err(vr.error)
         var opBuf: CBuf
         defer: opBuf.freeBuf()
         appendRawPatchOp(opBuf, key, uint32(offset), delta)
-        if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+        if canUnlockForQuotaLocked(v.raw, worstAlloc):
           let prep = prepareSyncOnWriteFrameLocked(
             v.raw, opBuf, 1, syncFrame, syncOpsFlushed, syncNextSeq
           )
@@ -3957,19 +4017,7 @@ proc patch*(
           if verified.isErr:
             return err(verified.error)
       if not needUnlockedSync:
-        let r = applyPatchDirectLocked(v.raw, key, int64(offset), delta)
-        if r.isErr:
-          return err(r.error)
-        if v.raw.trackWal and not v.raw.syncOnWrite:
-          appendRawPatchOp(v.raw.pendingOpBuf, key, uint32(offset), delta)
-          inc v.raw.pendingOpCount
-        outHandle = r.value
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Patch, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyRamLocked(appendPending = not v.raw.syncOnWrite)
     if needUnlockedSync:
       let a = appendWalFrameDiskUnderWriteLock(v.raw, syncFrame, sync = true)
       if a.isErr:
@@ -3978,16 +4026,7 @@ proc patch*(
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = true, flushInfo, needAutoCompact
         )
-        let r = applyPatchDirectLocked(v.raw, key, int64(offset), delta)
-        if r.isErr:
-          return err(r.error)
-        outHandle = r.value
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Patch, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyRamLocked(appendPending = false)
   let hr = runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
   )
@@ -4031,6 +4070,34 @@ proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, CowError] =
     var syncFrame: seq[byte]
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
+    template applyRamLocked(appendPending: bool) =
+      var curSrc: LiveEntry
+      if not v.raw.entries.tryGet(srcKey, curSrc):
+        return err(cowErr(cowNotFound, "source key not found"))
+      v.raw.arena.retainSlot(curSrc.slot)
+      var curDst: LiveEntry
+      let curExisted = v.raw.entries.tryGet(dstKey, curDst)
+      let ver = if curExisted: curDst.version + 1'u64 else: 1'u64
+      var replacedEnt: LiveEntry
+      let didReplace = v.raw.entries.putCow(
+        dstKey,
+        LiveEntry(slot: curSrc.slot, gen: curSrc.gen, version: ver, size: curSrc.size),
+        replacedEnt,
+        addr v.raw.arena,
+        arenaRetainEntry,
+        arenaReleaseEntry,
+      )
+      if didReplace:
+        v.raw.arena.releaseSlot(replacedEnt.slot)
+      if appendPending and v.raw.trackWal:
+        appendRawCloneOp(v.raw.pendingOpBuf, srcKey, dstKey)
+        inc v.raw.pendingOpCount
+      outHandle = entryHandle(v.raw.id, curSrc)
+      finishWriteHooksLocked(
+        v.raw, VolumeWriteKind.Clone, 1, needAutoCompact, flushInfo.didFlush,
+        wantWrite, writeEv, reservedHooks,
+      )
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
@@ -4045,7 +4112,7 @@ proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, CowError] =
         var opBuf: CBuf
         defer: opBuf.freeBuf()
         appendRawCloneOp(opBuf, srcKey, dstKey)
-        if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+        if v.raw.dir.len > 0:
           let prep = prepareSyncOnWriteFrameLocked(
             v.raw, opBuf, 1, syncFrame, syncOpsFlushed, syncNextSeq
           )
@@ -4057,29 +4124,7 @@ proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, CowError] =
           if pr.isErr:
             return err(pr.error)
       if not needUnlockedSync:
-        v.raw.arena.retainSlot(srcEnt.slot)
-        let ver = if existed: oldDst.version + 1'u64 else: 1'u64
-        var replacedEnt: LiveEntry
-        let didReplace = v.raw.entries.putCow(
-          dstKey,
-          LiveEntry(slot: srcEnt.slot, gen: srcEnt.gen, version: ver, size: srcEnt.size),
-          replacedEnt,
-          addr v.raw.arena,
-          arenaRetainEntry,
-          arenaReleaseEntry,
-        )
-        if didReplace:
-          v.raw.arena.releaseSlot(replacedEnt.slot)
-        if v.raw.trackWal and not v.raw.syncOnWrite:
-          appendRawCloneOp(v.raw.pendingOpBuf, srcKey, dstKey)
-          inc v.raw.pendingOpCount
-        outHandle = entryHandle(v.raw.id, srcEnt)
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Clone, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyRamLocked(appendPending = not v.raw.syncOnWrite)
     if needUnlockedSync:
       let a = appendWalFrameDiskUnderWriteLock(v.raw, syncFrame, sync = true)
       if a.isErr:
@@ -4088,31 +4133,7 @@ proc clone*(v: Volume, srcKey, dstKey: string): Result[BlockRef, CowError] =
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = true, flushInfo, needAutoCompact
         )
-        var srcEnt: LiveEntry
-        if not v.raw.entries.tryGet(srcKey, srcEnt):
-          return err(cowErr(cowNotFound, "source key not found"))
-        v.raw.arena.retainSlot(srcEnt.slot)
-        var oldDst: LiveEntry
-        let existed = v.raw.entries.tryGet(dstKey, oldDst)
-        let ver = if existed: oldDst.version + 1'u64 else: 1'u64
-        var replacedEnt: LiveEntry
-        let didReplace = v.raw.entries.putCow(
-          dstKey,
-          LiveEntry(slot: srcEnt.slot, gen: srcEnt.gen, version: ver, size: srcEnt.size),
-          replacedEnt,
-          addr v.raw.arena,
-          arenaRetainEntry,
-          arenaReleaseEntry,
-        )
-        if didReplace:
-          v.raw.arena.releaseSlot(replacedEnt.slot)
-        outHandle = entryHandle(v.raw.id, srcEnt)
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Clone, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyRamLocked(appendPending = false)
   let hr = runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
   )
@@ -4139,6 +4160,22 @@ proc del*(v: Volume, key: string): Result[bool, CowError] =
     var syncFrame: seq[byte]
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
+    template applyRamLocked(appendPending: bool) =
+      var oldEnt: LiveEntry
+      let existed = v.raw.entries.delCow(
+        key, oldEnt, addr v.raw.arena, arenaRetainEntry, arenaReleaseEntry
+      )
+      if existed:
+        v.raw.arena.releaseSlot(oldEnt.slot)
+        if appendPending and v.raw.trackWal:
+          appendRawDelOp(v.raw.pendingOpBuf, key)
+          inc v.raw.pendingOpCount
+        finishWriteHooksLocked(
+          v.raw, VolumeWriteKind.Del, 1, needAutoCompact, flushInfo.didFlush,
+          wantWrite, writeEv, reservedHooks,
+        )
+      outExisted = existed
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
@@ -4147,7 +4184,7 @@ proc del*(v: Volume, key: string): Result[bool, CowError] =
           var opBuf: CBuf
           defer: opBuf.freeBuf()
           appendRawDelOp(opBuf, key)
-          if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+          if v.raw.dir.len > 0:
             let prep = prepareSyncOnWriteFrameLocked(
               v.raw, opBuf, 1, syncFrame, syncOpsFlushed, syncNextSeq
             )
@@ -4159,22 +4196,7 @@ proc del*(v: Volume, key: string): Result[bool, CowError] =
             if pr.isErr:
               return err(pr.error)
       if not needUnlockedSync:
-        var oldEnt: LiveEntry
-        let existed = v.raw.entries.delCow(
-          key, oldEnt, addr v.raw.arena, arenaRetainEntry, arenaReleaseEntry
-        )
-        if existed:
-          v.raw.arena.releaseSlot(oldEnt.slot)
-          if v.raw.trackWal and not v.raw.syncOnWrite:
-            appendRawDelOp(v.raw.pendingOpBuf, key)
-            inc v.raw.pendingOpCount
-          wantWrite = not v.raw.hooks.onWrite.isNil
-          if wantWrite:
-            writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Del, 1)
-          reservedHooks = reservePostMutationHooksLocked(
-            v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-          )
-        outExisted = existed
+        applyRamLocked(appendPending = not v.raw.syncOnWrite)
     if needUnlockedSync:
       let a = appendWalFrameDiskUnderWriteLock(v.raw, syncFrame, sync = true)
       if a.isErr:
@@ -4183,19 +4205,7 @@ proc del*(v: Volume, key: string): Result[bool, CowError] =
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = true, flushInfo, needAutoCompact
         )
-        var oldEnt: LiveEntry
-        let existed = v.raw.entries.delCow(
-          key, oldEnt, addr v.raw.arena, arenaRetainEntry, arenaReleaseEntry
-        )
-        if existed:
-          v.raw.arena.releaseSlot(oldEnt.slot)
-          wantWrite = not v.raw.hooks.onWrite.isNil
-          if wantWrite:
-            writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Del, 1)
-          reservedHooks = reservePostMutationHooksLocked(
-            v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-          )
-        outExisted = existed
+        applyRamLocked(appendPending = false)
   let hr = runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
   )
@@ -4233,19 +4243,35 @@ proc delRange*(
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
     var matchedCount = 0
+    template applyRamLocked(appendPending: bool) =
+      let op = WalOp(
+        kind: CowOpKind.DelRange,
+        key: sk,
+        offset: if hasStop: 1'i64 else: 0'i64,
+        data: if hasStop: cowBytes(ek) else: @[],
+      )
+      discard applyOpLocked(v.raw, op)
+      if appendPending and v.raw.trackWal:
+        appendRawDelRangeOp(v.raw.pendingOpBuf, sk, hasStop, ek)
+        inc v.raw.pendingOpCount
+      finishWriteHooksLocked(
+        v.raw, VolumeWriteKind.DelRange, 1, needAutoCompact, flushInfo.didFlush,
+        wantWrite, writeEv, reservedHooks,
+      )
+      outCount = matchedCount
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
-      let count = v.raw.entries.countRange(
+      matchedCount = v.raw.entries.countRange(
         hasStart = startKey.isSome, startKey = sk, hasStop = hasStop, stopKey = ek
       )
-      matchedCount = count
-      if count > 0:
+      if matchedCount > 0:
         if v.raw.syncOnWrite:
           var opBuf: CBuf
           defer: opBuf.freeBuf()
           appendRawDelRangeOp(opBuf, sk, hasStop, ek)
-          if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+          if v.raw.dir.len > 0:
             let prep = prepareSyncOnWriteFrameLocked(
               v.raw, opBuf, 1, syncFrame, syncOpsFlushed, syncNextSeq
             )
@@ -4257,23 +4283,9 @@ proc delRange*(
             if pr.isErr:
               return err(pr.error)
         if not needUnlockedSync:
-          let op = WalOp(
-            kind: CowOpKind.DelRange,
-            key: sk,
-            offset: if hasStop: 1'i64 else: 0'i64,
-            data: if hasStop: cowBytes(ek) else: @[],
-          )
-          discard applyOpLocked(v.raw, op)
-          if v.raw.trackWal and not v.raw.syncOnWrite:
-            appendRawDelRangeOp(v.raw.pendingOpBuf, sk, hasStop, ek)
-            inc v.raw.pendingOpCount
-          wantWrite = not v.raw.hooks.onWrite.isNil
-          if wantWrite:
-            writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.DelRange, 1)
-          reservedHooks = reservePostMutationHooksLocked(
-            v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-          )
-      outCount = count
+          applyRamLocked(appendPending = not v.raw.syncOnWrite)
+      else:
+        outCount = 0
     if needUnlockedSync:
       let a = appendWalFrameDiskUnderWriteLock(v.raw, syncFrame, sync = true)
       if a.isErr:
@@ -4282,20 +4294,7 @@ proc delRange*(
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = true, flushInfo, needAutoCompact
         )
-        let op = WalOp(
-          kind: CowOpKind.DelRange,
-          key: sk,
-          offset: if hasStop: 1'i64 else: 0'i64,
-          data: if hasStop: cowBytes(ek) else: @[],
-        )
-        discard applyOpLocked(v.raw, op)
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.DelRange, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
-        outCount = matchedCount
+        applyRamLocked(appendPending = false)
   let hr = runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
   )
@@ -4336,6 +4335,19 @@ proc commit*(
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
     var effSyncSaved = sync
+    template applyBatchRamLocked(appendPending: bool) =
+      for op in batch.ops:
+        let r = applyOpLocked(v.raw, op)
+        if r.isErr:
+          return err(r.error)
+        if appendPending and v.raw.trackWal:
+          appendEncodedOp(v.raw.pendingOpBuf, op)
+          inc v.raw.pendingOpCount
+      finishWriteHooksLocked(
+        v.raw, VolumeWriteKind.Commit, batch.ops.len, needAutoCompact, flushInfo.didFlush,
+        wantWrite, writeEv, reservedHooks,
+      )
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
@@ -4353,7 +4365,10 @@ proc commit*(
         emptyFlushOnly = true
         emptyEffSync = effSync
       else:
-        let valRes = validateOpsBatchLocked(v.raw, batch.ops, includePendingWal = v.raw.trackWal)
+        var worstAlloc = 0'u64
+        let valRes = validateOpsBatchLocked(
+          v.raw, batch.ops, includePendingWal = v.raw.trackWal, outWorstAlloc = addr worstAlloc
+        )
         if valRes.isErr:
           return err(valRes.error)
 
@@ -4362,7 +4377,7 @@ proc commit*(
           defer: batchBuf.freeBuf()
           for op in batch.ops:
             appendEncodedOp(batchBuf, op)
-          if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+          if canUnlockForQuotaLocked(v.raw, worstAlloc):
             let prep = prepareSyncOnWriteFrameLocked(
               v.raw, batchBuf, batch.ops.len, syncFrame, syncOpsFlushed, syncNextSeq
             )
@@ -4375,30 +4390,9 @@ proc commit*(
             )
             if pr.isErr:
               return err(pr.error)
-            for op in batch.ops:
-              let r = applyOpLocked(v.raw, op)
-              if r.isErr:
-                return err(r.error)
-            if not v.raw.hooks.onWrite.isNil:
-              writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Commit, batch.ops.len)
-            wantWrite = not v.raw.hooks.onWrite.isNil
-            reservedHooks = reservePostMutationHooksLocked(
-              v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-            )
+            applyBatchRamLocked(appendPending = false)
         else:
-          for op in batch.ops:
-            let r = applyOpLocked(v.raw, op)
-            if r.isErr:
-              return err(r.error)
-            if v.raw.trackWal:
-              appendEncodedOp(v.raw.pendingOpBuf, op)
-              inc v.raw.pendingOpCount
-          if not v.raw.hooks.onWrite.isNil:
-            writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Commit, batch.ops.len)
-          wantWrite = not v.raw.hooks.onWrite.isNil
-          reservedHooks = reservePostMutationHooksLocked(
-            v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-          )
+          applyBatchRamLocked(appendPending = true)
     if emptyFlushOnly:
       let fr = flushUnderWriteLock(
         v.raw, sync = emptyEffSync, allowAutoCompact = true, outInfo = addr flushInfo,
@@ -4418,16 +4412,7 @@ proc commit*(
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = effSyncSaved, flushInfo, needAutoCompact
         )
-        for op in batch.ops:
-          let r = applyOpLocked(v.raw, op)
-          if r.isErr:
-            return err(r.error)
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Commit, batch.ops.len)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyBatchRamLocked(appendPending = false)
 
   runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
@@ -4440,14 +4425,15 @@ proc alloc*(v: Volume, data: openArray[byte]): Result[BlockRef, CowError] =
   ## promoted via `link()`). Free it with `release()` if not promoted.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
-  withLock v.raw.lock:
-    if v.raw.closeState != csOpen:
-      return err(cowErr(cowClosed, "volume is closed"))
-    let hRes = v.raw.arena.allocBlock(data)
-    if hRes.isErr:
-      return err(hRes.error)
-    scratchInclLocked(v.raw, hRes.value.slot)
-    return ok(hRes.value)
+  withLock v.raw.writeLock:
+    withLock v.raw.lock:
+      if v.raw.closeState != csOpen:
+        return err(cowErr(cowClosed, "volume is closed"))
+      let hRes = v.raw.arena.allocBlock(data)
+      if hRes.isErr:
+        return err(hRes.error)
+      scratchInclLocked(v.raw, hRes.value.slot)
+      return ok(hRes.value)
 
 proc alloc*(v: Volume, text: string): Result[BlockRef, CowError] =
   v.alloc(text.toOpenArrayByte(0, text.len - 1))
@@ -4482,6 +4468,53 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
     var syncFrame: seq[byte]
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
+    var source = Opt.none(string)
+    template applyLinkRamLocked(hadTempPin, appendPending: bool) =
+      let curHdrRes = v.raw.arena.resolveSlot(h)
+      if curHdrRes.isErr:
+        if hadTempPin:
+          v.raw.arena.releaseSlot(h.slot)
+        return err(curHdrRes.error)
+      let curHdr = curHdrRes.value
+      if hadTempPin:
+        # Phase 1 holds one temporary retainSlot(h.slot): if scratchExclLocked
+        # transfers the scratch pin to entries, release our temporary ref;
+        # otherwise (live or snapshot-only block), transfer the temp ref directly!
+        if scratchExclLocked(v.raw, h.slot):
+          v.raw.arena.releaseSlot(h.slot)
+      else:
+        if not scratchExclLocked(v.raw, h.slot):
+          v.raw.arena.retainSlot(h.slot)
+      var curOld: LiveEntry
+      let curExisted = v.raw.entries.tryGet(key, curOld)
+      let ver = if curExisted: curOld.version + 1'u64 else: 1'u64
+      var replacedEnt: LiveEntry
+      let didReplace = v.raw.entries.putCow(
+        key,
+        LiveEntry(slot: h.slot, gen: h.gen, version: ver, size: curHdr.len),
+        replacedEnt,
+        addr v.raw.arena,
+        arenaRetainEntry,
+        arenaReleaseEntry,
+      )
+      if didReplace:
+        v.raw.arena.releaseSlot(replacedEnt.slot)
+      if appendPending and v.raw.trackWal:
+        if source.isSome:
+          appendRawCloneOp(v.raw.pendingOpBuf, source.get(), key)
+        elif curHdr.len > 0'u32:
+          let dp = dataPtr(curHdr)
+          appendRawPutOp(v.raw.pendingOpBuf, key, dp.toOpenArray(0, int(curHdr.len) - 1))
+        else:
+          var empty: array[0, byte]
+          appendRawPutOp(v.raw.pendingOpBuf, key, empty)
+        inc v.raw.pendingOpCount
+      outMeta = EntryMeta(handle: h, version: ver, size: curHdr.len, crc: curHdr.crc)
+      finishWriteHooksLocked(
+        v.raw, VolumeWriteKind.Link, 1, needAutoCompact, flushInfo.didFlush,
+        wantWrite, writeEv, reservedHooks,
+      )
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
@@ -4501,7 +4534,6 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
       # Scratch and snapshot-only blocks need a Put. A live alias needs a Clone
       # so recovery never has to allocate a second block under the same quota.
       let isScratch = scratchContainsLocked(v.raw, h.slot) >= 0
-      var source = Opt.none(string)
       if not isScratch and v.raw.trackWal:
         source = liveKeyForSlotLocked(v.raw, h.slot)
       if v.raw.syncOnWrite:
@@ -4515,7 +4547,7 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
         else:
           var empty: array[0, byte]
           appendRawPutOp(opBuf, key, empty)
-        if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+        if v.raw.dir.len > 0:
           let prep = prepareSyncOnWriteFrameLocked(
             v.raw, opBuf, 1, syncFrame, syncOpsFlushed, syncNextSeq
           )
@@ -4530,37 +4562,7 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
           if pr.isErr:
             return err(pr.error)
       if not needUnlockedSync:
-        if not scratchExclLocked(v.raw, h.slot):
-          v.raw.arena.retainSlot(h.slot)
-        let ver = if existed: oldEnt.version + 1'u64 else: 1'u64
-        var replacedEnt: LiveEntry
-        let didReplace = v.raw.entries.putCow(
-          key,
-          LiveEntry(slot: h.slot, gen: h.gen, version: ver, size: hdr.len),
-          replacedEnt,
-          addr v.raw.arena,
-          arenaRetainEntry,
-          arenaReleaseEntry,
-        )
-        if didReplace:
-          v.raw.arena.releaseSlot(replacedEnt.slot)
-        if v.raw.trackWal and not v.raw.syncOnWrite:
-          if source.isSome:
-            appendRawCloneOp(v.raw.pendingOpBuf, source.get(), key)
-          elif hdr.len > 0'u32:
-            let dp = dataPtr(hdr)
-            appendRawPutOp(v.raw.pendingOpBuf, key, dp.toOpenArray(0, int(hdr.len) - 1))
-          else:
-            var empty: array[0, byte]
-            appendRawPutOp(v.raw.pendingOpBuf, key, empty)
-          inc v.raw.pendingOpCount
-        outMeta = EntryMeta(handle: h, version: ver, size: hdr.len, crc: hdr.crc)
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Link, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyLinkRamLocked(hadTempPin = false, appendPending = not v.raw.syncOnWrite)
     if needUnlockedSync:
       let a = appendWalFrameDiskUnderWriteLock(v.raw, syncFrame, sync = true)
       if a.isErr:
@@ -4571,37 +4573,7 @@ proc link*(v: Volume, h: BlockRef, key: string): Result[EntryMeta, CowError] =
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = true, flushInfo, needAutoCompact
         )
-        let hdrRes = v.raw.arena.resolveSlot(h)
-        if hdrRes.isErr:
-          v.raw.arena.releaseSlot(h.slot)
-          return err(hdrRes.error)
-        let hdr = hdrRes.value
-        # We already hold one temporary retainSlot(h.slot) from Phase 1:
-        # - If scratchExclLocked transfers the scratch pin to entries, release our temporary ref.
-        # - Otherwise (live or snapshot-only block), transfer our temporary ref directly to entries!
-        if scratchExclLocked(v.raw, h.slot):
-          v.raw.arena.releaseSlot(h.slot)
-        var oldEnt: LiveEntry
-        let existed = v.raw.entries.tryGet(key, oldEnt)
-        let ver = if existed: oldEnt.version + 1'u64 else: 1'u64
-        var replacedEnt: LiveEntry
-        let didReplace = v.raw.entries.putCow(
-          key,
-          LiveEntry(slot: h.slot, gen: h.gen, version: ver, size: hdr.len),
-          replacedEnt,
-          addr v.raw.arena,
-          arenaRetainEntry,
-          arenaReleaseEntry,
-        )
-        if didReplace:
-          v.raw.arena.releaseSlot(replacedEnt.slot)
-        outMeta = EntryMeta(handle: h, version: ver, size: hdr.len, crc: hdr.crc)
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Link, 1)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyLinkRamLocked(hadTempPin = true, appendPending = false)
   let hr = runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
   )
@@ -4641,14 +4613,36 @@ proc exists*(v: Volume, key: uint64): bool =
   v.exists(cowKey(key))
 
 proc keys*(v: Volume): seq[string] =
-  ## Returns all live keys in lexicographic binary byte order.
+  ## Returns all live keys in lexicographic binary byte order (lock-free during
+  ## B-tree traversal over an O(1) pinned CoW root).
   if v.raw.isNil:
     return
-  withLock v.raw.lock:
-    if v.raw.closed:
+  let raw = v.raw
+  retainVolumeRef(raw)
+  defer:
+    dropVolumeRef(raw)
+  var root: BTreeNode[string, LiveEntry] = nil
+  var cnt = 0
+  var epoch = 0'u64
+  withLock raw.lock:
+    if raw.closed:
       return
-    for k in v.raw.entries.keys:
-      result.add(k)
+    root = raw.entries.rootNode
+    cnt = raw.entries.len
+    epoch = raw.stateEpoch
+    if not root.isNil:
+      retainNode(root)
+      inc raw.activeRootPins
+  if root.isNil:
+    return
+  defer:
+    withLock raw.lock:
+      if raw.closed or raw.stateEpoch != epoch:
+        releaseNodeCow(root, nil, nil)
+      else:
+        dec raw.activeRootPins
+        releaseNodeCow(root, addr raw.arena, arenaReleaseEntry)
+  keysNode(root, capHint = cnt)
 
 proc scanRange*(
     v: Volume,
@@ -4658,28 +4652,51 @@ proc scanRange*(
     limit = 0,
 ): Result[seq[tuple[key: string, handle: BlockRef]], CowError] =
   ## Returns `(key, BlockRef)` pairs in half-open byte range `[startKey, stopKey)`
-  ## in ascending (`reverse = false`) or descending (`reverse = true`) order.
+  ## in ascending (`reverse = false`) or descending (`reverse = true`) order
+  ## (lock-free during B-tree traversal over an O(1) pinned CoW root).
   ## Omitted bounds are open-ended; pass `scanRange("a", "z")` for bounded ranges.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if limit < 0:
     return err(cowErr(cowInvalidArg, "negative scan limit"))
-  withLock v.raw.lock:
-    if v.raw.closed:
+  let raw = v.raw
+  retainVolumeRef(raw)
+  defer:
+    dropVolumeRef(raw)
+  var root: BTreeNode[string, LiveEntry] = nil
+  var epoch = 0'u64
+  var vid = 0'u32
+  withLock raw.lock:
+    if raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
-    let rawItems = v.raw.entries.scanRange(
-      hasStart = startKey.isSome,
-      startKey = startKey.get(""),
-      hasStop = stopKey.isSome,
-      stopKey = stopKey.get(""),
-      reverse = reverse,
-      limit = limit,
-    )
-    var outItems = newSeqOfCap[tuple[key: string, handle: BlockRef]](rawItems.len)
-    let vid = v.raw.id
-    for item in rawItems:
-      outItems.add((item[0], entryHandle(vid, item[1])))
-    return ok(outItems)
+    root = raw.entries.rootNode
+    epoch = raw.stateEpoch
+    vid = raw.id
+    if not root.isNil:
+      retainNode(root)
+      inc raw.activeRootPins
+  if root.isNil:
+    return ok(newSeq[tuple[key: string, handle: BlockRef]]())
+  defer:
+    withLock raw.lock:
+      if raw.closed or raw.stateEpoch != epoch:
+        releaseNodeCow(root, nil, nil)
+      else:
+        dec raw.activeRootPins
+        releaseNodeCow(root, addr raw.arena, arenaReleaseEntry)
+  let rawItems = scanRangeNode(
+    root,
+    hasStart = startKey.isSome,
+    startKey = startKey.get(""),
+    hasStop = stopKey.isSome,
+    stopKey = stopKey.get(""),
+    reverse = reverse,
+    limit = limit,
+  )
+  var outItems = newSeqOfCap[tuple[key: string, handle: BlockRef]](rawItems.len)
+  for item in rawItems:
+    outItems.add((item[0], entryHandle(vid, item[1])))
+  ok(outItems)
 
 proc scanRange*(
     v: Volume,
@@ -4708,20 +4725,47 @@ proc countRange*(
     startKey = Opt.none(string),
     stopKey = Opt.none(string),
 ): Result[int, CowError] =
-  ## Counts live keys in half-open byte range `[startKey, stopKey)`.
+  ## Counts live keys in half-open byte range `[startKey, stopKey)` (O(1) when
+  ## unbounded, lock-free B-tree traversal over a pinned CoW root otherwise).
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
-  withLock v.raw.lock:
-    if v.raw.closed:
+  if startKey.isNone and stopKey.isNone:
+    withLock v.raw.lock:
+      if v.raw.closed:
+        return err(cowErr(cowClosed, "volume is closed"))
+      return ok(v.raw.entries.len)
+  let raw = v.raw
+  retainVolumeRef(raw)
+  defer:
+    dropVolumeRef(raw)
+  var root: BTreeNode[string, LiveEntry] = nil
+  var epoch = 0'u64
+  withLock raw.lock:
+    if raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
-    return ok(
-      v.raw.entries.countRange(
-        hasStart = startKey.isSome,
-        startKey = startKey.get(""),
-        hasStop = stopKey.isSome,
-        stopKey = stopKey.get(""),
-      )
+    root = raw.entries.rootNode
+    epoch = raw.stateEpoch
+    if not root.isNil:
+      retainNode(root)
+      inc raw.activeRootPins
+  if root.isNil:
+    return ok(0)
+  defer:
+    withLock raw.lock:
+      if raw.closed or raw.stateEpoch != epoch:
+        releaseNodeCow(root, nil, nil)
+      else:
+        dec raw.activeRootPins
+        releaseNodeCow(root, addr raw.arena, arenaReleaseEntry)
+  ok(
+    countRangeNode(
+      root,
+      hasStart = startKey.isSome,
+      startKey = startKey.get(""),
+      hasStop = stopKey.isSome,
+      stopKey = stopKey.get(""),
     )
+  )
 
 proc countRange*(v: Volume, startKey, stopKey: string): Result[int, CowError] =
   ## Counts live keys in bounded half-open byte range `[startKey, stopKey)`.
@@ -5513,9 +5557,7 @@ proc readString*(v: Volume, key: uint64): Result[string, CowError] =
   v.readString(cowKey(key))
 
 proc volErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
-  ## Avoids Nim's `requiresInit` check on inactive `vResultPrivate` when `T`
-  ## combines `Opt` with non-zero `range` fields.
-  result.eResultPrivate = e
+  cowErrResult[T](e)
 
 proc podFromSlot[T](src: ptr byte): T {.inline, gcsafe, raises: [].} =
   ## Copies POD bytes into `result` safely for both fixed-size arrays / `distinct`
@@ -5712,15 +5754,26 @@ proc exportFramesEx*(
   ## (avoiding the race of reading `v.stats().durableFrameSeq` after export).
   ##
   ## Uses an in-memory per-frame WAL offset index so incremental shipping reads
-  ## only the newly flushed tail (`O(newBytes)` via `pread`) rather than
-  ## rescanning `wal.cow` from byte 0. Returns `cowSeqGap` if the leader has
-  ## already compacted past `sinceSeq` (caller should synchronize with
-  ## `exportSnapshot` / `applySnapshot` first).
+  ## only the newly flushed tail (`O(newBytes)` via `pread`) outside `v.raw.lock`
+  ## (serialized under `writeLock`, so concurrent readers never stall). Returns
+  ## `cowSeqGap` if the leader has already compacted past `sinceSeq`.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   acquire(v.raw.writeLock)
   defer:
     release(v.raw.writeLock)
+
+  var isDisk = false
+  var wp = ""
+  var targetEndSeq = 0'u64
+  var walSize = 0'i64
+  var startOff = 0'i64
+  var endOff = 0'i64
+  var haveFastRange = false
+  var frameIdx: seq[WalFrameIndexEntry]
+  var ramBuf: seq[byte]
+  var ramFallbackBuf: seq[byte]
+
   withLock v.raw.lock:
     if v.raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -5744,75 +5797,92 @@ proc exportFramesEx*(
     if sinceSeq == v.raw.durableFrameSeq:
       return ok((newSeq[byte](), v.raw.durableFrameSeq))
 
-    let targetEndSeq = v.raw.durableFrameSeq
-    var emptyFrameIdx: array[0, WalFrameIndexEntry]
-    template frameIndex(): untyped =
-      if v.raw.walFrameIndex.len > 0:
-        v.raw.walFrameIndex.data.toOpenArray(0, v.raw.walFrameIndex.len - 1)
+    targetEndSeq = v.raw.durableFrameSeq
+    walSize = v.raw.walSize
+    isDisk = v.raw.dir.len > 0
+    if isDisk:
+      wp = walPath(v.raw.dir.toString())
+
+    let idxLen = v.raw.walFrameIndex.len
+    if idxLen > 0:
+      var lo = 0
+      var hi = idxLen
+      while lo < hi:
+        let mid = lo + ((hi - lo) shr 1)
+        if v.raw.walFrameIndex[mid].seqNo <= sinceSeq:
+          lo = mid + 1
+        else:
+          hi = mid
+      if lo < idxLen:
+        let copyLen = idxLen - lo
+        frameIdx = newSeq[WalFrameIndexEntry](copyLen)
+        copyMem(addr frameIdx[0], addr v.raw.walFrameIndex.data[lo], copyLen * sizeof(WalFrameIndexEntry))
       else:
-        emptyFrameIdx.toOpenArray(0, -1)
-    var startOff = 0'i64
-    let haveFastRange =
-      v.raw.walFrameIndex.len > 0 and
-      v.raw.walFrameIndex[v.raw.walFrameIndex.len - 1].seqNo == targetEndSeq and
-      findWalOffsetLocked(v.raw, sinceSeq + 1'u64, startOff)
+        frameIdx = @[v.raw.walFrameIndex[idxLen - 1]]
+      if v.raw.walFrameIndex[idxLen - 1].seqNo == targetEndSeq and
+          findWalOffsetLocked(v.raw, sinceSeq + 1'u64, startOff):
+        let lastEntry = v.raw.walFrameIndex[idxLen - 1]
+        endOff = lastEntry.offset + int64(lastEntry.length)
+        haveFastRange = true
 
-    if v.raw.dir.len > 0:
-      let wp = walPath(v.raw.dir.toString())
-      if haveFastRange:
-        let lastEntry = v.raw.walFrameIndex[v.raw.walFrameIndex.len - 1]
-        let endOff = lastEntry.offset + int64(lastEntry.length)
-        if startOff >= 0'i64 and endOff > startOff and endOff <= v.raw.walSize and
-            (endOff - startOff) <= int64(high(int)):
-          let fRes = openOsFile(wp, omRead)
-          if fRes.isErr:
-            return err(fRes.error)
-          var rf = fRes.value
-          defer:
-            closeOsFile(rf)
-          var tailBuf = newSeq[byte](int(endOff - startOff))
-          let pr = osPreadExact(rf, addr tailBuf[0], tailBuf.len, startOff)
-          if pr.isOk:
-            let sliced = sliceWalFramesAfter(tailBuf, sinceSeq, frameIndex())
-            if sliced.bytes.len > 0 and sliced.slicedFirstSeq == sinceSeq + 1'u64 and
-                sliced.lastSeq == targetEndSeq:
-              return ok((sliced.bytes, sliced.lastSeq))
-      let wRes = readAllBytes(wp)
-      if wRes.isErr:
-        return err(wRes.error)
-      let sliced = sliceWalFramesAfter(wRes.value, sinceSeq, frameIndex())
-      if sliced.bytes.len == 0 or sliced.slicedFirstSeq != sinceSeq + 1'u64 or
-          sliced.lastSeq != targetEndSeq:
-        return err(
-          cowErr(
-            cowSeqGap,
-            "WAL does not contain continuous frames starting at #" & $(sinceSeq + 1'u64) &
-            "; snapshot catch-up required",
-          )
-        )
-      return ok((sliced.bytes, sliced.lastSeq))
+    if not isDisk:
+      if haveFastRange and startOff >= 0'i64 and endOff > startOff and endOff <= int64(v.raw.ramWal.len):
+        let n = int(endOff - startOff)
+        ramBuf = newSeq[byte](n)
+        copyMem(addr ramBuf[0], addr v.raw.ramWal.data[int(startOff)], n)
+      else:
+        ramFallbackBuf = v.raw.ramWal.toSeq()
 
-    if haveFastRange:
-      let lastEntry = v.raw.walFrameIndex[v.raw.walFrameIndex.len - 1]
-      let endOff = lastEntry.offset + int64(lastEntry.length)
-      if startOff >= 0'i64 and endOff > startOff and endOff <= int64(v.raw.ramWal.len):
-        let sliced = sliceWalFramesAfter(
-          v.raw.ramWal.data.toOpenArray(int(startOff), int(endOff) - 1), sinceSeq, frameIndex()
-        )
+  # Unlocked disk I/O & CRC32 verification (under `writeLock`, `v.raw.lock` free!).
+  if isDisk:
+    if haveFastRange and startOff >= 0'i64 and endOff > startOff and endOff <= walSize and
+        (endOff - startOff) <= int64(high(int)):
+      let fRes = openOsFile(wp, omRead)
+      if fRes.isErr:
+        return err(fRes.error)
+      var rf = fRes.value
+      var tailBuf = newSeq[byte](int(endOff - startOff))
+      let pr = osPreadExact(rf, addr tailBuf[0], tailBuf.len, startOff)
+      closeOsFile(rf)
+      if pr.isOk:
+        let sliced = sliceWalFramesAfter(tailBuf, sinceSeq, frameIdx)
         if sliced.bytes.len > 0 and sliced.slicedFirstSeq == sinceSeq + 1'u64 and
             sliced.lastSeq == targetEndSeq:
           return ok((sliced.bytes, sliced.lastSeq))
-    let sliced = sliceWalFramesAfter(v.raw.ramWal.asOpenArray(), sinceSeq, frameIndex())
+    let wRes = readAllBytes(wp)
+    if wRes.isErr:
+      return err(wRes.error)
+    let sliced = sliceWalFramesAfter(wRes.value, sinceSeq, frameIdx)
     if sliced.bytes.len == 0 or sliced.slicedFirstSeq != sinceSeq + 1'u64 or
         sliced.lastSeq != targetEndSeq:
       return err(
         cowErr(
           cowSeqGap,
-          "RAM WAL does not contain continuous frames starting at #" & $(sinceSeq + 1'u64) &
+          "WAL does not contain continuous frames starting at #" & $(sinceSeq + 1'u64) &
           "; snapshot catch-up required",
         )
       )
     return ok((sliced.bytes, sliced.lastSeq))
+
+  if ramBuf.len > 0:
+    let sliced = sliceWalFramesAfter(ramBuf, sinceSeq, frameIdx)
+    if sliced.bytes.len > 0 and sliced.slicedFirstSeq == sinceSeq + 1'u64 and
+        sliced.lastSeq == targetEndSeq:
+      return ok((sliced.bytes, sliced.lastSeq))
+    # Fallback full RAM scan only if fast slice failed.
+    withLock v.raw.lock:
+      ramFallbackBuf = v.raw.ramWal.toSeq()
+  let sliced = sliceWalFramesAfter(ramFallbackBuf, sinceSeq, frameIdx)
+  if sliced.bytes.len == 0 or sliced.slicedFirstSeq != sinceSeq + 1'u64 or
+      sliced.lastSeq != targetEndSeq:
+    return err(
+      cowErr(
+        cowSeqGap,
+        "RAM WAL does not contain continuous frames starting at #" & $(sinceSeq + 1'u64) &
+        "; snapshot catch-up required",
+      )
+    )
+  ok((sliced.bytes, sliced.lastSeq))
 
 proc exportFrames*(v: Volume, sinceSeq: uint64 = 0'u64): Result[seq[byte], CowError] =
   ## Exports raw CRC32-framed WAL bytes for all durable frames after `sinceSeq`
@@ -6045,11 +6115,19 @@ proc applyFrames*(
     var isDisk = false
     var canUnlockIo = false
     var toApply: seq[WalFrame]
+    template applyFrameOpsLocked(frame: WalFrame) =
+      for op in frame.ops:
+        let r = applyOpLocked(v.raw, op)
+        if r.isErr:
+          return err(
+            cowErr(r.error.kind, "applyFrames failed at seq #" & $frame.seqNo & ": " & $r.error)
+          )
+      v.raw.durableFrameSeq = frame.seqNo
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
       isDisk = v.raw.dir.len > 0
-      canUnlockIo = isDisk and v.raw.arena.maxBytes == 0'u64
       if isDisk and not persist:
         return err(cowErr(cowInvalidArg, "persist=false is only valid for RAM-only volumes"))
       if not isDisk and not v.raw.trackWal and persist:
@@ -6111,10 +6189,14 @@ proc applyFrames*(
       for frame in toApply:
         for op in frame.ops:
           allOps.add(op)
+      var worstAlloc = 0'u64
       if allOps.len > 0:
-        let preVal = validateOpsBatchLocked(v.raw, allOps, includePendingWal = false)
+        let preVal = validateOpsBatchLocked(
+          v.raw, allOps, includePendingWal = false, outWorstAlloc = addr worstAlloc
+        )
         if preVal.isErr:
           return err(preVal.error)
+      canUnlockIo = isDisk and canUnlockForQuotaLocked(v.raw, worstAlloc)
 
       if not canUnlockIo:
         var applied = 0
@@ -6136,18 +6218,12 @@ proc applyFrames*(
             v.raw.ramWal.addBytes(raw.toOpenArray(offStart, offEnd))
             v.raw.walSize = int64(v.raw.ramWal.len)
             recordWalFrameOffsetLocked(v.raw, frame.seqNo, frameOff, raw.toOpenArray(offStart, offEnd))
-          for op in frame.ops:
-            let r = applyOpLocked(v.raw, op)
-            if r.isErr:
-              return err(
-                cowErr(r.error.kind, "applyFrames failed at seq #" & $frame.seqNo & ": " & $r.error)
-              )
-          v.raw.durableFrameSeq = frame.seqNo
+          applyFrameOpsLocked(frame)
           inc applied
         return ok(applied)
 
-    # Disk mode with unlimited maxBytes: persist each already-verified raw frame
-    # slice with `v.raw.lock` UNLOCKED across `osSync`, then apply under `v.raw.lock`.
+    # Disk mode with non-tight quota headroom: persist each already-verified raw
+    # frame slice with `v.raw.lock` UNLOCKED across `osSync`, then apply under lock.
     var applied = 0
     for frame in toApply:
       let offStart = int(frame.fileOffset)
@@ -6160,13 +6236,7 @@ proc applyFrames*(
         v.raw.walSynced = true
         v.raw.walSize += int64(frame.frameLen)
         recordWalFrameOffsetLocked(v.raw, frame.seqNo, frameOff, raw.toOpenArray(offStart, offEnd))
-        for op in frame.ops:
-          let r = applyOpLocked(v.raw, op)
-          if r.isErr:
-            return err(
-              cowErr(r.error.kind, "applyFrames failed at seq #" & $frame.seqNo & ": " & $r.error)
-            )
-        v.raw.durableFrameSeq = frame.seqNo
+        applyFrameOpsLocked(frame)
       inc applied
     return ok(applied)
 
@@ -6628,6 +6698,27 @@ proc commit*(
     var syncOpsFlushed = 0
     var syncNextSeq = 0'u64
     var effSyncSaved = sync
+    template applyTxRamLocked(appendPending: bool) =
+      for op in tx.batch.ops:
+        let r = applyOpLocked(v.raw, op)
+        if r.isErr:
+          return err(r.error)
+        if appendPending and v.raw.trackWal:
+          appendEncodedOp(v.raw.pendingOpBuf, op)
+          inc v.raw.pendingOpCount
+      # Release snapshot immediately inside the same lock so reclaimed CoW blocks
+      # and `liveSnapshots` are accurate before post-commit hooks fire.
+      let curSd = findSnapLocked(v.raw, tx.snap.slot, tx.snap.snap)
+      if not curSd.isNil:
+        curSd.releasedByUser = true
+        reclaimSnapshotIfUnusedLocked(v.raw, tx.snap.slot, tx.snap.snap)
+      tx.snap = SnapId()
+      tx.closed = true
+      finishWriteHooksLocked(
+        v.raw, VolumeWriteKind.Commit, tx.batch.ops.len, needAutoCompact, flushInfo.didFlush,
+        wantWrite, writeEv, reservedHooks,
+      )
+
     withLock v.raw.lock:
       if v.raw.closeState != csOpen:
         return err(cowErr(cowClosed, "volume is closed"))
@@ -6650,7 +6741,10 @@ proc commit*(
                               liveEnt.gen != expected.gen)):
           return err(cowErr(cowVersionMismatch, "transaction conflict on key `" & k & "`"))
 
-      let valRes = validateOpsBatchLocked(v.raw, tx.batch.ops, includePendingWal = v.raw.trackWal)
+      var worstAlloc = 0'u64
+      let valRes = validateOpsBatchLocked(
+        v.raw, tx.batch.ops, includePendingWal = v.raw.trackWal, outWorstAlloc = addr worstAlloc
+      )
       if valRes.isErr:
         return err(valRes.error)
 
@@ -6659,7 +6753,7 @@ proc commit*(
         defer: batchBuf.freeBuf()
         for op in tx.batch.ops:
           appendEncodedOp(batchBuf, op)
-        if v.raw.dir.len > 0 and v.raw.arena.maxBytes == 0'u64:
+        if canUnlockForQuotaLocked(v.raw, worstAlloc):
           let prep = prepareSyncOnWriteFrameLocked(
             v.raw, batchBuf, tx.batch.ops.len, syncFrame, syncOpsFlushed, syncNextSeq
           )
@@ -6672,33 +6766,9 @@ proc commit*(
           )
           if pr.isErr:
             return err(pr.error)
-          for op in tx.batch.ops:
-            let r = applyOpLocked(v.raw, op)
-            if r.isErr:
-              return err(r.error)
+          applyTxRamLocked(appendPending = false)
       else:
-        for op in tx.batch.ops:
-          let r = applyOpLocked(v.raw, op)
-          if r.isErr:
-            return err(r.error)
-          if v.raw.trackWal:
-            appendEncodedOp(v.raw.pendingOpBuf, op)
-            inc v.raw.pendingOpCount
-
-      if not needUnlockedSync:
-        # Release snapshot immediately inside the same lock so reclaimed CoW blocks
-        # and `liveSnapshots` are accurate before post-commit hooks fire.
-        sd.releasedByUser = true
-        reclaimSnapshotIfUnusedLocked(v.raw, tx.snap.slot, tx.snap.snap)
-        tx.snap = SnapId()
-        tx.closed = true
-
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Commit, tx.batch.ops.len)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyTxRamLocked(appendPending = true)
     if needUnlockedSync:
       let a = appendWalFrameDiskUnderWriteLock(v.raw, syncFrame, sync = effSyncSaved)
       if a.isErr:
@@ -6707,22 +6777,7 @@ proc commit*(
         finishSyncOnWriteMetaLocked(
           v.raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = effSyncSaved, flushInfo, needAutoCompact
         )
-        for op in tx.batch.ops:
-          let r = applyOpLocked(v.raw, op)
-          if r.isErr:
-            return err(r.error)
-        let sd = findSnapLocked(v.raw, tx.snap.slot, tx.snap.snap)
-        if not sd.isNil:
-          sd.releasedByUser = true
-          reclaimSnapshotIfUnusedLocked(v.raw, tx.snap.slot, tx.snap.snap)
-        tx.snap = SnapId()
-        tx.closed = true
-        wantWrite = not v.raw.hooks.onWrite.isNil
-        if wantWrite:
-          writeEv = makeWriteEventLocked(v.raw, VolumeWriteKind.Commit, tx.batch.ops.len)
-        reservedHooks = reservePostMutationHooksLocked(
-          v.raw, needAutoCompact, wantWrite, flushInfo.didFlush
-        )
+        applyTxRamLocked(appendPending = false)
 
   runPostMutationAutoCompactAndHooks(
     v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo

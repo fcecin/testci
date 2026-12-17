@@ -766,6 +766,25 @@ proc walkReverse[K, V](
         return
     dec i
 
+proc scanRangeNode*[K, V](
+    root: BTreeNode[K, V],
+    hasStart = false,
+    startKey: K = default(K),
+    hasStop = false,
+    stopKey: K = default(K),
+    reverse = false,
+    limit = 0,
+): seq[(K, V)] {.gcsafe.} =
+  ## Scans an immutable pinned CoW `root` node directly in `[startKey, stopKey)`.
+  if root.isNil or limit < 0:
+    return
+  if hasStart and hasStop and not (startKey < stopKey):
+    return
+  if reverse:
+    walkReverse(root, hasStart, startKey, hasStop, stopKey, limit, result)
+  else:
+    walkForward(root, hasStart, startKey, hasStop, stopKey, limit, result)
+
 proc scanRange*[K, V](
     t: BTree[K, V],
     hasStart = false,
@@ -777,14 +796,34 @@ proc scanRange*[K, V](
 ): seq[(K, V)] {.gcsafe.} =
   ## Returns entries in half-open range `[startKey, stopKey)` in ascending
   ## (`reverse = false`) or descending (`reverse = true`) order.
-  if t.root.isNil or limit < 0:
+  scanRangeNode(
+    t.root,
+    hasStart = hasStart,
+    startKey = startKey,
+    hasStop = hasStop,
+    stopKey = stopKey,
+    reverse = reverse,
+    limit = limit,
+  )
+
+proc collectKeysForward[K, V](node: BTreeNode[K, V], res: var seq[K]) {.gcsafe.} =
+  if node.isNil:
     return
-  if hasStart and hasStop and not (startKey < stopKey):
+  let nk = int(node.nKeys)
+  for i in 0 ..< nk:
+    if not node.leaf:
+      collectKeysForward(node.children[i], res)
+    res.add(readStoredKey[K](node.keys[i]))
+  if not node.leaf:
+    collectKeysForward(node.children[nk], res)
+
+proc keysNode*[K, V](root: BTreeNode[K, V], capHint = 0): seq[K] {.gcsafe.} =
+  ## Collects all keys from an immutable pinned CoW `root` node in sorted order.
+  if root.isNil:
     return
-  if reverse:
-    walkReverse(t.root, hasStart, startKey, hasStop, stopKey, limit, result)
-  else:
-    walkForward(t.root, hasStart, startKey, hasStop, stopKey, limit, result)
+  if capHint > 0:
+    result = newSeqOfCap[K](capHint)
+  collectKeysForward(root, result)
 
 proc countForward[K, V](
     node: BTreeNode[K, V],
@@ -807,6 +846,20 @@ proc countForward[K, V](
       inc acc
   if not node.leaf:
     countForward(node.children[nk], hasStart, startKey, hasStop, stopKey, acc)
+
+proc countRangeNode*[K, V](
+    root: BTreeNode[K, V],
+    hasStart = false,
+    startKey: K = default(K),
+    hasStop = false,
+    stopKey: K = default(K),
+): int {.gcsafe.} =
+  ## Counts entries in `[startKey, stopKey)` directly on an immutable pinned `root`.
+  if root.isNil:
+    return 0
+  if hasStart and hasStop and not (startKey < stopKey):
+    return 0
+  countForward(root, hasStart, startKey, hasStop, stopKey, result)
 
 proc countRange*[K, V](
     t: BTree[K, V],

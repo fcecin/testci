@@ -37,9 +37,9 @@ Read the **[Guide (`docs/index.html`)](https://fcecin.github.io/nim-cow/)** or t
 - **Typed collections, self-describing binary codec & cold archives:**
   - `cow/keyenc`: order-preserving binary tuple encoding (`bool`, `int8..int64`, `uint8..uint64`, canonical `float32`/`float64`, ascending/descending strings and numbers).
   - `cow/codec`: zero-dependency portable little-endian codec using self-describing length-prefixed named fields for `object` types (trading modest per-field name/length byte overhead for automatic schema evolution: adding defaultable fields, removing fields, or reordering fields decodes cleanly without rewriting existing data; pass custom encoders to `openCollection` or `putVal` for dense fixed-layout records). Includes `cowInspectObject` for schema-free offline field inspection, strict scalar/float range checks, holey enum checks, depth limits, and symmetric encode/decode byte budgets.
-  - `cow/index`: atomic secondary-indexed `Collection[T]` with per-namespace write serialization, versioned index catalog (`IndexDef.version`) with ABA-free per-handle prefix caching, crash-atomic shadow-generation `rebuildIndex` / `autoSyncIndexes`, `verifyCollection` integrity checking, and O(min * log max) ZigZag `intersect`.
-  - `cow/segments` + `cow/zonemap`: append-only `CREC` header-CRC + payload-CRC32 cold segments with unlocked concurrent `pread()` via a configurable refcounted read-FD LRU (`maxOpenReadFds`), sealed `.idx` immutability, `.drop` crash markers, atomic `meta_*.meta` files, and content-fingerprinted min/max + Bloom `SegmentZoneMap` summaries.
-- **Deterministic fault simulation & crash-model testing:** `crash(corruptTail = true)`, `injectBitRot(h)`, `maxBytes` & `maxKeys` quotas, plus compile-time `-d:cowFaultHooks` syscall fault injection and a POSIX crash-reordering test harness (`tests/test_cow_crash_model.nim`).
+  - `cow/index`: atomic secondary-indexed `Collection[T]` with per-namespace write serialization, atomic `putBatch`/`delBatch`, versioned index catalog (`IndexDef.version`) with ABA-free per-handle prefix caching, crash-atomic shadow-generation `rebuildIndex` / `autoSyncIndexes`, `verifyCollection` integrity checking, and O(min * log max) ZigZag `intersect`.
+  - `cow/segments` + `cow/zonemap`: append-only `CREC` header-CRC + payload-CRC32 cold segments with single-syscall unlocked concurrent `pread()` via a configurable refcounted read-FD LRU (`maxOpenReadFds`, opt-in `verifyExternalChanges = true` for hostile directories), sealed `.idx` immutability, `.drop` crash markers, atomic `meta_*.meta` files, and content-fingerprinted min/max + Bloom `SegmentZoneMap` summaries.
+- **Deterministic fault simulation, crash-model & OS `SIGKILL` testing:** `crash(corruptTail = true)`, `injectBitRot(h)`, `maxBytes` & `maxKeys` quotas, compile-time `-d:cowFaultHooks` syscall fault injection + POSIX crash-reordering verification (`tests/test_cow_crash_model.nim`), and real multi-process OS `SIGKILL` (`TerminateProcess` on Windows) crash torture (`tests/test_cow_sigkill.nim`).
 
 ---
 
@@ -151,11 +151,11 @@ Importing `cow` re-exports all public modules while keeping internal storage plu
 | `cow/btree` | Standalone libc-backed persistent path-copying CoW B-tree | `BTree`, `BTreeCursor`, `initBTree`, `initCursor`, `cloneShallow`, `scanRange`, `prefixStop` |
 | `cow/keyenc` | Lexicographically sortable binary tuple key encoder/decoder | `KeyEncoder`, `KeyDecoder`, `encodeI64`, `encodeF64`, `encodeString`, `encodeDescU64` |
 | `cow/codec` | Self-describing portable binary serializer & raw field inspector | `cowEncode`, `cowEncodeResult`, `cowDecode`, `cowInspectObject`, `CowFieldRaw`, `encodeInto`, `decodeFrom`, `MaxCodecDepth`, `DefaultMaxCodecBytes` |
-| `cow/index` | Atomic secondary-indexed collections, verifier & ZigZag intersection | `Collection`, `openCollection`, `indexDef`, `put`, `get`, `del`, `forceDelete`, `rebuildIndex`, `verifyCollection`, `keys`, `scanPrimary`, `queryExact`, `queryRange`, `queryPrefix`, `intersect` |
+| `cow/index` | Atomic secondary-indexed collections, verifier & ZigZag intersection | `Collection`, `openCollection`, `indexDef`, `put`, `putBatch`, `get`, `del`, `delBatch`, `forceDelete`, `rebuildIndex`, `verifyCollection`, `keys`, `scanPrimary`, `queryExact`, `queryRange`, `queryPrefix`, `intersect` |
 | `cow/segments` | Append-only CRC32 cold segments, unlocked `pread`, `.idx`, `.meta` | `SegmentStore`, `SegmentLoc`, `SegRecordHeaderSize`, `openSegmentStore`, `append`, `read`, `sealIndex`, `preadIndexBody`, `iterRecords`, `dropSegment`, `writeMeta`, `readMeta` |
 | `cow/zonemap` | Per-segment min/max range & Bloom pruning with staleness checks | `SegmentZoneMap`, `BloomFilter`, `ZoneQuery`, `initZoneMap`, `observeLoc`, `saveZoneMaps`, `loadZoneMaps`, `pruneSegments` |
 | `cow/hooks` | Off-GC hook multiplexers & built-in zero-thread policies | `VolumeMux`, `SegmentMux`, `manualFlush`, `writeThrough`, `coalescedFlush`, `walCompactor`, `retentionBudget`, `syncOnRotate`, `chainVolumeHooks`, `chainSegmentHooks` |
-| `cow/crc32` | Pure-Nim table-driven IEEE 802.3 CRC32 | `crc32`, `crc32Update` |
+| `cow/crc32` | Pure-Nim slicing-by-8 IEEE 802.3 CRC32 | `crc32`, `crc32Update` |
 
 ---
 
@@ -167,10 +167,10 @@ Importing `cow` re-exports all public modules while keeping internal storage plu
 | `releaseSnapshot()` / `cursor.close()` | **O(1)** uncontended / **O(M log N)** | Frees only nodes whose refcount reaches 0 (`M` = keys mutated while pinned). |
 | `lookup()`, `lookupAt()`, `put()`, `del()`, `patch()` | **O(log N)** | Path-copies shared B-tree nodes only along the modified root-to-leaf path. |
 | `clone(src, dst)` | **O(1)** | Physical block sharing in RAM and compact `Clone` WAL op; deduplicated in `save()`. |
-| `readView(h, visitor)` | **O(1)** lock + **O(len)** unlocked | Pins `readerRefs` briefly under the inner state lock; CRC32 verification and `visitor` run unlocked across threads. `VolumeCursor` iteration is lock-free, and pure reads never block on writer `fsync()`, WAL compaction, or `exportSnapshot()`. |
-| `flush(sync = true)` / `syncOnWrite = true` | **O(bytes)** WAL append + `fsync` | Serializes writers on an outer `writeLock` while releasing the inner state lock during disk writes and `fsync` (when `maxBytes == 0`), so concurrent readers keep reading at RAM speed. |
-| `save()` (healthy disk volume) | **O(N)** unlocked streaming | Streams via 64 KiB rolling-CRC buffer over an internal CoW snapshot while readers, writers, and `flush()` continue; acquires the inner state lock briefly for 64-block pins and final metadata swap while atomic rename and WAL tail compaction run under `writeLock` with readers unblocked. |
-| `SegmentStore.read(loc)` | **O(1)** lock + **O(len)** unlocked | Pins a refcounted read-FD LRU entry under store lock; `verifyDataFile`, `pread()`, and CRC32 run concurrently unlocked. |
+| `readView(h, visitor)` / `keys()` / `scanRange()` / `countRange()` | **O(1)** lock + unlocked traversal/read | `readView` pins `readerRefs` briefly under `stateLock` (CRC32 + `visitor` run unlocked); `keys()`, `scanRange()`, `countRange()`, and `VolumeCursor` walk an O(1) pinned CoW B-tree root lock-free. Pure readers never block on writer `fsync()`, WAL compaction, `exportFramesEx()`, or `exportSnapshot()`. |
+| `flush(sync = true)` / `syncOnWrite = true` | **O(bytes)** WAL append + `fsync` | Serializes writers on an outer `writeLock` while releasing `stateLock` across disk writes and `fsync` whenever `maxBytes == 0` or headroom covers worst-case allocation (only holding `stateLock` on tight `maxBytes > 0` batches/patches), so concurrent readers keep reading at RAM speed. |
+| `save()` (healthy disk volume) | **O(N)** unlocked streaming | Streams via 64 KiB rolling-CRC buffer over an internal CoW snapshot while readers, writers, and `flush()` continue; acquires `stateLock` briefly for 64-block pins and final metadata swap while atomic rename and WAL tail compaction run under `writeLock` with readers unblocked. |
+| `SegmentStore.read(loc)` | **O(1)** lock + **O(len)** unlocked | Pins a refcounted read-FD LRU entry under `SegmentStore`'s single store lock, then executes `pread()` and slicing-by-8 CRC32 concurrently unlocked across OS threads (pass `verifyExternalChanges = true` to `openSegmentStore` / `openVolume` to add per-op live external-tamper `stat`/header checks). Note: mutating/syncing calls (`append`, `syncSegment`, `sealIndex`, `writeMeta`) and sidecar reads (`readIndex`, `readMeta`) hold that single store lock across disk I/O/`fsync`, so concurrent `read()` calls wait at FD pin/unpin during writer `fsync`. |
 | `Collection.intersect(terms)` | **O(min * log max)** | Leapfrog `seek(prefix & maxPk)` over lock-free MVCC cursors. |
 
 ### Memory Model Notes
@@ -215,11 +215,14 @@ Every fallible core API returns `Result[T, CowError]` (`cow/sugar` wraps failure
 
 ---
 
-## Running Tests
+## Running Tests & Benchmarks
 
 ```bash
-# Run all 13 test suites (including -d:cowFaultHooks crash-model tests) and the example
+# Run all 14 test suites (including -d:cowFaultHooks crash-model & real OS SIGKILL tests) and the example
 nimble test
+
+# Run reproducible release benchmarks (Volume RAM/disk, Collection, SegmentStore)
+nimble bench
 
 # True ARC run
 nim c -r --mm:arc --outdir:build tests/test_cow_regressions.nim

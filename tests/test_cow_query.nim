@@ -824,7 +824,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
       if dirExists(dir): removeDir(dir)
     type Item = object
       tag: string
-    let vol = openVolume(dir = dir, deleteData = true).get()
+    let vol = openVolume(dir = dir, deleteData = true, verifyExternalChanges = true).get()
     defer: vol.close()
     let col = openCollection[Item](vol, "items", indexes = @[]).get()
     let orphanKey = encodeString("items") & "i\x00" & encodeString("retired_idx") & "k1"
@@ -1123,3 +1123,93 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
       check c1.queryExact("by_valley", "south").error.kind == cowSchemaMismatch
       check c4.queryExact("by_valley", "south").get().len == 1
       check c4.verifyCollection().get() == 3
+
+  test "Collection.putBatch and delBatch: atomic index diffs, duplicate PKs, budget & WAL rollback":
+    let dir = getTempDir() / ("nim_cow_col_batch_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+
+    type Doc = object
+      region: string
+      tags: seq[string]
+      body: string
+
+    let idxs = [
+      indexDef[Doc]("by_region", func(d: Doc): seq[string] = @[d.region]),
+      indexDef[Doc]("by_tag", func(d: Doc): seq[string] = d.tags),
+    ]
+
+    let vol = openVolume(dir = dir, deleteData = true, verifyExternalChanges = true).get()
+    defer: vol.close()
+    let col = openCollection[Doc](vol, "docs", indexes = idxs, maxRecordBytes = 256).get()
+
+    # 1. Empty batch succeeds cleanly (and honors flushNow).
+    col.putBatch(newSeq[(string, Doc)]()).get()
+    check col.delBatch(newSeq[string]()).get() == 0
+
+    # 2. Initial putBatch with duplicate PK ("d2" appears twice -> last-write-wins!)
+    col.putBatch([
+      ("d1", Doc(region: "us", tags: @["nim", "cow"], body: "one")),
+      ("d2", Doc(region: "eu", tags: @["old"], body: "v1")),
+      ("d3", Doc(region: "us", tags: @["zig"], body: "three")),
+      ("d2", Doc(region: "ap", tags: @["new", "cow"], body: "v2")),
+    ], flushNow = true, sync = true).get()
+    check:
+      col.count().get() == 3
+      col.get("d2").get().region == "ap"
+      col.get("d2").get().body == "v2"
+      col.queryExact("by_region", "eu").get().len == 0
+      col.queryExact("by_region", "ap").get().len == 1
+      col.queryExact("by_tag", "old").get().len == 0
+      col.queryExact("by_tag", "cow").get().len == 2
+      col.verifyCollection().get() == 3
+      vol.stats().pendingOps == 0
+      vol.stats().durableFrameSeq == 1'u64
+
+    # 3. Updating existing records + inserting new in ONE batch diffs indexes cleanly.
+    col.putBatch([
+      ("d1", Doc(region: "eu", tags: @["rust"], body: "one-updated")),
+      ("d4", Doc(region: "eu", tags: @["cow"], body: "four")),
+    ]).get()
+    check:
+      col.count().get() == 4
+      col.queryExact("by_region", "us").get().len == 1 # only d3 left
+      col.queryExact("by_region", "eu").get().len == 2 # d1, d4
+      col.queryExact("by_tag", "nim").get().len == 0
+      col.queryExact("by_tag", "rust").get().len == 1
+      col.queryExact("by_tag", "cow").get().len == 2 # d2, d4
+      col.verifyCollection().get() == 4
+
+    # 4. maxRecordBytes violation on an earlier shadowed duplicate PK rejects ENTIRE batch!
+    let huge = repeat('x', 512)
+    let badRes = col.putBatch([
+      ("d5", Doc(region: "sa", tags: @["ok"], body: "small")),
+      ("d5", Doc(region: "sa", tags: @["big"], body: huge)),
+      ("d5", Doc(region: "sa", tags: @["ok2"], body: "small2")),
+    ])
+    check badRes.isErr and badRes.error.kind == cowCodec
+    check not col.exists("d5")
+    check col.verifyCollection().get() == 4
+
+    # 5. delBatch handles duplicate PKs + missing PKs cleanly and returns exact deleted count.
+    let delCount = col.delBatch(["d1", "missing", "d1", "d3"], flushNow = true, sync = true).get()
+    check:
+      delCount == 2
+      col.count().get() == 2
+      not col.exists("d1")
+      not col.exists("d3")
+      col.queryExact("by_region", "us").get().len == 0
+      col.queryExact("by_tag", "rust").get().len == 0
+      col.verifyCollection().get() == 2
+
+    # 6. WAL-before-RAM rollback on putBatch(flushNow=true) and delBatch(flushNow=true)
+    #    when wal.cow fails: RAM and indexes MUST remain completely unchanged!
+    removeFile(dir / "wal.cow")
+    let putFail = col.putBatch([("d9", Doc(region: "sa", tags: @["x"], body: "9"))], flushNow = true, sync = true)
+    check putFail.isErr
+    check not col.exists("d9")
+    let delFail = col.delBatch(["d2"], flushNow = true, sync = true)
+    check delFail.isErr
+    check col.exists("d2")
+    check col.verifyCollection().get() == 2

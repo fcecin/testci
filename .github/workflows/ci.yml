@@ -79,6 +79,10 @@ jobs:
           done
           echo "=== example ==="
           nim c -r $FLAGS examples/peer_and_archive_query.nim
+          if [ "${{ matrix.mode }}" = "release" ] && [ "${{ matrix.mm }}" = "orc" ]; then
+            echo "=== benchmark compile check ==="
+            nim c --threads:on $FLAGS benchmarks/bench_cow.nim
+          fi
 
   sanitizers:
     name: Sanitizers (ASan+LSan & TSan, ${{ matrix.mm }})
