@@ -4249,3 +4249,46 @@ suite "Convergence audit regressions: identities, verify, collections, segments,
     let re = openVolume(dir).get()
     defer: re.close()
     check re.readString("b").get() == "2"
+
+  test "#C14 iterRecords repair + append + close inside onRecord never emits stale-epoch locator":
+    let dir = caDir("c14")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let s = openSegmentStore(dir).get()
+    defer: s.close()
+    let l0 = s.append(1'u64, "keep-me", sync = true).get()
+    let l1 = s.append(1'u64, "cut-this-long-payload-to-create-a-torn-tail", sync = true).get()
+    let datPath = dir / "seg_0000000000000001.dat"
+    # Corrupt the last byte of l1 so l1 is a torn tail of size > the replacement record.
+    var raw = readFile(datPath)
+    raw[^1] = char(uint8(raw[^1]) xor 0xFF'u8)
+    writeFile(datPath, raw)
+
+    var emitted: seq[SegmentLoc]
+    var didRepairAndClose = false
+    let ir = s.iterRecords(
+      1'u64,
+      proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          emitted.add(loc)
+          if not didRepairAndClose:
+            didRepairAndClose = true
+            # Re-entrant repair cuts the torn tail (tailTruncCount 0 -> 1), then append
+            # writes a smaller record at l1.offset with truncGen = 1, then close().
+            discard s.iterRecords(
+              1'u64,
+              proc(innerLoc: SegmentLoc, innerData: openArray[byte]): bool {.gcsafe, raises: [].} =
+                true,
+            )
+            discard s.append(1'u64, "hi", sync = true)
+            s.close()
+        true,
+    )
+    check ir.isOk
+    # Outer scan MUST stop after l0 and NEVER emit "hi" with stale tailTruncCount = 0.
+    check emitted.len == 1 and emitted[0].offset == l0.offset
+    let s2 = openSegmentStore(dir).get()
+    defer: s2.close()
+    check s2.readString(l0).get() == "keep-me"
+    check s2.readString(l1).error.kind == cowStaleHandle

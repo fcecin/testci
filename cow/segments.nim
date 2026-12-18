@@ -2868,10 +2868,9 @@ func staleRecordMsg(loc: SegmentLoc): string =
 
 proc liveIdentityDiffers(st: ptr SegmentStoreState, loc: SegmentLoc): bool {.gcsafe.} =
   ## `true` if the tracked identity of the segment of `loc` is not the
-  ## identity in `loc` now.
+  ## identity in `loc` now (checked even after `st.closed` since `datSizes`
+  ## remains alive until `destroySegState`).
   withLock st.lock:
-    if st.closed:
-      return false
     let i = findSizeIdx(st.datSizes, loc.segId)
     return i < 0 or st.datSizes[i].incarnation != loc.incarnation or
       st.datSizes[i].tailTruncCount != loc.tailTruncCount
@@ -4056,10 +4055,9 @@ proc iterRecords*(
   proc wasSegConcurrentlyRecovered(
       st: ptr SegmentStoreState, segId, startGen: uint64, origLen: int64, origInc: uint64
   ): bool {.gcsafe.} =
-    ## Strictly scoped to `segId` (never matches unrelated segments or `st.closed`).
+    ## Strictly scoped to `segId` (checked even after `st.closed` since
+    ## `datSizes` remains intact while `iterRecords` retains a handle ref).
     withLock st.lock:
-      if st.closed:
-        return false
       let sIdx = findSizeIdx(st.datSizes, segId)
       if sIdx < 0 or st.datSizes[sIdx].incarnation != origInc or
           st.datSizes[sIdx].truncGen != startGen or
@@ -5039,10 +5037,10 @@ func cursorRepairedErr(segId: uint64): CowError =
 
 proc cursorIdentityChanged(c: SegmentCursor): bool {.gcsafe.} =
   ## `true` if the segment lost the identity that the cursor opened (a drop,
-  ## a recreate or a tail repair).
+  ## a recreate or a tail repair), checked even after `raw.closed`.
   let raw = c.store.raw
   withLock raw.lock:
-    result = not raw.closed and not c.cursorIdentityLocked(raw)
+    result = not c.cursorIdentityLocked(raw)
 
 proc loadCursorRecord(c: SegmentCursor): bool {.gcsafe.} =
   ## Reads and verifies the record at `c.pos`. On success the cursor is valid
