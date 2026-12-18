@@ -1817,8 +1817,8 @@
     const bookStops = [
       { label: "Introduction", href: "index.html", active: isIntro },
       { label: "Part I · Basics", href: "ch1-getting-started.html", active: false },
-      { label: "Part II · Working at scale", href: "ch4-snapshots.html", active: false },
-      { label: "Part III · Systems", href: "ch8-binary.html", active: false },
+      { label: "Part II · Concurrency & archives", href: "ch4-snapshots.html", active: false },
+      { label: "Part III · Systems & production", href: "ch8-binary.html", active: false },
       { label: "Epilogue", href: "epilogue.html", active: isEpilogue },
     ];
     bookStops.forEach((stop, idx) => {

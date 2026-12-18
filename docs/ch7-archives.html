@@ -51,145 +51,42 @@
         without loading whole files into your process.
       </p>
 
-      <h2 id="skipping-unread-shelves-with-zone-maps">Skipping unread segments with zone maps</h2>
+      <h2 id="segments-sealing-and-dropping">Appending, sealing, and dropping segments</h2>
 
       <p>
-        Keeping decades of records on disk is only fast if you can skip the segments that cannot match your
-        question. Each segment can carry a <code>SegmentZoneMap</code> summary holding its minimum and maximum
-        integer range (such as year or timestamp) plus a
-        <a href="https://en.wikipedia.org/wiki/Bloom_filter">Bloom filter</a> for categorical fields like crop
-        name.
+        Open a cold archive directory with <code>withSegmentStore(segs, "shelves", ...)</code>, which acquires an
+        exclusive <code>.lock</code> file just like <code>withVolume</code>. Calling
+        <code>segs.append(segId, payload).get()</code> appends a CRC32-framed record to segment
+        <code>segId</code> and returns a 24-byte <code>SegmentLoc</code> bookmark holding the segment ID, exact
+        byte offset, and payload length; indexing with <code>segs[loc]</code> reads that record back straight off
+        disk via <code>pread</code>. Call <code>segs.syncSegment(segId).get()</code> to <code>fsync</code> an
+        active segment explicitly.
       </p>
 
       <p>
-        A Bloom filter is a compact bit checklist that answers <em>"definitely not in this segment"</em> with zero
-        false negatives. Before touching disk, <code>pruneSegments</code> checks every segment's summary and hands
-        back only the segment IDs that can possibly match your query.
-      </p>
-
-      <p>
-        Just like <code>withVolume</code> and <code>chainVolumeHooks</code>, <code>withSegmentStore</code>
-        manages the directory lock and <code>chainSegmentHooks</code> combines two built-in segment policies:
-      </p>
-
-      <ul>
-        <li>
-          <code>syncOnRotate()</code> fsyncs each completed segment as soon as writes move to a new segment ID
-          (and syncs trailing data on <code>closeChecked()</code>).
-        </li>
-        <li>
-          <code>retentionBudget(maxBytes, syncDir = true)</code> automatically drops the oldest non-active
-          segments once disk usage passes your soft cap (passing <code>syncDir = true</code> enforces strict
-          power-cut directory ordering on sealed drops).
-        </li>
-      </ul>
-
-      <p>
-        In the program below, <code>segs.append(2024'u64, "Oct 14: Apples 42").get()</code> writes a checksummed
-        record into segment <code>2024</code> and returns a 24-byte <code>SegmentLoc</code> bookmark pointing to
-        its exact byte offset. For each segment, <code>initZoneMap</code>, <code>addBloomField</code>,
-        <code>observeInt</code>, <code>observeField</code>, and <code>observeLoc</code> record its bounds and file
-        fingerprint before <code>saveZoneMaps</code> writes them atomically.
-      </p>
-
-      <pre><code>import cow
-
-let shelfHooks = chainSegmentHooks(
-  syncOnRotate(),
-  retentionBudget(maxBytes = 64'u64 * 1024 * 1024),
-)
-
-var loc24: SegmentLoc
-withSegmentStore(
-  segs, "shelves", hooks = shelfHooks, deleteData = true
-):
-  let loc22 = segs.append(2022'u64, "Oct 10: Apples 30").get()
-  let loc23 = segs.append(2023'u64, "Oct 12: Oats 55").get()
-  loc24 = segs.append(2024'u64, "Oct 14: Apples 42").get()
-
-  var maps: seq[SegmentZoneMap]
-  for item in [
-    (2022'i64, "apples", loc22),
-    (2023'i64, "oats", loc23),
-    (2024'i64, "apples", loc24),
-  ]:
-    var zm = initZoneMap(uint64(item[0]))
-    zm.addBloomField("crop", initBloomFor(16))
-    zm.observeInt(item[0])
-    zm.observeField("crop", item[1])
-    zm.observeLoc(item[2])
-    maps.add(zm)
-  segs.syncSegment(2024'u64).get()
-  segs.saveZoneMaps(maps).get()
-
-withSegmentStore(segs, "shelves"):
-  let reloaded = segs.loadZoneMaps().get()
-  var q = ZoneQuery(
-    hasMinInt: true, minInt: 2024,
-    hasMaxInt: true, maxInt: 2024,
-  )
-  q.addFieldEq("crop", "apples")
-  echo "segments to open: ", segs.pruneSegments(reloaded, q)
-  echo "read from 2024: ", segs[loc24]</code></pre>
-
-      <p>
-        Save the program as <code>barn_archive.nim</code> and run <code>nim c -r barn_archive.nim</code>. The
-        program prints:
-      </p>
-
-      <pre class="output"><code>segments to open: @[2024]
-read from 2024: Oct 14: Apples 42</code></pre>
-
-      <p>
-        If a segment file on disk was appended to or dropped and rewritten after its zone map was saved,
-        <code>loadZoneMaps</code> marks that map stale so queries conservatively scan that segment rather than
-        missing new records.
-      </p>
-
-      <figure class="tv" id="zonemap-tv" aria-label="Animated diagram of ZoneMap and Bloom pruning followed by a single cold pread">
-        <div class="story-bars" id="zonemap-bars">
-          <div class="story-bar" data-beat="0" title="Receive query"></div>
-          <div class="story-bar" data-beat="1" title="Prune ZoneMaps in RAM"></div>
-          <div class="story-bar" data-beat="2" title="pread surviving segment"></div>
-          <div class="story-bar" data-beat="3" title="Return record"></div>
-        </div>
-        <svg id="zonemap-svg" viewBox="0 0 608 244" role="img" aria-label="RAM ZoneMaps pruning disk segments before pread"></svg>
-        <div class="tv-foot">
-          <figcaption id="zonemap-caption"></figcaption>
-          <label class="tv-switch">
-            <input type="checkbox" id="zonemap-mode" />
-            <span class="tv-switch-track" aria-hidden="true"></span>
-            <span>Query 2023 Oats</span>
-          </label>
-        </div>
-      </figure>
-
-      <h2 id="sealing-scanning-after-restart-and-dropping-shelves">Sealing, fast restarts, and dropping segments</h2>
-
-      <p>
-        An important operational rule lives here: on startup, <code>openSegmentStore</code> linearly CRC-verifies
+        An essential operational rule lives here: on startup, <code>openSegmentStore</code> linearly CRC-verifies
         every <em>unsealed</em> <code>.dat</code> file to repair any torn crash tail. Always call
         <code>sealIndex</code> on rotated segments (even with empty index bytes) so reopening stays
-        <code>O(active segment)</code> instead of rescanning decades of cold history. Four companion tools cover
-        the full lifecycle (with <code>cowBytes</code> and <code>cowString</code> converting strings and raw byte
-        slices):
+        <code>O(active segment)</code> instead of rescanning decades of cold history. Four companion operations
+        cover the full segment lifecycle (using <code>cowBytes</code> and <code>cowString</code> to convert
+        between Nim strings and raw byte slices):
       </p>
 
       <ul>
         <li>
           <code>segs.sealIndex(2024'u64, idxBytes)</code> fsyncs segment <code>2024</code>, marks it read-only,
-          and writes an atomic checksummed sidecar index file (<code>seg_00000000000007e8.idx</code>) that
-          <code>segs.readIndex(2024'u64)</code> reloads in full — or <code>segs.preadIndexBody</code> slices
-          directly off disk for large sidecar indexes without reading the entire file into RAM.
+          and writes an atomic checksummed sidecar index file (<code>seg_00000000000007e8.idx</code>) reloaded
+          with <code>segs.readIndex(2024'u64)</code> (or sliced directly off disk with
+          <code>segs.preadIndexBody</code> for large sidecars).
         </li>
         <li>
           <code>segs.writeMeta("catalog", bytes)</code> and <code>segs.readMeta("catalog")</code> store small
           atomic manifest files (<code>meta_catalog.meta</code>) beside your segments.
         </li>
         <li>
-          <code>segs.iterRecords(2024'u64, callback)</code> walks every checksummed record in a segment straight
-          off disk, passing each record's <code>SegmentLoc</code> and raw bytes to your callback (return
-          <code>false</code> to stop early).
+          <code>segs.iterRecords(2024'u64, callback)</code> walks every checksummed record in a segment off disk,
+          passing each record's <code>SegmentLoc</code> and raw bytes to your callback (return <code>false</code>
+          to stop early).
         </li>
         <li>
           <code>segs.dropSegment(2022'u64)</code> removes an expired segment and its sidecar index in one
@@ -198,17 +95,29 @@ read from 2024: Oct 14: Apples 42</code></pre>
         </li>
       </ul>
 
+      <p>
+        Just like volume policies, <code>chainSegmentHooks</code> combines two built-in zero-thread segment
+        policies at open time: <code>syncOnRotate()</code> fsyncs each completed segment as writes advance to a
+        new segment ID (and syncs trailing data on clean close), while
+        <code>retentionBudget(maxBytes, syncDir = true)</code> automatically drops the oldest non-active segments
+        once disk usage passes your soft cap.
+      </p>
+
       <pre><code>import cow
 
 proc main() =
-  withSegmentStore(segs, "shelves_2", deleteData = true):
+  var loc24: SegmentLoc
+  withSegmentStore(segs, "shelves_basic", deleteData = true):
     discard segs.append(2022'u64, "Oct 10: Apples 30").get()
-    discard segs.append(2024'u64, "Oct 14: Apples 42").get()
+    segs.sealIndex(2022'u64, cowBytes("items=1")).get()
+
+    loc24 = segs.append(2024'u64, "Oct 14: Apples 42").get()
     discard segs.append(2024'u64, "Oct 15: Pears 18").get()
     segs.sealIndex(2024'u64, cowBytes("items=2")).get()
     segs.writeMeta("catalog", cowBytes("latest=2024")).get()
 
-  withSegmentStore(segs, "shelves_2"):
+  withSegmentStore(segs, "shelves_basic"):
+    echo "direct read: ", segs[loc24]
     echo "meta: ", cowString(segs.readMeta("catalog").get())
     echo "index: ", cowString(segs.readIndex(2024'u64).get())
     var rows: seq[string]
@@ -228,17 +137,104 @@ proc main() =
 main()</code></pre>
 
       <p>
-        Save the program as <code>barn_reopen_archive.nim</code> and run
-        <code>nim c -r barn_reopen_archive.nim</code>. The program prints:
+        Save the program as <code>barn_segments.nim</code> and run <code>nim c -r barn_segments.nim</code>. The
+        program prints:
       </p>
 
-      <pre class="output"><code>meta: latest=2024
+      <pre class="output"><code>direct read: Oct 14: Apples 42
+meta: latest=2024
 index: items=2
   Oct 14: Apples 42
   Oct 15: Pears 18
 remaining segments: @[2024]</code></pre>
 
-      <h2 id="hot-index-in-ram-cold-archive-on-disk">Hot index in RAM, cold archive on disk</h2>
+      <h2 id="skipping-segments-with-zone-maps">Skipping unread segments with zone maps</h2>
+
+      <p>
+        Keeping decades of segments on disk is only fast if you can skip the segments that cannot match your
+        question. Each segment can carry a <code>SegmentZoneMap</code> summary holding its minimum and maximum
+        integer range (such as year or timestamp) plus a
+        <a href="https://en.wikipedia.org/wiki/Bloom_filter">Bloom filter</a> for categorical fields like crop
+        name. A Bloom filter answers <em>"definitely not in this segment"</em> with zero false negatives, so
+        <code>pruneSegments</code> narrows your search in RAM before touching disk.
+      </p>
+
+      <p>
+        In the program below, each rotated segment is sealed with <code>sealIndex</code> before saving the zone
+        maps via <code>saveZoneMaps</code>. If a segment on disk is later appended to or replaced after its zone
+        map was saved, <code>loadZoneMaps</code> marks that map stale so queries conservatively scan that segment
+        rather than missing new records.
+      </p>
+
+      <pre><code>import cow
+
+let shelfHooks = chainSegmentHooks(
+  syncOnRotate(),
+  retentionBudget(maxBytes = 64'u64 * 1024 * 1024, syncDir = true),
+)
+
+var loc24: SegmentLoc
+withSegmentStore(
+  segs, "shelves_zm", hooks = shelfHooks, deleteData = true
+):
+  let loc22 = segs.append(2022'u64, "Oct 10: Apples 30").get()
+  segs.sealIndex(2022'u64, @[]).get()
+  let loc23 = segs.append(2023'u64, "Oct 12: Oats 55").get()
+  segs.sealIndex(2023'u64, @[]).get()
+  loc24 = segs.append(2024'u64, "Oct 14: Apples 42").get()
+  segs.syncSegment(2024'u64).get()
+
+  var maps: seq[SegmentZoneMap]
+  for item in [
+    (2022'i64, "apples", loc22),
+    (2023'i64, "oats", loc23),
+    (2024'i64, "apples", loc24),
+  ]:
+    var zm = initZoneMap(uint64(item[0]))
+    zm.addBloomField("crop", initBloomFor(16))
+    zm.observeInt(item[0])
+    zm.observeField("crop", item[1])
+    zm.observeLoc(item[2])
+    maps.add(zm)
+  segs.saveZoneMaps(maps).get()
+
+withSegmentStore(segs, "shelves_zm"):
+  let reloaded = segs.loadZoneMaps().get()
+  var q = ZoneQuery(
+    hasMinInt: true, minInt: 2024,
+    hasMaxInt: true, maxInt: 2024,
+  )
+  q.addFieldEq("crop", "apples")
+  echo "segments to open: ", segs.pruneSegments(reloaded, q)
+  echo "read from 2024: ", segs[loc24]</code></pre>
+
+      <p>
+        Save the program as <code>barn_archive.nim</code> and run <code>nim c -r barn_archive.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>segments to open: @[2024]
+read from 2024: Oct 14: Apples 42</code></pre>
+
+      <figure class="tv" id="zonemap-tv" aria-label="Animated diagram of ZoneMap and Bloom pruning followed by a single cold pread">
+        <div class="story-bars" id="zonemap-bars">
+          <div class="story-bar" data-beat="0" title="Receive query"></div>
+          <div class="story-bar" data-beat="1" title="Prune ZoneMaps in RAM"></div>
+          <div class="story-bar" data-beat="2" title="pread surviving segment"></div>
+          <div class="story-bar" data-beat="3" title="Return record"></div>
+        </div>
+        <svg id="zonemap-svg" viewBox="0 0 608 244" role="img" aria-label="RAM ZoneMaps pruning disk segments before pread"></svg>
+        <div class="tv-foot">
+          <figcaption id="zonemap-caption"></figcaption>
+          <label class="tv-switch">
+            <input type="checkbox" id="zonemap-mode" />
+            <span class="tv-switch-track" aria-hidden="true"></span>
+            <span>Query 2023 Oats</span>
+          </label>
+        </div>
+      </figure>
+
+      <h2 id="hot-index-in-ram-cold-archive">Hot index in RAM, cold archive on disk</h2>
 
       <p>
         When message bodies or historical logs grow to tens of gigabytes, you do not have to keep the payloads in
@@ -290,11 +286,11 @@ withVolume(hot, "hybrid_hot", deleteData = true):
 
       <pre class="output"><code>m1 -&gt; 1996-11-12 ford froze at -4C</code></pre>
 
-      <h2 id="concurrent-cold-reads-across-os-threads">Concurrent cold reads across OS threads</h2>
+      <h2 id="concurrent-cold-reads">Concurrent cold reads across OS threads</h2>
 
       <p>
         Mirroring <code>Volume</code>, <code>SegmentStore</code> uses a symmetric two-tier
-        <code>writeLock -> stateLock</code> split: mutating and syncing calls (<code>append</code>,
+        <code>writeLock -&gt; stateLock</code> split: mutating and syncing calls (<code>append</code>,
         <code>syncSegment</code>, <code>sealIndex</code>, <code>writeMeta</code>, <code>dropSegment</code>)
         release <code>stateLock</code> across disk writes and <code>fsync</code>, while worker threads resolve the
         store with <code>segmentStoreById(job.storeId).get()</code> and run unlocked concurrent
@@ -332,20 +328,20 @@ withSegmentStore(segs, "shelves_mt", deleteData = true):
       <nav class="chapter-nav" aria-label="Chapter navigation">
         <div class="chapter-nav-prev"><span class="nav-label">← Chapter 6</span><a href="ch6-indexes.html">Typed records and secondary indexes</a></div>
         <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
-        <div class="chapter-nav-next"><span class="nav-label">Chapter 8 →</span><a href="ch8-binary.html">Binary data, quotas, and strict errors</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 8 →</span><a href="ch8-binary.html">Core APIs, binary data, and hooks</a></div>
       </nav>
       <div class="chapter-trail" aria-label="Jump to chapter">
         <a href="index.html" title="Introduction">Intro</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <span class="trail-current" aria-current="page" title="Chapter 7: Cold archives bigger than RAM">7</span>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs, binary data, and hooks">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=07fe6243"></script>
+    <script src="assets/book.js?v=69b81ce0"></script>
   </body>
 </html>

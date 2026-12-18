@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Chapter 8: Binary data, quotas, and strict errors · nim-cow</title>
+    <title>Chapter 8: Core APIs, binary data, and hooks · nim-cow</title>
     <link rel="stylesheet" href="assets/book.css?v=2dfcd409" />
     <link rel="prev" href="ch7-archives.html" />
     <link rel="next" href="ch9-storms.html" />
@@ -29,12 +29,12 @@
       <div class="part-break" id="part-3">
         <p class="part-num">Part III</p>
         <p class="part-title">Systems and production</p>
-        <p class="part-summary">Binary zero-copy reads, quotas, object serialization, validated staged writes, non-raising error handling, fault rehearsals, chaos verification, live hooks, and replication.</p>
+        <p class="part-summary">Non-raising Result APIs, zero-copy binary reads, object serialization, staged writes, quotas, live hook pipelines, fault testing, chaos verification, and replication.</p>
       </div>
 
       <div class="chapter-break" id="ch-8">
         <p class="chapter-num">Chapter 8</p>
-        <h1 class="chapter-title">Binary data, quotas, and strict errors</h1>
+        <h1 class="chapter-title">Core APIs, binary data, and hooks</h1>
       </div>
 
       <div class="chapter-art">
@@ -50,36 +50,75 @@
 
       <p>
         When memory budgets tighten or hot paths cannot afford extra string copies or exceptions, you can drop
-        straight down to <code>nim-cow</code>'s binary, zero-copy, and non-raising core on the exact same
+        straight down to <code>nim-cow</code>'s non-raising, zero-copy core and live hook bus on the exact same
         <code>Volume</code>. Almost nobody needs a zero-copy staging allocator or a hook multiplexer, right up
         until the afternoon they do, and on that afternoon they need it very much.
       </p>
 
-      <h2 id="binary-values-zero-copy-reads-and-memory-quotas">Binary values, zero-copy reads, and memory quotas</h2>
+      <h2 id="explicit-result-error-handling">Explicit Result error handling</h2>
 
       <p>
-        Values do not have to be text. Just as <code>uint64</code> keys like <code>1'u64</code> store
-        sorted numeric keys, plain fixed-size Nim objects with no heap strings or sequences (such as
-        <code>Tally</code> below) can be stored as raw object bytes with zero serialization overhead.
+        Every shorthand call shown so far (<code>withVolume</code>, <code>vol[...]</code>, <code>vol.sync()</code>,
+        <code>vol.compact()</code>) wraps a non-raising <code>Result[T, CowError]</code> core. In procedures
+        marked <code>{.raises: [].}</code>, you call <code>openVolume</code>, <code>put</code> (returning
+        <code>BlockRef</code>), <code>flush(sync = true)</code> (the core call behind <code>vol.sync()</code>,
+        returning the durable frame sequence), <code>save()</code> (the core call behind
+        <code>vol.compact()</code>, streaming a fresh <code>snapshot.cow</code> and trimming <code>wal.cow</code>),
+        <code>readString</code>, and <code>closeChecked()</code> directly.
       </p>
 
       <p>
-        <code>vol.putVal</code> writes those raw bytes (returning a <code>Result[BlockRef, CowError]</code>,
-        discarded below), and <code>readVal[Tally](vol, 1'u64)</code> reads the <code>Tally</code> back (written
-        in call syntax because of Nim's generic type parameter).
+        The <code>?</code> operator from <code>results</code> unwraps each call or returns any
+        <code>CowError</code> immediately. Placing <code>defer: vol.close()</code> right after
+        <code>openVolume</code> guarantees the directory lock and C memory are released if an early <code>?</code>
+        returns an error; calling <code>?vol.closeChecked()</code> at the end runs mounted close hooks and
+        surfaces close-time errors on the normal path (calling <code>vol.close()</code> again inside
+        <code>defer</code> is a safe no-op).
+      </p>
+
+      <pre><code>import cow
+
+proc recordEggs(
+    dir, count: string
+): Result[string, CowError] {.raises: [].} =
+  let vol = ?openVolume(dir, deleteData = true)
+  defer:
+    vol.close()
+  discard ?vol.put("eggs", count)
+  discard ?vol.flush(sync = true)
+  discard ?vol.save()
+  let saved = ?vol.readString("eggs")
+  ?vol.closeChecked()
+  ok(saved)
+
+let r = recordEggs("strict_barn", "6")
+if r.isOk:
+  echo "saved: ", r.value
+else:
+  echo "failed: ", r.error.kind</code></pre>
+
+      <p>
+        Save the program as <code>barn_result.nim</code> and run <code>nim c -r barn_result.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>saved: 6</code></pre>
+
+      <h2 id="binary-values-and-zero-copy-reads">Binary values and zero-copy reads</h2>
+
+      <p>
+        Values do not have to be text. Plain fixed-size Nim objects with no heap strings or sequences (such as
+        <code>Tally</code> below) can be stored as raw object bytes with zero serialization overhead via
+        <code>vol.putVal</code> and read back with <code>readVal[Tally](vol, 1'u64)</code> (written in call syntax
+        because of Nim's generic type parameter).
       </p>
 
       <p>
         When a value is large or sits on a hot path, <code>vol.readView(h, callback)</code> lets your callback
         borrow the stored bytes directly inside C memory as an <code>openArray[byte]</code> after verifying the
-        CRC32 checksum, without copying into a Nim <code>string</code>.
-      </p>
-
-      <p>
-        Passing <code>maxBytes = 1024'u64</code> to <code>withVolume</code> puts a hard ceiling on live payload
-        bytes in RAM (and passing <code>maxKeys</code> caps the total number of live keys, including zero-byte
-        values and secondary-index entries). Below, <code>vol.put("too_big", newString(2048))</code> returns a
-        <code>Result[BlockRef, CowError]</code> with <code>cowFull</code> while leaving existing keys untouched.
+        CRC32 checksum unlocked, without copying into a Nim <code>string</code>. Putting the example inside
+        <code>proc main()</code> keeps <code>byteCount</code> local so the <code>{.gcsafe, raises: [].}</code>
+        callback updates it cleanly without touching module globals.
       </p>
 
       <pre><code>import cow
@@ -89,7 +128,7 @@ type Tally = object
   eggs: int32
 
 proc main() =
-  withVolume(vol, maxBytes = 1024'u64):
+  withVolume(vol):
     discard vol.putVal(1'u64, Tally(cows: 1, eggs: 6)).get()
     let t = readVal[Tally](vol, 1'u64).get()
     echo "tally: cows=", t.cows, " eggs=", t.eggs
@@ -104,9 +143,6 @@ proc main() =
     ).get()
     echo "zero-copy bytes: ", byteCount
 
-    let res = vol.put("too_big", newString(2048))
-    echo "quota enforced: ", res.isErr and res.error.kind == cowFull
-
 main()</code></pre>
 
       <p>
@@ -115,19 +151,18 @@ main()</code></pre>
       </p>
 
       <pre class="output"><code>tally: cows=1 eggs=6
-zero-copy bytes: 10
-quota enforced: true</code></pre>
+zero-copy bytes: 10</code></pre>
 
-      <h2 id="serializing-arbitrary-objects-directly">Serializing arbitrary objects directly</h2>
+      <h2 id="serializing-and-inspecting-objects">Serializing and inspecting objects</h2>
 
       <p>
-        <code>putVal</code> and <code>readVal</code> work on fixed-size plain objects with no heap fields.
-        When you want to store an ordinary Nim object containing strings, sequences, or nested fields under a
-        single key without opening a full <code>Collection[T]</code>, call <code>cowEncode(note)</code> (or
-        non-raising <code>cowEncodeResult(note)</code> when you want a <code>Result</code> enforcing a byte
-        budget) to serialize <code>note</code> into portable binary bytes, <code>cowInspectObject(raw)</code> to
-        inspect its self-describing field names offline without the original type definition, and
-        <code>cowDecode[HarvestNote](raw).get()</code> to decode <code>raw</code> back.
+        <code>putVal</code> and <code>readVal</code> work on fixed-size plain objects with no heap fields. When
+        you want to store an ordinary Nim object containing strings, sequences, or nested fields under a single
+        key without opening a full <code>Collection[T]</code>, call <code>cowEncode(note)</code> (or non-raising
+        <code>cowEncodeResult(note)</code> when enforcing a byte budget) to serialize <code>note</code> into
+        portable named-field binary bytes, <code>cowInspectObject(raw)</code> to list its stored field names
+        offline without the original Nim type definition, and <code>cowDecode[HarvestNote](raw).get()</code> to
+        decode it back.
       </p>
 
       <pre><code>import cow
@@ -169,11 +204,11 @@ baskets: @[12, 18, 9]</code></pre>
       </p>
 
       <p>
-        You inspect the staged bytes in place via <code>vol.readView</code>. If validation passes,
-        <code>vol.link(good, "delivery:1")</code> promotes that block into the live map with zero byte copy
-        (releasing the scratch pin and queueing a WAL entry so you do not call <code>release</code> afterward). If
-        validation fails, <code>vol.release(bad)</code> frees the scratch block cleanly without ever making it
-        visible to readers.
+        Inspect the staged bytes in place via <code>vol.readView</code>. If validation passes,
+        <code>vol.link(h, key)</code> promotes that block into the live map with zero byte copy (releasing the
+        scratch pin and queueing a WAL entry so you do not call <code>release</code> afterward). If validation
+        fails, <code>vol.release(h)</code> frees the scratch block cleanly without ever making it visible to
+        readers.
       </p>
 
       <pre><code>import cow
@@ -224,51 +259,116 @@ live keys: 1</code></pre>
         </div>
       </figure>
 
-      <h2 id="explicit-result-error-handling">Explicit Result error handling</h2>
+      <h2 id="memory-and-key-quotas">Memory and key quotas</h2>
 
       <p>
-        Every shorthand call shown so far wraps the non-raising <code>Result[T, CowError]</code> core. In
-        procedures marked <code>{.raises: [].}</code>, you call <code>openVolume</code>, <code>put</code>
-        (returning <code>BlockRef</code>), <code>flush(sync = true)</code> (the core call behind
-        <code>vol.sync()</code>, returning the durable frame sequence), <code>readString</code>, and
-        <code>closeChecked</code> directly.
-      </p>
-
-      <p>
-        The <code>?</code> operator from <code>results</code> unwraps each call or returns any
-        <code>CowError</code> immediately. Placing <code>defer: vol.close()</code> right after
-        <code>openVolume</code> guarantees the directory lock and C memory are released if an early <code>?</code>
-        returns an error; calling <code>?vol.closeChecked()</code> at the end runs mounted close hooks and
-        surfaces close-time errors on the normal path (calling <code>vol.close()</code> again inside
-        <code>defer</code> is a safe no-op).
+        Because a <code>Volume</code> keeps live keys and payloads in RAM, bounding memory explicitly prevents a
+        runaway writer from exhausting host RAM. Passing <code>maxBytes</code> caps live payload bytes, and
+        passing <code>maxKeys</code> caps the total live key count (including zero-byte values and
+        <code>Collection[T]</code> secondary-index entries). Any write that would exceed either limit fails
+        cleanly with <code>cowFull</code> while leaving existing keys untouched.
       </p>
 
       <pre><code>import cow
 
-proc recordEggs(
-    dir, count: string
-): Result[string, CowError] {.raises: [].} =
-  let vol = ?openVolume(dir, deleteData = true)
-  defer:
-    vol.close()
-  discard ?vol.put("eggs", count)
-  discard ?vol.flush(sync = true)
-  let saved = ?vol.readString("eggs")
-  ?vol.closeChecked()
-  ok(saved)
+withVolume(vol, maxBytes = 1024'u64, maxKeys = 2'u64):
+  vol["a"] = "ok"
+  vol["b"] = "ok"
 
-let r = recordEggs("strict_barn", "6")
-if r.isOk:
-  echo "saved: ", r.value
-else:
-  echo "failed: ", r.error.kind</code></pre>
+  let tooBig = vol.put("a", newString(2048))
+  let tooMany = vol.put("c", "x")
+  echo "maxBytes enforced: ", tooBig.isErr and tooBig.error.kind == cowFull
+  echo "maxKeys enforced: ", tooMany.isErr and tooMany.error.kind == cowFull
+  echo "live keys: ", vol.len</code></pre>
 
       <p>
-        Save the program as <code>barn_result.nim</code> and run <code>nim c -r barn_result.nim</code>. The
+        Save the program as <code>barn_quotas.nim</code> and run <code>nim c -r barn_quotas.nim</code>. The
         program prints:
       </p>
 
-      <pre class="output"><code>saved: 6</code></pre>
+      <pre class="output"><code>maxBytes enforced: true
+maxKeys enforced: true
+live keys: 2</code></pre>
+
+      <h2 id="composing-hooks-with-volumemux">Composing and toggling hooks live</h2>
+
+      <p>
+        In Chapter 2, <code>chainVolumeHooks</code> combined built-in policies in fixed order. When you want
+        explicit priorities, fault isolation for observers, or live enable, disable, and detach controls while the
+        volume stays open, mount your hooks inside a <code>VolumeMux</code> via <code>newVolumeMux()</code> (or a
+        <code>SegmentMux</code> via <code>newSegmentMux()</code> for cold segment stores).
+      </p>
+
+      <p>
+        Each <code>mux.add</code> call gives a slot a <code>name</code> and numeric <code>priority</code>: slots
+        run in ascending priority order on writes and flushes (here: flush at <code>0</code>, compact at
+        <code>10</code>, custom observer at <code>20</code>) and drain in strict reverse order on close. Marking a
+        slot <code>critical = false</code> isolates observer errors so a metrics glitch cannot abort a volume
+        write.
+      </p>
+
+      <p>
+        Because callbacks can run concurrently from any thread writing to the volume, callbacks must be
+        <code>{.nimcall, gcsafe, raises: [].}</code> and use atomics or locks for shared state. In the scoped
+        example below, <code>writes</code> outlives the <code>withVolume</code> block; whenever a
+        <code>Volume</code> or <code>VolumeMux</code> outlives the current stack frame, allocate your hook
+        <code>ctx</code> on the C heap (<code>malloc</code>/<code>free</code>) and clean it up in
+        <code>onDestroy</code> so it can never dangle (see
+        <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a> for custom
+        background flusher and log-shipping hook patterns).
+      </p>
+
+      <pre><code>import std/atomics
+import cow
+
+proc onCompactError(
+    ctx: pointer, v: Volume, err: CowError
+) {.nimcall, gcsafe, raises: [].} =
+  try:
+    stderr.writeLine("compaction failed: ", $err)
+  except IOError:
+    discard
+
+proc countWrite(
+    ctx: pointer, v: Volume, ev: VolumeWriteEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  discard cast[ptr Atomic[int]](ctx)[].fetchAdd(1, moRelaxed)
+  ok()
+
+var writes: Atomic[int]
+let mux = newVolumeMux()
+discard mux.add(
+  coalescedFlush(maxOps = 4), name = "flush", priority = 0
+).get()
+discard mux.add(
+  walCompactor(maxWalBytes = 64 * 1024, onError = onCompactError),
+  name = "compact",
+  priority = 10,
+).get()
+let counterId = mux.add(
+  VolumeHooks(ctx: addr writes, onWrite: countWrite),
+  name = "counter",
+  priority = 20,
+  critical = false,
+).get()
+
+withVolume(vol, "mux_barn", hooks = mux.toHooks(), deleteData = true):
+  vol["eggs"] = "6"
+  discard mux.setEnabled(counterId, false)
+  vol["milk"] = "2"
+  discard mux.setEnabled(counterId, true)
+  vol["honey"] = "4"
+  discard mux.detach(counterId).get()
+  vol["oats"] = "8"
+
+echo "writes observed: ", writes.load(moAcquire)</code></pre>
+
+      <p>
+        Save the program as <code>barn_mux.nim</code> and run <code>nim c -r barn_mux.nim</code>. The program
+        prints:
+      </p>
+
+      <pre class="output"><code>writes observed: 2</code></pre>
 
       <p>
         The old cast-iron scale is still on the workbench, between the oscilloscope and the cow's charging cradle.
@@ -284,15 +384,15 @@ else:
       <div class="chapter-trail" aria-label="Jump to chapter">
         <a href="index.html" title="Introduction">Intro</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <span class="trail-current" aria-current="page" title="Chapter 8: Binary data, quotas, and strict errors">8</span> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
+        <span class="trail-current" aria-current="page" title="Chapter 8: Core APIs, binary data, and hooks">8</span> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=07fe6243"></script>
+    <script src="assets/book.js?v=69b81ce0"></script>
   </body>
 </html>

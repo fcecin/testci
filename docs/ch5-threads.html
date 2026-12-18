@@ -48,78 +48,17 @@
         durability guarantees sitting underneath the floorboards.
       </p>
 
-      <h2 id="strict-durability-and-group-commit">Strict durability and group commit</h2>
-
-      <p>
-        Back in Chapter 2, <code>writeThrough()</code> looked like the simplest way to sync every write. Because
-        hook policies run <em>after</em> live RAM is updated, a failed <code>writeThrough()</code> sync on a full
-        disk (<code>ENOSPC</code>) returns an error to the writer while the unpersisted value remains visible in
-        RAM to another thread (like Clara reading <code>"12"</code> above) until space frees or the process
-        restarts.
-      </p>
-
-      <p>
-        When every single write must land on disk <em>before</em> becoming visible in RAM, skip
-        <code>writeThrough()</code> and pass <code>syncOnWrite = true</code> directly to <code>withVolume</code>
-        or <code>openVolume</code>. With <code>syncOnWrite = true</code>, every <code>put</code>,
-        <code>patch</code>, <code>clone</code>, <code>del</code>, <code>delRange</code>, <code>link</code>, and
-        <code>commit</code> writes and <code>fsync</code>s <code>wal.cow</code> first; if the disk is full, RAM
-        never changes and Clara still sees <code>"6"</code>.
-      </p>
-
-      <p>
-        Inside the engine, a <code>Volume</code> splits concurrency into two tiers: an outer
-        <code>writeLock</code> serializing mutations, WAL appends, and <code>fsync</code>, and an inner
-        <code>stateLock</code> guarding brief in-RAM pointer swaps. Pure readers (<code>readView</code>,
-        <code>readString</code>, <code>lookup</code>, <code>snapshot</code>, cursors, and scans) acquire only
-        <code>stateLock</code> briefly — and run CRC32 checks and B-tree walks completely unlocked — so readers
-        never block on writer <code>fsync()</code> or background <code>save()</code>.
-      </p>
-
-      <p>
-        Better still, when multiple OS threads write concurrently under <code>syncOnWrite = true</code> (or call
-        <code>flush(sync = true)</code> together), <code>nim-cow</code> runs leader-follower
-        <strong>group commit</strong>: waiting writers queue up, elect one leader, validate each request
-        independently, write one combined CRC32 WAL frame, execute a single <code>fsync</code>, and publish all
-        accepted writes together.
-      </p>
-
-      <pre><code>import cow
-
-type StationJob = tuple[volId: uint32, key, val: string]
-
-proc stationWriter(job: StationJob) {.thread.} =
-  let vol = volumeById(job.volId).get()
-  vol[job.key] = job.val
-
-withVolume(vol, "switchgear", syncOnWrite = true, deleteData = true):
-  var t1, t2: Thread[StationJob]
-  createThread(t1, stationWriter, (vol.id(), "station:1:1953-08-14", "18"))
-  createThread(t2, stationWriter, (vol.id(), "station:2:1953-08-14", "24"))
-  joinThread(t1)
-  joinThread(t2)
-  echo "station 1: ", vol["station:1:1953-08-14"]
-  echo "station 2: ", vol["station:2:1953-08-14"]</code></pre>
-
-      <p>
-        Save the program as <code>barn_group_commit.nim</code> and run
-        <code>nim c --threads:on -r barn_group_commit.nim</code>. The program prints:
-      </p>
-
-      <pre class="output"><code>station 1: 18
-station 2: 24</code></pre>
-
       <h2 id="sharing-a-volume-across-os-threads">Sharing a volume across OS threads</h2>
 
       <p>
         Because a <code>Volume</code> stores its B-tree and value blocks in C memory outside Nim's thread-local
-        heap, multiple OS threads can read the same volume at the same time without copying the volume or
-        fighting over garbage-collected pointers.
+        heap, multiple OS threads can read and mutate the same volume at the same time without copying the volume
+        or fighting over garbage-collected pointers.
       </p>
 
       <p>
         Every open volume has a <code>uint32</code> identifier returned by <code>vol.id()</code>, and every
-        snapshot is a plain value type (<code>SnapId</code>). You spawn a Nim OS thread with
+        snapshot is a plain value type (<code>SnapId</code>). Spawn a Nim OS thread with
         <code>createThread</code>, pass the <code>(vol.id(), snap)</code> tuple to a <code>{.thread.}</code>
         procedure, resolve the volume inside the worker with <code>volumeById(job.volId).get()</code>, and read
         freely while the main thread keeps writing.
@@ -152,12 +91,92 @@ main sees: 12</code></pre>
 
       <p>
         <code>joinThread(t)</code> waits for the worker to finish before <code>withSnapshot</code> exits,
-        guaranteeing that <code>snap</code> stays pinned for the entire lifetime of the worker read. Long-running
-        servers that repeatedly spawn and join short-lived OS threads allocating temporary Nim strings should
-        compile with <code>-d:useMalloc</code> so the OS allocator reclaims per-thread Nim heap pools cleanly
-        (see <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a> for the full
-        locking and memory-model notes).
+        guaranteeing that <code>snap</code> stays pinned for the entire lifetime of the worker read. Keep one
+        boundary in mind across threads: <code>Volume</code>, <code>SnapId</code>, and <code>BlockRef</code> are
+        safe to share across OS threads, while <code>VolumeCursor</code> and <code>VolumeTx</code> are
+        thread-local Nim handles — look up the shared volume with <code>volumeById</code> inside each worker
+        thread and open cursors or transactions on that thread. Long-running servers that repeatedly spawn and
+        join short-lived OS threads allocating temporary Nim strings should compile with <code>-d:useMalloc</code>
+        so the OS allocator reclaims per-thread Nim heap pools cleanly.
       </p>
+
+      <figure class="tv" id="threads-tv" aria-label="Animated diagram of two OS threads sharing one off-GC Volume with optional ephemeral zero-WAL mode">
+        <div class="story-bars" id="threads-bars">
+          <div class="story-bar" data-beat="0" title="Main writes eggs = 6"></div>
+          <div class="story-bar" data-beat="1" title="Pass (vol.id(), snap) to worker"></div>
+          <div class="story-bar" data-beat="2" title="Concurrent write and snapshot read"></div>
+          <div class="story-bar" data-beat="3" title="Join thread &amp; release snap"></div>
+        </div>
+        <svg id="threads-svg" viewBox="0 0 608 250" role="img" aria-label="Main thread and worker thread sharing one off-GC C-memory Volume"></svg>
+        <div class="tv-foot">
+          <figcaption id="threads-caption"></figcaption>
+          <label class="tv-switch">
+            <input type="checkbox" id="threads-mode" />
+            <span class="tv-switch-track" aria-hidden="true"></span>
+            <span>withEphemeralVolume</span>
+          </label>
+        </div>
+      </figure>
+
+      <h2 id="strict-durability-and-group-commit">Strict durability and group commit</h2>
+
+      <p>
+        Now return to Mateo's full-disk surprise from the top of the chapter. In Chapter 2,
+        <code>writeThrough()</code> synced <code>wal.cow</code> from a hook callback running <em>after</em> live
+        RAM was updated. If that sync fails with <code>ENOSPC</code>, the writer gets an error while the
+        unpersisted value stays visible in RAM to another thread (Clara reading <code>"12"</code>) until disk
+        space frees or the process restarts.
+      </p>
+
+      <p>
+        When every individual write must land on disk <em>before</em> becoming visible in RAM, pass
+        <code>syncOnWrite = true</code> directly to <code>withVolume</code>. With <code>syncOnWrite = true</code>,
+        every single-key and batch write appends and <code>fsync</code>s <code>wal.cow</code> first; if the disk
+        is full, RAM never changes and Clara still sees <code>"6"</code>.
+      </p>
+
+      <p>
+        Inside the engine, a <code>Volume</code> splits concurrency into two tiers: an outer
+        <code>writeLock</code> serializing mutations, WAL appends, and <code>fsync</code>, and an inner
+        <code>stateLock</code> guarding brief in-RAM pointer swaps. Pure readers (<code>lookup</code>,
+        <code>readString</code>, <code>snapshot</code>, cursors, and scans) acquire only <code>stateLock</code>
+        briefly — and run CRC32 verification and B-tree walks completely unlocked — so readers never stall on
+        writer <code>fsync()</code> or streaming compaction.
+      </p>
+
+      <p>
+        Better still, when multiple OS threads write concurrently under <code>syncOnWrite = true</code> (or sync
+        together), <code>nim-cow</code> runs leader-follower <strong>group commit</strong>: waiting writers queue
+        up, elect one leader, validate each request independently, write one combined CRC32 WAL frame, execute a
+        single <code>fsync</code>, and publish all accepted writes together (see
+        <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a> for the full
+        locking contract).
+      </p>
+
+      <pre><code>import cow
+
+type StationJob = tuple[volId: uint32, key, val: string]
+
+proc stationWriter(job: StationJob) {.thread.} =
+  let vol = volumeById(job.volId).get()
+  vol[job.key] = job.val
+
+withVolume(vol, "switchgear", syncOnWrite = true, deleteData = true):
+  var t1, t2: Thread[StationJob]
+  createThread(t1, stationWriter, (vol.id(), "station:1:1953-08-14", "18"))
+  createThread(t2, stationWriter, (vol.id(), "station:2:1953-08-14", "24"))
+  joinThread(t1)
+  joinThread(t2)
+  echo "station 1: ", vol["station:1:1953-08-14"]
+  echo "station 2: ", vol["station:2:1953-08-14"]</code></pre>
+
+      <p>
+        Save the program as <code>barn_group_commit.nim</code> and run
+        <code>nim c --threads:on -r barn_group_commit.nim</code>. The program prints:
+      </p>
+
+      <pre class="output"><code>station 1: 18
+station 2: 24</code></pre>
 
       <h2 id="ephemeral-shared-memory">Ephemeral shared memory</h2>
 
@@ -168,9 +187,8 @@ main sees: 12</code></pre>
 
       <p>
         An ordinary in-memory <code>withVolume(vol)</code> still keeps a pending write-ahead log buffer in RAM so
-        flushing, compaction, and WAL export (Chapter 9) work identically without touching disk. If a long-running
-        program uses that default volume and never calls <code>vol.sync()</code>, the pending log buffer grows
-        with every write.
+        flushing and compaction work identically without touching disk. If a long-running program uses that
+        default volume and never calls <code>vol.sync()</code>, the pending log buffer grows with every write.
       </p>
 
       <p>
@@ -178,12 +196,6 @@ main sees: 12</code></pre>
         (<code>trackWal = false</code>) and the default manual flush policy (<code>manualFlush()</code>). Nothing
         touches disk, no pending WAL entries accumulate, and calling <code>vol.sync()</code> raises an error
         immediately instead of pretending to persist.
-      </p>
-
-      <p>
-        In the program below, <code>vol.tracksWal()</code> confirms WAL tracking is off, and
-        <code>vol.stats().pendingOps</code> shows that ten thousand overwrites leave zero pending log entries in
-        RAM.
       </p>
 
       <pre><code>import cow
@@ -205,33 +217,6 @@ tracks WAL: false
 pending WAL ops: 0</code></pre>
 
       <p>
-        Snapshots, <code>BlockRef</code> handles, <code>clone</code>, <code>patch</code>, sorted scans, and the
-        typed collections and secondary indexes in Chapter 6 all work identically on an ephemeral volume across OS
-        threads. Keep one boundary in mind: <code>Volume</code>, <code>SnapId</code>, and <code>BlockRef</code>
-        are safe to share across OS threads, while <code>VolumeCursor</code>, <code>VolumeTx</code>, and
-        <code>Collection[T]</code> are thread-local Nim handles. In a worker thread, look up the shared volume
-        with <code>volumeById</code> and open your cursor, transaction, or collection on that worker thread.
-      </p>
-
-      <figure class="tv" id="threads-tv" aria-label="Animated diagram of two OS threads sharing one off-GC Volume with optional ephemeral zero-WAL mode">
-        <div class="story-bars" id="threads-bars">
-          <div class="story-bar" data-beat="0" title="Main writes eggs = 6"></div>
-          <div class="story-bar" data-beat="1" title="Pass (vol.id(), snap) to worker"></div>
-          <div class="story-bar" data-beat="2" title="Concurrent write and snapshot read"></div>
-          <div class="story-bar" data-beat="3" title="Join thread &amp; release snap"></div>
-        </div>
-        <svg id="threads-svg" viewBox="0 0 608 250" role="img" aria-label="Main thread and worker thread sharing one off-GC C-memory Volume"></svg>
-        <div class="tv-foot">
-          <figcaption id="threads-caption"></figcaption>
-          <label class="tv-switch">
-            <input type="checkbox" id="threads-mode" />
-            <span class="tv-switch-track" aria-hidden="true"></span>
-            <span>withEphemeralVolume</span>
-          </label>
-        </div>
-      </figure>
-
-      <p>
         This morning twelve stations wrote to the ledger at once, and the disk was troubled only once. The busbars
         hum a low B-flat; the hens have adjusted.
       </p>
@@ -245,15 +230,15 @@ pending WAL ops: 0</code></pre>
       <div class="chapter-trail" aria-label="Jump to chapter">
         <a href="index.html" title="Introduction">Intro</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <span class="trail-current" aria-current="page" title="Chapter 5: Multiple threads and shared memory">5</span> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs, binary data, and hooks">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=07fe6243"></script>
+    <script src="assets/book.js?v=69b81ce0"></script>
   </body>
 </html>

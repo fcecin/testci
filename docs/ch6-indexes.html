@@ -42,42 +42,31 @@
         and a distance in kilometers.
       </p>
 
-      <h2 id="collections-and-composite-sort-keys">Collections and composite sort keys</h2>
+      <h2 id="collections-and-composite-indexes">Collections and composite indexes</h2>
 
       <p>
         Inside a <code>Volume</code>, you can store ordinary Nim <code>object</code> values in a
         <code>Collection[T]</code> opened with <code>openCollection[Plot](vol, "plots", indexes = ...).get()</code>,
-        where <code>"plots"</code> names the collection's namespace prefix inside the volume. A
-        <code>Collection[T]</code> stores its records under that prefix, serializes fields automatically into
-        portable binary bytes, and updates every secondary index atomically whenever you write or delete a record.
+        where <code>"plots"</code> names the collection's namespace prefix. A <code>Collection[T]</code>
+        serializes fields automatically into portable binary bytes and updates every secondary index atomically
+        whenever you write or delete a record. Like <code>VolumeCursor</code> and <code>VolumeTx</code>, each
+        <code>Collection[T]</code> handle is thread-local: open one per worker thread on a shared
+        <code>Volume</code> (per-namespace writes serialize safely underneath).
       </p>
 
       <p>
         Each secondary index is declared with <code>indexDef[Plot](name, extractor)</code>, where the extractor
-        function returns a <code>seq[string]</code> of index keys for a record (returning zero keys for a sparse
-        index, one key for a single field, or several keys for tags).
+        returns a <code>seq[string]</code> of index keys for a record (zero keys for a sparse index, one for a
+        single field, or many for tags). Using the <code>KeyEncoder</code> from Chapter 3,
+        <code>addString</code> escapes string boundaries cleanly and <code>addU32</code> writes big-endian
+        integers so composite keys sort by valley first and ascending distance second.
       </p>
 
       <p>
-        To sort numbers and strings together in one composite index (valley name first, then ascending distance),
-        <code>newKeyEncoder()</code> returns a <code>KeyEncoder</code> that writes fields in byte-sortable order:
-        <code>addString</code> escapes string boundaries cleanly, <code>addU32</code> writes big-endian unsigned
-        integers so <code>4</code> sorts before <code>12</code>, and <code>toKey()</code> produces the finished
-        key string.
-      </p>
-
-      <p>
-        In the program below, <code>plots["p1"] = Plot(...)</code> writes typed records into <code>./coop</code>.
-        Because <code>valleyAndDist</code> encoded <code>p.valley</code> with <code>addString</code>, the prefix
-        query builds <code>pref</code> with <code>pref.addString("north")</code> so the prefixes match byte for
-        byte. Calling <code>queryPrefix("by_valley_dist", pref.toKey()).get()</code> returns matching
-        <code>(pk, val)</code> hits sorted by distance.
-      </p>
-
-      <p>
-        To combine two separate indexes without scanning unrelated plots,
-        <code>plots.intersect([eqTerm(index, value), ...]).get()</code> intersects exact-match terms and returns a
-        tuple holding both the matched hits (<code>res.items</code>) and query statistics (<code>res.stats</code>).
+        Query any declared index with <code>queryExact</code>, <code>queryPrefix</code>, or half-open
+        <code>[lo, hi)</code> <code>queryRange</code>. Both <code>queryPrefix</code> and <code>queryRange</code>
+        accept <code>reverse = true</code> and <code>limit = N</code> for bounded top-K reads, and
+        <code>eachByIndex</code> streams records through a callback without allocating a result <code>seq</code>.
       </p>
 
       <pre><code>import cow
@@ -101,9 +90,6 @@ withVolume(vol, "coop", deleteData = true):
       indexDef[Plot](
         "by_valley", func(p: Plot): seq[string] = @[p.valley]
       ),
-      indexDef[Plot](
-        "by_crop", func(p: Plot): seq[string] = @[p.crop]
-      ),
       indexDef[Plot]("by_valley_dist", valleyAndDist),
     ],
   ).get()
@@ -114,20 +100,26 @@ withVolume(vol, "coop", deleteData = true):
   plots["p4"] = Plot(valley: "north", crop: "apples", distanceKm: 4)
   vol.sync()
 
-  var pref = newKeyEncoder()
-  pref.addString("north")
+  var north = newKeyEncoder()
+  north.addString("north")
   echo "north valley, nearest first:"
-  for hit in plots.queryPrefix("by_valley_dist", pref.toKey()).get():
-    let p = hit.val
-    echo "  ", hit.pk, " (", p.crop, ", ", p.distanceKm, " km)"
+  for hit in plots.queryPrefix("by_valley_dist", north.toKey()).get():
+    echo "  ", hit.pk, " (", hit.val.crop, ", ", hit.val.distanceKm, " km)"
 
-  let res = plots.intersect([
-    eqTerm("by_valley", "north"),
-    eqTerm("by_crop", "apples"),
-  ]).get()
-  echo "north + apples:"
-  for hit in res.items:
-    echo "  ", hit.pk, " (", hit.val.distanceKm, " km)"</code></pre>
+  var lo = newKeyEncoder()
+  lo.addString("north"); lo.addU32(1'u32)
+  var hi = newKeyEncoder()
+  hi.addString("north"); hi.addU32(6'u32)
+  echo "north within [1, 6) km:"
+  for hit in plots.queryRange("by_valley_dist", lo.toKey(), hi.toKey()).get():
+    echo "  ", hit.pk, " (", hit.val.distanceKm, " km)"
+
+  let farthest = plots.queryPrefix(
+    "by_valley_dist", north.toKey(), reverse = true, limit = 1
+  ).get()
+  echo "farthest north: ", farthest[0].pk,
+    " (", farthest[0].val.distanceKm, " km)"
+  echo "exact south count: ", plots.queryExact("by_valley", "south").get().len</code></pre>
 
       <p>
         Save the program as <code>coop_plots.nim</code> and run <code>nim c -r coop_plots.nim</code>. The program
@@ -138,26 +130,61 @@ withVolume(vol, "coop", deleteData = true):
   p4 (apples, 4 km)
   p3 (oats, 5 km)
   p1 (apples, 12 km)
-north + apples:
-  p1 (12 km)
-  p4 (4 km)</code></pre>
+north within [1, 6) km:
+  p4 (4 km)
+  p3 (5 km)
+farthest north: p1 (12 km)
+exact south count: 1</code></pre>
 
       <h2 id="zigzag-intersection">ZigZag intersection</h2>
 
       <p>
-        <code>intersect</code> answers multi-index queries without loading whole lists into memory.
-        Because each index keeps matching primary keys sorted (<code>by_valley="north"</code> holds
-        <code>[p1, p3, p4]</code> and <code>by_crop="apples"</code> holds <code>[p1, p2, p4]</code>),
-        <code>intersect</code> opens one cursor per index and seeks the lagging cursor straight to the leading
-        cursor's key.
+        To combine multiple independent indexes without loading whole posting lists into memory, call
+        <code>plots.intersect([eqTerm(index, value), ...]).get()</code>. Because each index keeps matching primary
+        keys sorted (<code>by_valley="north"</code> holds <code>[p1, p3, p4]</code> and
+        <code>by_crop="apples"</code> holds <code>[p1, p2, p4]</code>), <code>intersect</code> opens one cursor
+        per index and leapfrogs the lagging cursor directly to the leading cursor's key via logarithmic seeks —
+        decoding only primary records that match every term.
       </p>
 
+      <pre><code>import cow
+
+type Plot = object
+  valley: string
+  crop: string
+  distanceKm: uint32
+
+withVolume(vol):
+  let plots = openCollection[Plot](
+    vol,
+    "plots",
+    indexes = [
+      indexDef[Plot]("by_valley", func(p: Plot): seq[string] = @[p.valley]),
+      indexDef[Plot]("by_crop", func(p: Plot): seq[string] = @[p.crop]),
+    ],
+  ).get()
+
+  plots["p1"] = Plot(valley: "north", crop: "apples", distanceKm: 12)
+  plots["p2"] = Plot(valley: "south", crop: "apples", distanceKm: 3)
+  plots["p3"] = Plot(valley: "north", crop: "oats", distanceKm: 5)
+  plots["p4"] = Plot(valley: "north", crop: "apples", distanceKm: 4)
+
+  let res = plots.intersect([
+    eqTerm("by_valley", "north"),
+    eqTerm("by_crop", "apples"),
+  ]).get()
+  echo "north + apples:"
+  for hit in res.items:
+    echo "  ", hit.pk, " (", hit.val.distanceKm, " km)"</code></pre>
+
       <p>
-        After emitting <code>p1</code>, Index 1 steps to <code>p3</code> and Index 2 steps to <code>p2</code>;
-        Index 2 seeks to <code>&gt;= p3</code> (landing on <code>p4</code>), Index 1 seeks to <code>p4</code>,
-        and neither <code>p2</code> nor <code>p3</code> ever has its primary record decoded. On larger indexes,
-        any multi-key gap between cursors is jumped over in logarithmic seeks rather than scanned row by row.
+        Save the program as <code>coop_intersect.nim</code> and run <code>nim c -r coop_intersect.nim</code>. The
+        program prints:
       </p>
+
+      <pre class="output"><code>north + apples:
+  p1 (12 km)
+  p4 (4 km)</code></pre>
 
       <figure class="tv" id="zigzag-tv" aria-label="Animated diagram of ZigZag multi-index intersection">
         <div class="story-bars" id="zigzag-bars">
@@ -177,37 +204,70 @@ north + apples:
         </div>
       </figure>
 
-      <h2 id="range-queries-and-evolving-indexes">Range queries, batches, and evolving indexes</h2>
+      <h2 id="atomic-collection-batches">Atomic collection batches</h2>
 
       <p>
-        Alongside <code>queryPrefix</code> and <code>intersect</code>, a <code>Collection[T]</code> supports
-        <code>queryExact(indexName, value)</code> for exact matches, <code>queryRange(indexName, lo, hi)</code>
-        for half-open <code>[lo, hi)</code> slices over any encoded composite key, and atomic bulk mutations via
-        <code>putBatch</code> and <code>delBatch</code> (which diff all secondary indexes inside one atomic
-        <code>WriteBatch</code> — and one WAL <code>fsync</code> when <code>flushNow = true</code>).
+        When inserting or deleting many typed records at once, <code>putBatch</code> and <code>delBatch</code>
+        diff all primary keys and derived secondary-index entries inside one atomic <code>WriteBatch</code> — and
+        one WAL <code>fsync</code> when <code>flushNow = true</code>. If any item fails encoding or quota checks,
+        nothing is committed to RAM.
       </p>
 
-      <p>
-        Both <code>queryPrefix</code> and <code>queryRange</code> accept <code>reverse = true</code> and
-        <code>limit = N</code> for bounded top-K or paginated reads (and <code>eachByIndex</code> streams records
-        through a callback when you do not want to allocate a result <code>seq</code> at all).
-      </p>
+      <pre><code>import cow
+
+type Dispatch = object
+  route: string
+  crates: uint32
+
+withVolume(vol, "coop_1979", deleteData = true):
+  let jobs = openCollection[Dispatch](
+    vol,
+    "dispatch",
+    indexes = [
+      indexDef[Dispatch]("by_route", func(d: Dispatch): seq[string] = @[d.route]),
+    ],
+  ).get()
+
+  jobs.putBatch(
+    [
+      ("1979-04-03:a", Dispatch(route: "mill", crates: 12)),
+      ("1979-04-03:b", Dispatch(route: "ridge", crates: 8)),
+      ("1979-04-03:c", Dispatch(route: "mill", crates: 15)),
+    ],
+    flushNow = true,
+  ).get()
+
+  let removed = jobs.delBatch(["1979-04-03:b"], flushNow = true).get()
+  echo "removed: ", removed
+  echo "mill routes: ", jobs.queryExact("by_route", "mill").get().len
+  echo "total jobs: ", jobs.count().get()</code></pre>
 
       <p>
-        Every <code>Collection</code> stores its index catalog inside the volume so opening with a mismatched
-        index list or bumped <code>version</code> fails loudly with <code>cowSchemaMismatch</code> instead of
-        returning silent stale results. Passing <code>autoSyncIndexes = true</code> to <code>openCollection</code>
-        builds added and version-bumped indexes in shadow generations, then atomically swaps the catalog and drops
-        removed indexes (such as <code>"by_crop"</code>) in one batch — no manual <code>dropIndex</code> call is
-        needed (reserve <code>dropIndex</code> only for orphaned undeclared prefixes).
+        Save the program as <code>coop_batches.nim</code> and run <code>nim c -r coop_batches.nim</code>. The
+        program prints:
       </p>
+
+      <pre class="output"><code>removed: 1
+mill routes: 2
+total jobs: 2</code></pre>
+
+      <h2 id="evolving-schemas-and-verifying-indexes">Evolving schemas and verifying indexes</h2>
 
       <p>
         The default binary codec encodes object fields by name with length prefixes, so adding defaultable fields,
         removing retired fields, or reordering fields decodes existing records automatically without rewriting
-        them. For offline diagnostics without the original Nim type definition, <code>cowInspectObject</code>
-        lists every stored field name straight from raw encoded bytes, and <code>verifyCollection</code> checks
-        that every primary record and secondary index entry match 1:1.
+        them. Meanwhile, every <code>Collection</code> persists its index catalog inside the volume so opening
+        with a changed index list or bumped <code>version</code> fails loudly with <code>cowSchemaMismatch</code>
+        instead of returning stale results.
+      </p>
+
+      <p>
+        Passing <code>autoSyncIndexes = true</code> to <code>openCollection</code> builds added and
+        version-bumped indexes in shadow generations, then atomically swaps the catalog and drops removed indexes
+        (such as <code>"by_crop"</code> below) in one batch — no manual <code>dropIndex</code> call is needed
+        (reserve <code>dropIndex</code> only for orphaned undeclared prefixes). Calling
+        <code>verifyCollection().get()</code> checks that every primary record and secondary index entry match
+        1:1 and returns the verified record count.
       </p>
 
       <pre><code>import cow
@@ -228,12 +288,8 @@ withVolume(vol, "coop_v2", deleteData = true):
     vol,
     "plots",
     indexes = [
-      indexDef[Plot](
-        "by_valley", func(p: Plot): seq[string] = @[p.valley]
-      ),
-      indexDef[Plot](
-        "by_crop", func(p: Plot): seq[string] = @[p.crop]
-      ),
+      indexDef[Plot]("by_valley", func(p: Plot): seq[string] = @[p.valley]),
+      indexDef[Plot]("by_crop", func(p: Plot): seq[string] = @[p.crop]),
     ],
   ).get()
   v1.putBatch(
@@ -258,105 +314,18 @@ withVolume(vol, "coop_v2"):
     ],
     autoSyncIndexes = true,
   ).get()
-  discard v2.verifyCollection().get()
+  let verified = v2.verifyCollection().get()
   vol.sync()
-
-  var lo = newKeyEncoder()
-  lo.addString("north"); lo.addU32(1'u32)
-  var hi = newKeyEncoder()
-  hi.addString("north"); hi.addU32(6'u32)
-  let near = v2.queryRange(
-    "by_valley_dist", lo.toKey(), hi.toKey()
-  ).get()
-  for hit in near:
-    echo "nearby: ", hit.pk, " (", hit.val.distanceKm, " km)"
-
-  var north = newKeyEncoder()
-  north.addString("north")
-  let farthest = v2.queryPrefix(
-    "by_valley_dist", north.toKey(), reverse = true, limit = 1
-  ).get()
-  echo "farthest north: ", farthest[0].pk,
-    " (", farthest[0].val.distanceKm, " km)"
-  let removed = v2.delBatch(["p4"], flushNow = true).get()
-  echo "removed: ", removed, ", remaining plots: ", v2.count().get()</code></pre>
+  echo "verified records: ", verified
+  echo "exact north: ", v2.queryExact("by_valley", "north").get().len</code></pre>
 
       <p>
         Save the program as <code>coop_migrate.nim</code> and run <code>nim c -r coop_migrate.nim</code>. The
         program prints:
       </p>
 
-      <pre class="output"><code>nearby: p4 (4 km)
-farthest north: p1 (12 km)
-removed: 1, remaining plots: 1</code></pre>
-
-      <h2 id="newest-first-timelines-and-job-queues">Newest-first timelines and job queues</h2>
-
-      <p>
-        A <code>KeyEncoder</code> can also build raw B-tree keys directly without opening a
-        <code>Collection</code>. Unlike <code>addString</code> (which escapes bytes and appends a terminator for
-        composite fields), <code>addRaw("feed:")</code> writes the exact literal bytes <code>"feed:"</code> so
-        <code>vol.prefix("feed:")</code> matches the prefix directly.
-      </p>
-
-      <p>
-        Appending <code>addDescU64(ts)</code> inverts numeric sort order (signed and floating-point variants exist
-        too) so higher timestamps or scores sort first without scanning backward. During a scan,
-        <code>newKeyDecoder(k, offset = "feed:".len)</code> skips past the literal prefix and
-        <code>dec.readDescU64().get()</code> decodes the original timestamp back.
-      </p>
-
-      <p>
-        The same prefix scan builds a FIFO job queue (persistent once backed by a directory and synced) using
-        ascending <code>addU64</code> sequence keys: iterate <code>vol.prefix("job:")</code>, take the first
-        entry, call <code>vol.delete(k)</code>, <code>break</code> immediately (which closes the cursor cleanly),
-        and check remaining work with <code>vol.countPrefix("job:").get()</code>.
-      </p>
-
-      <pre><code>import cow
-
-func feedKey(ts: uint64): string =
-  var enc = newKeyEncoder()
-  enc.addRaw("feed:")
-  enc.addDescU64(ts)
-  enc.toKey()
-
-func jobKey(seqNo: uint64): string =
-  var enc = newKeyEncoder()
-  enc.addRaw("job:")
-  enc.addU64(seqNo)
-  enc.toKey()
-
-withVolume(vol):
-  vol[feedKey(19790401'u64)] = "planted oats"
-  vol[feedKey(19790403'u64)] = "dispatched apples"
-  vol[feedKey(19790402'u64)] = "repaired fence"
-
-  echo "newest first:"
-  for k, msg in vol.prefix("feed:"):
-    var dec = newKeyDecoder(k, offset = "feed:".len)
-    let ts = dec.readDescU64().get()
-    echo "  t=", ts, " ", msg
-
-  vol[jobKey(1'u64)] = "pack apples"
-  vol[jobKey(2'u64)] = "load wagon"
-  for k, task in vol.prefix("job:"):
-    echo "next job: ", task
-    vol.delete(k)
-    break
-  echo "jobs left: ", vol.countPrefix("job:").get()</code></pre>
-
-      <p>
-        Save the program as <code>barn_timeline.nim</code> and run <code>nim c -r barn_timeline.nim</code>. The
-        program prints:
-      </p>
-
-      <pre class="output"><code>newest first:
-  t=19790403 dispatched apples
-  t=19790402 repaired fence
-  t=19790401 planted oats
-next job: pack apples
-jobs left: 1</code></pre>
+      <pre class="output"><code>verified records: 2
+exact north: 2</code></pre>
 
       <p>
         Mateo has been issued a headset. He wears it over the straw hat. The eggs are still counted first, by
@@ -372,15 +341,15 @@ jobs left: 1</code></pre>
       <div class="chapter-trail" aria-label="Jump to chapter">
         <a href="index.html" title="Introduction">Intro</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <span class="trail-current" aria-current="page" title="Chapter 6: Typed records and secondary indexes">6</span> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs, binary data, and hooks">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=07fe6243"></script>
+    <script src="assets/book.js?v=69b81ce0"></script>
   </body>
 </html>

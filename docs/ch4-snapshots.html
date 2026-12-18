@@ -28,8 +28,8 @@
       <div class="page-start">
       <div class="part-break" id="part-2">
         <p class="part-num">Part II</p>
-        <p class="part-title">Working at scale</p>
-        <p class="part-summary">Zero-copy snapshots, handles, optimistic transactions, strict WAL-before-RAM group commit, OS multi-threading, typed collections, secondary indexes, and cold archives bigger than RAM.</p>
+        <p class="part-title">Concurrency, collections, and cold archives</p>
+        <p class="part-summary">Zero-copy snapshots, handles, optimistic transactions, OS multi-threading, strict group commit, typed secondary-indexed collections, and cold archives bigger than RAM.</p>
       </div>
 
       <div class="chapter-break" id="ch-4">
@@ -48,23 +48,14 @@
         The stairs are lit regardless.
       </p>
 
-      <p>
-        When nobody else is looking at a value, Copy-on-Write partial updates (<code>vol.patch</code>) can
-        overwrite bytes in place with zero extra allocation. The instant another reader pins a snapshot of that
-        value, the next write leaves the pinned bytes untouched and allocates a fresh copy beside them.
-      </p>
-
       <h2 id="freezing-a-snapshot">Freezing a snapshot</h2>
 
       <p>
         <code>vol.withSnapshot(snap)</code> pins an instant, zero-copy snapshot of the entire volume, binds the
         snapshot identifier (<code>SnapId</code>) to <code>snap</code>, and releases the snapshot automatically
-        when the indented block closes.
-      </p>
-
-      <p>
-        Passing <code>snap</code> as the first index, <code>vol[snap, "eggs"]</code>, reads the value frozen at
-        the moment the snapshot was taken, while <code>vol["eggs"]</code> reads the live updated value.
+        when the indented block closes. Passing <code>snap</code> as the first index, <code>vol[snap, "eggs"]</code>,
+        reads the value frozen at the moment the snapshot was taken, while <code>vol["eggs"]</code> reads the live
+        updated value.
       </p>
 
       <pre><code>import cow
@@ -93,22 +84,15 @@ mateo sees: 9</code></pre>
       <h2 id="handles-clones-and-partial-patches">Handles, clones, and partial patches</h2>
 
       <p>
-        The square-bracket shorthand in the programs so far wraps lower-level calls that return a
-        <code>Result[T, CowError]</code>. As with <code>delPrefix</code> and <code>delRange</code>, calling
-        <code>.get()</code> unwraps a <code>Result</code> (aborting with a <code>ResultDefect</code> if the call
-        failed); checking <code>.isOk</code> tests whether the call succeeded safely.
-      </p>
-
-      <p>
         Calling <code>vol.lookup("eggs").get()</code> returns a 24-byte <code>BlockRef</code> handle: a
         lightweight bookmark carrying a <code>slot</code> and 64-bit monotonic <code>gen</code> pointing to the
         stored byte block without copying it. Passing a handle <code>h</code> to <code>vol.readString(h)</code>
-        reads the stored bytes directly.
+        reads the stored bytes directly (returning a <code>Result[string, CowError]</code>, checked below with
+        <code>.isOk</code>).
       </p>
 
       <p>
-        Two operations act directly on stored blocks (both return a <code>Result[BlockRef, CowError]</code>, which
-        the example discards after unwrapping with <code>.get()</code>):
+        Two operations act directly on stored blocks:
       </p>
 
       <ul>
@@ -116,7 +100,9 @@ mateo sees: 9</code></pre>
           <code>vol.patch("eggs", offset = 0, delta = "09")</code> overwrites bytes starting at
           <code>offset</code> (growing the block if needed). Unlike full assignment (<code>vol["eggs"] = ...</code>),
           which always writes a fresh block, <code>patch</code> mutates the existing block in place with zero
-          allocation when nobody shares the block and the patched bytes fit within the current length.
+          allocation when nobody shares the block and the patched bytes fit within the current length. The instant
+          another reader or cloned key shares that block, <code>patch</code> leaves the shared bytes untouched and
+          allocates a fresh copy automatically.
         </li>
         <li>
           <code>vol.clone("eggs", "market:eggs")</code> creates a second key pointing to the exact same physical
@@ -175,7 +161,7 @@ market: 09</code></pre>
         </div>
       </figure>
 
-      <h2 id="guarding-concurrent-updates-with-versions">Guarding concurrent updates with versions</h2>
+      <h2 id="guarding-updates-with-versions">Guarding updates with versions</h2>
 
       <p>
         Every key in a volume tracks a monotonic version number that increments on every write. Calling
@@ -184,14 +170,10 @@ market: 09</code></pre>
 
       <p>
         When two tasks try to update the same crate count at once, <code>vol.putIfVersion("eggs", v1, "14")</code>
-        succeeds only if <code>"eggs"</code> is still at version <code>v1</code> (returning updated metadata as a
-        <code>Result[EntryMeta, CowError]</code>, discarded on the first call below).
-      </p>
-
-      <p>
-        Keeping the second call's <code>Result</code> in <code>stale</code> instead of calling <code>.get()</code>
-        lets us verify with <code>stale.isOk</code> that an outdated <code>v1</code> returns
-        <code>cowVersionMismatch</code> instead of silently overwriting the first update.
+        succeeds only if <code>"eggs"</code> is still at version <code>v1</code>. Keeping the second call's
+        <code>Result</code> in <code>stale</code> instead of calling <code>.get()</code> lets us verify with
+        <code>stale.isOk</code> that an outdated <code>v1</code> returns <code>cowVersionMismatch</code> instead
+        of silently overwriting the first update.
       </p>
 
       <pre><code>import cow
@@ -216,13 +198,14 @@ final eggs: 14</code></pre>
       <h2 id="multi-key-optimistic-transactions">Multi-key optimistic transactions</h2>
 
       <p>
-        <code>putIfVersion</code> guards one key at a time. When an update depends on reading two or more keys
-        together, such as checking both the barn and market crates before moving eggs between them,
-        <code>vol.withTx(tx, flushNow = true)</code> starts a multi-key transaction over an instant snapshot.
+        Chapter 2's <code>withBatch</code> commits multiple blind writes atomically, while
+        <code>putIfVersion</code> guards one key at a time. When an update depends on <em>reading</em> two or more
+        keys together before deciding what to write, <code>vol.withTx(tx, flushNow = true)</code> runs an
+        optimistic multi-key transaction over an instant snapshot.
       </p>
 
       <p>
-        Every key you read through <code>tx["..."]</code> is recorded alongside its exact existence flag, version,
+        Every key read through <code>tx["..."]</code> is recorded alongside its exact existence flag, version,
         slot, and block generation, while writes assigned to <code>tx["..."]</code> stay private until the block
         finishes. At commit time, <code>nim-cow</code> checks under the volume lock that none of the read keys
         were modified (or deleted and recreated) by another writer, then applies all staged writes in one atomic
@@ -233,15 +216,8 @@ final eggs: 14</code></pre>
         If another writer changes a read key before commit, <code>withTx</code> discards the staged writes and
         retries the block on a fresh snapshot up to <code>maxRetries</code> times (default <code>16</code>, after
         which it raises <code>CowException</code> with <code>cowVersionMismatch</code>). Keep two boundaries in
-        mind: <code>withTx</code> validates point reads on raw <code>Volume</code> keys (not range-scan predicates
-        or <code>Collection[T]</code> secondary indexes), and the body of a transaction may run twice — ring the
-        dispatch bell after it commits.
-      </p>
-
-      <p>
-        The program below imports <code>std/strutils</code> for <code>parseInt</code>, opens a clean
-        <code>./crates_tx</code> folder with <code>deleteData = true</code>, and moves 5 eggs from the barn crate
-        to the 1911 creamery order inside one transaction.
+        mind: <code>withTx</code> validates point reads on raw <code>Volume</code> keys (not range-scan
+        predicates), and the body of a transaction may run twice — ring the dispatch bell after it commits.
       </p>
 
       <pre><code>import std/strutils
@@ -275,22 +251,22 @@ order: 9</code></pre>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
-        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 3</span><a href="ch3-scans.html">Ordered scans</a></div>
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 3</span><a href="ch3-scans.html">Ordered scans and sortable keys</a></div>
         <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
         <div class="chapter-nav-next"><span class="nav-label">Chapter 5 →</span><a href="ch5-threads.html">Multiple threads and shared memory</a></div>
       </nav>
       <div class="chapter-trail" aria-label="Jump to chapter">
         <a href="index.html" title="Introduction">Intro</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans and sortable keys">3</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <span class="trail-current" aria-current="page" title="Chapter 4: Snapshots, handles, and safe edits">4</span> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs, binary data, and hooks">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=07fe6243"></script>
+    <script src="assets/book.js?v=69b81ce0"></script>
   </body>
 </html>

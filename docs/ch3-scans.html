@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Chapter 3: Ordered scans · nim-cow</title>
+    <title>Chapter 3: Ordered scans and sortable keys · nim-cow</title>
     <link rel="stylesheet" href="assets/book.css?v=2dfcd409" />
     <link rel="prev" href="ch2-syncing.html" />
     <link rel="next" href="ch4-snapshots.html" />
@@ -28,7 +28,7 @@
       <div class="page-start">
       <div class="chapter-break" id="ch-3">
         <p class="chapter-num">Chapter 3</p>
-        <h1 class="chapter-title">Ordered scans</h1>
+        <h1 class="chapter-title">Ordered scans and sortable keys</h1>
       </div>
 
       <div class="chapter-art">
@@ -43,42 +43,26 @@
       <p>
         A hash table scatters keys in random order. Inside a <code>Volume</code>, keys live in a Copy-on-Write
         <a href="https://en.wikipedia.org/wiki/B-tree">B-tree</a> sorted byte by byte, so walking the whole
-        volume or walking every key that shares a prefix like <code>"plot:"</code> visits keys in predictable
+        volume or walking every key that shares a prefix like <code>"plot:"</code> visits entries in predictable
         sorted order.
       </p>
 
-      <h2 id="walking-keys-prefixes-and-ranges">Walking keys, prefixes, and ranges</h2>
+      <h2 id="walking-keys-and-prefixes">Walking keys and prefixes</h2>
 
       <p>
         <code>for key, val in vol:</code> visits every live key in ascending byte order, and
         <code>for key, crop in vol.prefix("plot:"):</code> narrows that walk to keys starting with
-        <code>"plot:"</code>. Both loops freeze a point-in-time B-tree snapshot automatically and release their
-        cursor when the loop ends or breaks early.
+        <code>"plot:"</code>. Both loops pin an instant Copy-on-Write snapshot automatically and release their
+        cursor when the loop ends or breaks early, so live writes arriving mid-loop never cause skipped keys or
+        iterator invalidation.
       </p>
 
       <p>
-        When you need reverse order or explicit stepping,
-        <code>vol.withPrefixCursor("plot:", cur, reverse = true)</code> opens a scoped cursor bound to
-        <code>cur</code>.
-      </p>
-
-      <p>
-        Inside the block, <code>cur.valid()</code> reports whether the cursor sits on an entry,
-        <code>cur.key()</code> returns the current key, and <code>cur.next()</code> advances one step (returning
-        whether another entry exists, which the <code>while cur.valid():</code> loop discards).
-      </p>
-
-      <p>
-        To walk a bounded half-open <code>[start, stop)</code> slice, pass both bounds to
-        <code>vol.withCursor(cur, "plot:01", "plot:03")</code>. On a forward cursor, <code>cur.seek("plot:02")</code>
-        jumps straight to the first key greater than or equal to <code>"plot:02"</code> in logarithmic time,
-        returning <code>true</code> if a matching key exists.
-      </p>
-
-      <p>
-        To prune a bounded slice of sorted keys in one step, <code>vol.delRange("plot:01", "plot:03").get()</code>
-        deletes every key from <code>"plot:01"</code> up to (but not including) <code>"plot:03"</code>, and
-        <code>vol.countPrefix("plot:").get()</code> counts how many keys remain under that prefix.
+        Two core helpers operate on an entire prefix in one call: <code>vol.countPrefix("plot:")</code> counts
+        matching keys, and <code>vol.delPrefix("basket:")</code> removes every key sharing that prefix. Because
+        core procedures return <code>Result[T, CowError]</code> instead of raising, calling <code>.get()</code>
+        unwraps the integer count directly (Chapter 8 covers handling <code>Result</code> values without
+        <code>.get()</code>).
       </p>
 
       <pre><code>import cow
@@ -87,15 +71,69 @@ withVolume(vol):
   vol["plot:01"] = "oats"
   vol["plot:02"] = "apples"
   vol["plot:03"] = "pears"
+  vol["basket:1"] = "windfalls"
+  vol["basket:2"] = "russets"
   vol["barn:eggs"] = "6"
 
-  echo "all keys:"
-  for key, val in vol:
-    echo "  ", key, " = ", val
-
-  echo "plot prefix:"
+  echo "all plots:"
   for key, crop in vol.prefix("plot:"):
     echo "  ", key, " -&gt; ", crop
+
+  echo "plot count: ", vol.countPrefix("plot:").get()
+  echo "cleared baskets: ", vol.delPrefix("basket:").get()</code></pre>
+
+      <p>
+        Save the program as <code>barn_prefix.nim</code> and run <code>nim c -r barn_prefix.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>all plots:
+  plot:01 -&gt; oats
+  plot:02 -&gt; apples
+  plot:03 -&gt; pears
+plot count: 3
+cleared baskets: 2</code></pre>
+
+      <figure class="tv" id="cursor-tv" aria-label="Animated diagram of a pinned cursor scan while a live write arrives">
+        <div class="story-bars" id="cursor-bars">
+          <div class="story-bar" data-beat="0" title="Open cursor on plot:"></div>
+          <div class="story-bar" data-beat="1" title="Visit plot:01"></div>
+          <div class="story-bar" data-beat="2" title="Visit plot:02"></div>
+          <div class="story-bar" data-beat="3" title="Visit plot:03 &amp; close"></div>
+        </div>
+        <svg id="cursor-svg" viewBox="0 0 608 232" role="img" aria-label="Pinned cursor snapshot versus live B-tree writes"></svg>
+        <div class="tv-foot">
+          <figcaption id="cursor-caption"></figcaption>
+          <button type="button" class="tv-btn" id="cursor-insert">
+            <span class="dot-accent" aria-hidden="true"></span>
+            <span>Insert plot:02b</span>
+          </button>
+        </div>
+      </figure>
+
+      <h2 id="cursors-ranges-and-seeking">Cursors, ranges, and seeking</h2>
+
+      <p>
+        When you need reverse order, half-open <code>[start, stop)</code> bounds, or logarithmic jumps, open a
+        scoped cursor with <code>vol.withPrefixCursor("plot:", cur, reverse = true)</code> or
+        <code>vol.withCursor(cur, "plot:01", "plot:03")</code>. Inside the block, <code>cur.valid()</code>
+        reports whether the cursor sits on an entry, <code>cur.key()</code> returns the current key,
+        <code>cur.next()</code> advances one step, and <code>cur.seek("plot:02")</code> jumps straight to the
+        first key greater than or equal to <code>"plot:02"</code>.
+      </p>
+
+      <p>
+        To prune a bounded slice of sorted keys in one step, call
+        <code>vol.delRange("plot:01", "plot:03").get()</code> (deleting from <code>"plot:01"</code> up to, but
+        not including, <code>"plot:03"</code>).
+      </p>
+
+      <pre><code>import cow
+
+withVolume(vol):
+  vol["plot:01"] = "oats"
+  vol["plot:02"] = "apples"
+  vol["plot:03"] = "pears"
 
   echo "reverse plots:"
   vol.withPrefixCursor("plot:", cur, reverse = true):
@@ -123,16 +161,7 @@ withVolume(vol):
         prints:
       </p>
 
-      <pre class="output"><code>all keys:
-  barn:eggs = 6
-  plot:01 = oats
-  plot:02 = apples
-  plot:03 = pears
-plot prefix:
-  plot:01 -&gt; oats
-  plot:02 -&gt; apples
-  plot:03 -&gt; pears
-reverse plots:
+      <pre class="output"><code>reverse plots:
   plot:03
   plot:02
   plot:01
@@ -144,27 +173,72 @@ seek plot:02:
 pruned range: 2
 plots left: 1</code></pre>
 
+      <h2 id="sortable-keys-timelines-and-queues">Sortable keys, timelines, and queues</h2>
+
       <p>
-        Because every cursor walks a pinned Copy-on-Write snapshot, live writes arriving halfway through your loop
-        never cause duplicate keys, skipped keys, or iterator invalidation.
+        Plain text sorts <code>"12"</code> ahead of <code>"4"</code>. To keep numeric keys in natural ascending
+        order, pass <code>uint64</code> directly — <code>vol[4'u64]</code> and <code>vol[12'u64]</code> encode
+        64-bit numbers in big-endian byte order automatically.
       </p>
 
-      <figure class="tv" id="cursor-tv" aria-label="Animated diagram of a pinned cursor scan while a live write arrives">
-        <div class="story-bars" id="cursor-bars">
-          <div class="story-bar" data-beat="0" title="Open cursor on plot:"></div>
-          <div class="story-bar" data-beat="1" title="Visit plot:01"></div>
-          <div class="story-bar" data-beat="2" title="Visit plot:02"></div>
-          <div class="story-bar" data-beat="3" title="Visit plot:03 &amp; close"></div>
-        </div>
-        <svg id="cursor-svg" viewBox="0 0 608 232" role="img" aria-label="Pinned cursor snapshot versus live B-tree writes"></svg>
-        <div class="tv-foot">
-          <figcaption id="cursor-caption"></figcaption>
-          <button type="button" class="tv-btn" id="cursor-insert">
-            <span class="dot-accent" aria-hidden="true"></span>
-            <span>Insert plot:02b</span>
-          </button>
-        </div>
-      </figure>
+      <p>
+        When you want compound binary keys — such as a literal prefix followed by a descending timestamp or an
+        ascending queue sequence — <code>newKeyEncoder()</code> builds order-preserving keys directly:
+        <code>addRaw("feed:")</code> writes exact literal bytes so <code>vol.prefix("feed:")</code> matches the
+        prefix, <code>addDescU64(ts)</code> inverts numeric order so newer timestamps sort first without scanning
+        backward, and <code>addU64(seqNo)</code> preserves ascending order for a FIFO job queue. During a scan,
+        <code>newKeyDecoder(k, offset = "feed:".len)</code> skips the prefix and <code>dec.readDescU64().get()</code>
+        recovers the original timestamp.
+      </p>
+
+      <pre><code>import cow
+
+func feedKey(ts: uint64): string =
+  var enc = newKeyEncoder()
+  enc.addRaw("feed:")
+  enc.addDescU64(ts)
+  enc.toKey()
+
+func jobKey(seqNo: uint64): string =
+  var enc = newKeyEncoder()
+  enc.addRaw("job:")
+  enc.addU64(seqNo)
+  enc.toKey()
+
+withVolume(vol):
+  vol[4'u64] = "four"
+  vol[12'u64] = "twelve"
+  echo "key 4: ", vol[4'u64], ", key 12: ", vol[12'u64]
+
+  vol[feedKey(18870401'u64)] = "planted oats"
+  vol[feedKey(18870403'u64)] = "picked apples"
+  vol[feedKey(18870402'u64)] = "repaired fence"
+
+  echo "newest first:"
+  for k, msg in vol.prefix("feed:"):
+    var dec = newKeyDecoder(k, offset = "feed:".len)
+    echo "  ", dec.readDescU64().get(), " ", msg
+
+  vol[jobKey(1'u64)] = "pack apples"
+  vol[jobKey(2'u64)] = "load wagon"
+  for k, task in vol.prefix("job:"):
+    echo "next job: ", task
+    vol.delete(k)
+    break
+  echo "jobs left: ", vol.countPrefix("job:").get()</code></pre>
+
+      <p>
+        Save the program as <code>barn_timeline.nim</code> and run <code>nim c -r barn_timeline.nim</code>. The
+        program prints:
+      </p>
+
+      <pre class="output"><code>key 4: four, key 12: twelve
+newest first:
+  18870403 picked apples
+  18870402 repaired fence
+  18870401 planted oats
+next job: pack apples
+jobs left: 1</code></pre>
 
       <p>
         If all you wanted was a durable Nim map that keeps its keys in order, you have it now, and you are free to
@@ -174,22 +248,22 @@ plots left: 1</code></pre>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
-        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 2</span><a href="ch2-syncing.html">Automatic syncing and compaction</a></div>
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 2</span><a href="ch2-syncing.html">Policies, compaction, and batches</a></div>
         <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
         <div class="chapter-nav-next"><span class="nav-label">Chapter 4 →</span><a href="ch4-snapshots.html">Snapshots, handles, and safe edits</a></div>
       </nav>
       <div class="chapter-trail" aria-label="Jump to chapter">
         <a href="index.html" title="Introduction">Intro</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <span class="trail-current" aria-current="page" title="Chapter 3: Ordered scans">3</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Policies, compaction, and batches">2</a> <span class="trail-current" aria-current="page" title="Chapter 3: Ordered scans and sortable keys">3</span>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs, binary data, and hooks">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=07fe6243"></script>
+    <script src="assets/book.js?v=69b81ce0"></script>
   </body>
 </html>
