@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Chapter 6: Typed records and secondary indexes · nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="prev" href="ch5-threads.html" />
     <link rel="next" href="ch7-archives.html" />
   </head>
@@ -19,6 +19,8 @@
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
       </nav>
@@ -30,29 +32,15 @@
       </div>
 
       <div class="chapter-art">
-        <img src="assets/ch6-valley.png" width="960" height="439" alt="A wide pastoral valley with a winding creek, orchards, plowed fields, stone walls, and neighboring farmsteads linked by footpaths" />
+        <img src="assets/ch6-dispatch.png" width="960" height="545" alt="Open barn loft overlooking the valley now connected by telegraph poles, with curved-glass CRT terminals on upturned wooden milk crates, a hen sleeping on the warmer screen, Mateo in a headset over his straw hat typing on a milk churn, and Clara filing punched cards beside a basket of eggs" />
       </div>
 
       <p>
-        As Clara and Mateo's ledger grows to serve a cooperative of neighboring farms, plain string values stop
-        being enough. Each farm plot has a valley name, a crop, and a distance in kilometers, and you want to
-        ask questions like <em>"give me every plot in the north valley, nearest first"</em> or <em>"find north
-        valley plots that grow apples."</em>
+        It is difficult to say when the cooperative became a valley-wide dispatch network. There are terminals
+        now, glass-fronted and perched on upturned milk crates because the crates were to hand, and the entries
+        scrolling past have stopped being plain strings and become whole records with fields: a valley, a crop,
+        and a distance in kilometers.
       </p>
-
-      <figure class="comic" aria-label="Three-panel illustration of secondary index tabs and sortable distances">
-        <img
-          src="assets/index-comic.png"
-          width="1308"
-          height="468"
-          alt="Three pen-and-ink panels on a wooden table: four plot ledger cards filed by ID (p1 north 12 km, p2 south 3 km, p3 north 5 km, p4 north 4 km); Clara filing sorted slips behind a wooden north tab in zero-padded numeric order (04 km to p4, 05 km to p3, 12 km to p1); Mateo pulling only the three sorted north slips upward while the south tab with p2 stays untouched in the box."
-        />
-        <figcaption class="comic-captions">
-          <p><em>1. Primary cards by ID</em>Filed by <code>p1</code>–<code>p4</code>, finding north plots nearest first means checking every card.</p>
-          <p><em>2. Sorted index tab</em>Clara files padded slips under <code>north</code> so <code>04 km</code> sorts ahead of <code>12 km</code> (unlike plain text).</p>
-          <p><em>3. Read only the match</em>Mateo lifts <code>p4</code>, <code>p3</code>, <code>p1</code> straight out in distance order while <code>south</code> stays untouched.</p>
-        </figcaption>
-      </figure>
 
       <h2 id="collections-and-composite-sort-keys">Collections and composite sort keys</h2>
 
@@ -82,13 +70,8 @@
         In the program below, <code>plots["p1"] = Plot(...)</code> writes typed records into <code>./coop</code>.
         Because <code>valleyAndDist</code> encoded <code>p.valley</code> with <code>addString</code>, the prefix
         query builds <code>pref</code> with <code>pref.addString("north")</code> so the prefixes match byte for
-        byte.
-      </p>
-
-      <p>
-        Calling <code>queryPrefix("by_valley_dist", pref.toKey()).get()</code> returns matching
-        <code>(pk, val)</code> hits sorted by distance (where <code>hit.pk</code> is the primary key and
-        <code>hit.val</code> is the decoded <code>Plot</code>).
+        byte. Calling <code>queryPrefix("by_valley_dist", pref.toKey()).get()</code> returns matching
+        <code>(pk, val)</code> hits sorted by distance.
       </p>
 
       <p>
@@ -110,7 +93,7 @@ func valleyAndDist(p: Plot): seq[string] =
   enc.addU32(p.distanceKm)
   @[enc.toKey()]
 
-withVolume(vol, "coop"):
+withVolume(vol, "coop", deleteData = true):
   let plots = openCollection[Plot](
     vol,
     "plots",
@@ -194,13 +177,14 @@ north + apples:
         </div>
       </figure>
 
-      <h2 id="range-queries-and-evolving-indexes">Range queries and evolving indexes</h2>
+      <h2 id="range-queries-and-evolving-indexes">Range queries, batches, and evolving indexes</h2>
 
       <p>
         Alongside <code>queryPrefix</code> and <code>intersect</code>, a <code>Collection[T]</code> supports
-        <code>queryExact(indexName, value)</code> for exact matches and
-        <code>queryRange(indexName, lo, hi)</code> for half-open <code>[lo, hi)</code> slices over any encoded
-        composite key (for example, northern plots at distance 1 km up to, but not including, 6 km).
+        <code>queryExact(indexName, value)</code> for exact matches, <code>queryRange(indexName, lo, hi)</code>
+        for half-open <code>[lo, hi)</code> slices over any encoded composite key, and atomic bulk mutations via
+        <code>putBatch</code> and <code>delBatch</code> (which diff all secondary indexes inside one atomic
+        <code>WriteBatch</code> — and one WAL <code>fsync</code> when <code>flushNow = true</code>).
       </p>
 
       <p>
@@ -210,41 +194,20 @@ north + apples:
       </p>
 
       <p>
-        Applications evolve: next season, the cooperative might add <code>by_valley_dist</code>, change how
-        <code>by_valley</code> extracts keys (bumping <code>indexDef</code> from its default
-        <code>version = 1'u32</code> to <code>2'u32</code>), or retire <code>by_crop</code>.
-      </p>
-
-      <p>
         Every <code>Collection</code> stores its index catalog inside the volume so opening with a mismatched
         index list or bumped <code>version</code> fails loudly with <code>cowSchemaMismatch</code> instead of
-        returning silent stale results.
+        returning silent stale results. Passing <code>autoSyncIndexes = true</code> to <code>openCollection</code>
+        builds added and version-bumped indexes in shadow generations, then atomically swaps the catalog and drops
+        removed indexes (such as <code>"by_crop"</code>) in one batch — no manual <code>dropIndex</code> call is
+        needed (reserve <code>dropIndex</code> only for orphaned undeclared prefixes).
       </p>
 
       <p>
-        Passing <code>autoSyncIndexes = true</code> to <code>openCollection</code> builds added and
-        version-bumped indexes in shadow generations, then atomically swaps the catalog and drops removed indexes
-        (such as <code>"by_crop"</code>) in one batch.
-      </p>
-
-      <p>
-        Calling <code>v2.dropIndex("by_crop").get()</code> is the explicit cleanup helper for any undeclared or
-        orphaned index entries (returning the removed entry count, which is <code>0</code> once already cleared
-        and discarded below).
-      </p>
-
-      <p>
-        The default binary codec encodes object fields by name with length prefixes, so adding new defaultable
-        fields, removing retired fields, or reordering fields on <code>Plot</code> decodes existing records
-        automatically without rewriting existing records. Calling <code>v2.verifyCollection().get()</code> checks
-        that every primary record and secondary index entry match 1:1 (returning the verified record count).
-      </p>
-
-      <p>
-        The program below opens a fresh <code>./coop_v2</code> folder with <code>deleteData = true</code>, writes
-        two plots under the first index schema, then reopens <code>./coop_v2</code> with
-        <code>autoSyncIndexes = true</code> to migrate, verifies the collection, and calls <code>vol.sync()</code>
-        so the updated index catalog persists to disk.
+        The default binary codec encodes object fields by name with length prefixes, so adding defaultable fields,
+        removing retired fields, or reordering fields decodes existing records automatically without rewriting
+        them. For offline diagnostics without the original Nim type definition, <code>cowInspectObject</code>
+        lists every stored field name straight from raw encoded bytes, and <code>verifyCollection</code> checks
+        that every primary record and secondary index entry match 1:1.
       </p>
 
       <pre><code>import cow
@@ -273,9 +236,13 @@ withVolume(vol, "coop_v2", deleteData = true):
       ),
     ],
   ).get()
-  v1["p1"] = Plot(valley: "north", crop: "apples", distanceKm: 12)
-  v1["p4"] = Plot(valley: "north", crop: "apples", distanceKm: 4)
-  vol.sync()
+  v1.putBatch(
+    [
+      ("p1", Plot(valley: "north", crop: "apples", distanceKm: 12)),
+      ("p4", Plot(valley: "north", crop: "apples", distanceKm: 4)),
+    ],
+    flushNow = true,
+  ).get()
 
 withVolume(vol, "coop_v2"):
   let v2 = openCollection[Plot](
@@ -291,7 +258,6 @@ withVolume(vol, "coop_v2"):
     ],
     autoSyncIndexes = true,
   ).get()
-  discard v2.dropIndex("by_crop").get()
   discard v2.verifyCollection().get()
   vol.sync()
 
@@ -312,7 +278,8 @@ withVolume(vol, "coop_v2"):
   ).get()
   echo "farthest north: ", farthest[0].pk,
     " (", farthest[0].val.distanceKm, " km)"
-  echo "exact north: ", v2.queryExact("by_valley", "north").get().len</code></pre>
+  let removed = v2.delBatch(["p4"], flushNow = true).get()
+  echo "removed: ", removed, ", remaining plots: ", v2.count().get()</code></pre>
 
       <p>
         Save the program as <code>coop_migrate.nim</code> and run <code>nim c -r coop_migrate.nim</code>. The
@@ -321,7 +288,7 @@ withVolume(vol, "coop_v2"):
 
       <pre class="output"><code>nearby: p4 (4 km)
 farthest north: p1 (12 km)
-exact north: 2</code></pre>
+removed: 1, remaining plots: 1</code></pre>
 
       <h2 id="newest-first-timelines-and-job-queues">Newest-first timelines and job queues</h2>
 
@@ -361,9 +328,9 @@ func jobKey(seqNo: uint64): string =
   enc.toKey()
 
 withVolume(vol):
-  vol[feedKey(100'u64)] = "planted oats"
-  vol[feedKey(300'u64)] = "picked apples"
-  vol[feedKey(200'u64)] = "repaired fence"
+  vol[feedKey(19790401'u64)] = "planted oats"
+  vol[feedKey(19790403'u64)] = "dispatched apples"
+  vol[feedKey(19790402'u64)] = "repaired fence"
 
   echo "newest first:"
   for k, msg in vol.prefix("feed:"):
@@ -385,11 +352,16 @@ withVolume(vol):
       </p>
 
       <pre class="output"><code>newest first:
-  t=300 picked apples
-  t=200 repaired fence
-  t=100 planted oats
+  t=19790403 dispatched apples
+  t=19790402 repaired fence
+  t=19790401 planted oats
 next job: pack apples
 jobs left: 1</code></pre>
+
+      <p>
+        Mateo has been issued a headset. He wears it over the straw hat. The eggs are still counted first, by
+        hand, out of respect.
+      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
@@ -404,11 +376,11 @@ jobs left: 1</code></pre>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <span class="trail-current" aria-current="page" title="Chapter 6: Typed records and secondary indexes">6</span> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

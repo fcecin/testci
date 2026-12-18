@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="next" href="ch1-getting-started.html" />
   </head>
   <body>
@@ -18,6 +18,8 @@
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
       </nav>
@@ -28,7 +30,7 @@
       </header>
 
       <div class="vignette">
-        <img src="assets/cow-gate.png" width="960" height="553" alt="A cow stepping through an open wooden pasture gate" />
+        <img src="assets/cow-gate.png" width="960" height="553" alt="A spotted cow stepping through an open wooden pasture gate" />
       </div>
 
       <p>
@@ -48,8 +50,9 @@
       </p>
 
       <p>
-        <code>nim-cow</code> keeps your working data right in RAM and writes changes safely to a directory on
-        disk.
+        <code>nim-cow</code> is a pure-Nim embedded storage library (one small dependency, <code>results</code>,
+        and no async runtime) that keeps your working data in off-GC RAM and writes changes safely to a directory
+        on disk.
       </p>
 
       <p>
@@ -59,19 +62,27 @@
         is written beside the original and only the changed part on the new copy is altered.
       </p>
 
-      <figure class="comic" aria-label="Three-panel illustration of Copy-on-Write on farm cards">
+      <figure class="comic" aria-label="Three-panel woodcut illustration of Copy-on-Write with counting beans on blank cards">
         <img
           src="assets/cow-comic.png"
-          width="1307"
-          height="433"
-          alt="Three pen-and-ink panels on a wooden table: two hands reading one shared farm card (Cows: 4, Hens: 12, Eggs: 6); a pencil copying the list onto a fresh card beside the untouched original; the new card altered to Eggs: 9 while the original card still reads Eggs: 6."
+          width="1300"
+          height="441"
+          loading="lazy"
+          alt="Three woodcut panels looking down at a wooden farmhouse table: two hands from opposite sides sharing one blank card holding six beans; the left hand holding the original six-bean card untouched while the right hand places six matching beans onto a fresh card beside it; the right hand adding three more beans to the new card to make nine while the original card still holds six."
         />
         <figcaption class="comic-captions">
-          <p><em>1. Share while reading</em>Clara and Mateo read the same farm card: <code>Cows: 4</code>, <code>Hens: 12</code>, <code>Eggs: 6</code>. Nothing needs to be copied.</p>
-          <p><em>2. Copy when writing</em>Mateo wants to update the egg count. Instead of erasing on Clara's card, he copies the list onto a fresh card beside the original.</p>
-          <p><em>3. Alter only the bit you want</em>Mateo writes <code>Eggs: 9</code> on the new card. Clara's original card still reads <code>Eggs: 6</code>, clean and untouched.</p>
+          <p><em>1. Share while reading</em>Clara and Mateo read the same count of <code>6</code> on one shared card. Nothing needs to be copied.</p>
+          <p><em>2. Copy when writing</em>Mateo wants to update the count. Instead of changing Clara's card, he copies the six onto a fresh card beside the original.</p>
+          <p><em>3. Alter only the copy</em>Mateo brings the new card up to <code>9</code>. Clara's original card still holds <code>6</code>, clean and untouched.</p>
         </figcaption>
       </figure>
+
+      <p>
+        The first three chapters cover everything most programs will ever ask of <code>nim-cow</code> (if you
+        want the full locking, durability, and failure-mode reference up front, see the
+        <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Operational &amp; Policies Guide</a>).
+        The gate is open. The cow has already gone through.
+      </p>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
         <div class="chapter-nav-prev"></div>
@@ -85,11 +96,11 @@
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

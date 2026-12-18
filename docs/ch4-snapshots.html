@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Chapter 4: Snapshots, handles, and safe edits · nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="prev" href="ch3-scans.html" />
     <link rel="next" href="ch5-threads.html" />
   </head>
@@ -19,6 +19,8 @@
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
       </nav>
@@ -27,7 +29,7 @@
       <div class="part-break" id="part-2">
         <p class="part-num">Part II</p>
         <p class="part-title">Working at scale</p>
-        <p class="part-summary">Zero-copy snapshots, handles, optimistic transactions, OS multi-threading, typed collections, secondary indexes, and cold archives bigger than RAM.</p>
+        <p class="part-summary">Zero-copy snapshots, handles, optimistic transactions, strict WAL-before-RAM group commit, OS multi-threading, typed collections, secondary indexes, and cold archives bigger than RAM.</p>
       </div>
 
       <div class="chapter-break" id="ch-4">
@@ -36,28 +38,21 @@
       </div>
 
       <div class="chapter-art">
-        <img src="assets/ch4-market.png" width="960" height="678" alt="Clara checking a binder-clipped tally sheet at one end of a morning market table while Mateo sets down a crate at the other" />
+        <img src="assets/ch4-tabulator.png" width="960" height="554" alt="Stone cellar beneath an open wooden trapdoor and ladder, holding a brass punch-card tabulator, a bellows camera aimed at a basket of six eggs, Clara holding calipers and a binder-clipped sheet, and Mateo lowering a wooden crate" />
       </div>
+
+      <p>
+        Under the barn floor there is a trapdoor, and under the trapdoor a staircase that goes down rather further
+        than a barn requires. On the first landing someone has installed a brass punch-card tabulator that nobody
+        remembers ordering, and Clara has started carrying calipers. Most programs never need to come down here.
+        The stairs are lit regardless.
+      </p>
 
       <p>
         When nobody else is looking at a value, Copy-on-Write partial updates (<code>vol.patch</code>) can
         overwrite bytes in place with zero extra allocation. The instant another reader pins a snapshot of that
         value, the next write leaves the pinned bytes untouched and allocates a fresh copy beside them.
       </p>
-
-      <figure class="comic" aria-label="Three-panel illustration of in-place editing versus pinned snapshot Copy-on-Write">
-        <img
-          src="assets/snap-comic.png"
-          width="1306"
-          height="498"
-          alt="Three pen-and-ink panels on a wooden table: Mateo erasing 6 and writing 9 directly on a lone unshared farm card; Clara clipping a metal binder clip onto the Eggs: 9 card to pin it; Clara holding her clipped Eggs: 9 card untouched while Mateo writes Eggs: 11 circled in pencil on a fresh second card beside it."
-        />
-        <figcaption class="comic-captions">
-          <p><em>1. Alone: edit in place</em>Nobody else holds the card, so Mateo erases <code>6</code> and writes <code>9</code> right on the same paper.</p>
-          <p><em>2. Pin a snapshot</em>Clara clips a metal binder clip onto the card at <code>Eggs: 9</code> so she can tally the morning market sheet.</p>
-          <p><em>3. Shared: copy on write</em>Mateo updates to <code>Eggs: 11</code> on a fresh card beside Clara's clipped card, which still reads <code>Eggs: 9</code>.</p>
-        </figcaption>
-      </figure>
 
       <h2 id="freezing-a-snapshot">Freezing a snapshot</h2>
 
@@ -106,8 +101,9 @@ mateo sees: 9</code></pre>
 
       <p>
         Calling <code>vol.lookup("eggs").get()</code> returns a 24-byte <code>BlockRef</code> handle: a
-        lightweight bookmark pointing to the stored byte block without copying it. Passing a handle <code>h</code>
-        to <code>vol.readString(h)</code> reads the stored bytes directly.
+        lightweight bookmark carrying a <code>slot</code> and 64-bit monotonic <code>gen</code> pointing to the
+        stored byte block without copying it. Passing a handle <code>h</code> to <code>vol.readString(h)</code>
+        reads the stored bytes directly.
       </p>
 
       <p>
@@ -221,28 +217,31 @@ final eggs: 14</code></pre>
 
       <p>
         <code>putIfVersion</code> guards one key at a time. When an update depends on reading two or more keys
-        together, such as checking both the barn and market egg crates before moving eggs between them,
+        together, such as checking both the barn and market crates before moving eggs between them,
         <code>vol.withTx(tx, flushNow = true)</code> starts a multi-key transaction over an instant snapshot.
       </p>
 
       <p>
-        Every key you read through <code>tx["..."]</code> is recorded alongside its exact version and block
-        generation, while any writes you assign to <code>tx["..."]</code> stay private until the block finishes.
-        At the end of the block, <code>nim-cow</code> checks under the volume lock that none of the keys you read
+        Every key you read through <code>tx["..."]</code> is recorded alongside its exact existence flag, version,
+        slot, and block generation, while writes assigned to <code>tx["..."]</code> stay private until the block
+        finishes. At commit time, <code>nim-cow</code> checks under the volume lock that none of the read keys
         were modified (or deleted and recreated) by another writer, then applies all staged writes in one atomic
-        step (and syncs <code>wal.cow</code> before updating RAM when <code>flushNow = true</code>).
+        step — syncing <code>wal.cow</code> before updating RAM when <code>flushNow = true</code>.
       </p>
 
       <p>
-        If another writer changed any of those keys before commit, <code>withTx</code> discards the staged writes
-        and retries the block automatically on a fresh snapshot. Note that <code>withTx</code> guards point reads
-        and writes on raw <code>Volume</code> keys rather than <code>Collection[T]</code> secondary indexes.
+        If another writer changes a read key before commit, <code>withTx</code> discards the staged writes and
+        retries the block on a fresh snapshot up to <code>maxRetries</code> times (default <code>16</code>, after
+        which it raises <code>CowException</code> with <code>cowVersionMismatch</code>). Keep two boundaries in
+        mind: <code>withTx</code> validates point reads on raw <code>Volume</code> keys (not range-scan predicates
+        or <code>Collection[T]</code> secondary indexes), and the body of a transaction may run twice — ring the
+        dispatch bell after it commits.
       </p>
 
       <p>
         The program below imports <code>std/strutils</code> for <code>parseInt</code>, opens a clean
         <code>./crates_tx</code> folder with <code>deleteData = true</code>, and moves 5 eggs from the barn crate
-        to the market crate inside one transaction.
+        to the 1911 creamery order inside one transaction.
       </p>
 
       <pre><code>import std/strutils
@@ -250,17 +249,17 @@ import cow
 
 withVolume(vol, "crates_tx", deleteData = true):
   vol["barn:eggs"] = "12"
-  vol["market:eggs"] = "4"
+  vol["order:1911-06-02:eggs"] = "4"
   vol.sync()
 
   vol.withTx(tx, flushNow = true):
     let barn = parseInt(tx["barn:eggs"])
-    let market = parseInt(tx["market:eggs"])
+    let order = parseInt(tx["order:1911-06-02:eggs"])
     tx["barn:eggs"] = $(barn - 5)
-    tx["market:eggs"] = $(market + 5)
+    tx["order:1911-06-02:eggs"] = $(order + 5)
 
   echo "barn: ", vol["barn:eggs"]
-  echo "market: ", vol["market:eggs"]</code></pre>
+  echo "order: ", vol["order:1911-06-02:eggs"]</code></pre>
 
       <p>
         Save the program as <code>barn_tx.nim</code> and run <code>nim c -r barn_tx.nim</code>. The program
@@ -268,7 +267,11 @@ withVolume(vol, "crates_tx", deleteData = true):
       </p>
 
       <pre class="output"><code>barn: 7
-market: 9</code></pre>
+order: 9</code></pre>
+
+      <p>
+        The eggs are still counted every evening. The count is now reproducible.
+      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
@@ -283,11 +286,11 @@ market: 9</code></pre>
         <span class="trail-sep" aria-hidden="true">·</span>
         <span class="trail-current" aria-current="page" title="Chapter 4: Snapshots, handles, and safe edits">4</span> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Chapter 8: Binary data, quotas, and strict errors · nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="prev" href="ch7-archives.html" />
     <link rel="next" href="ch9-storms.html" />
   </head>
@@ -19,6 +19,8 @@
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
       </nav>
@@ -27,7 +29,7 @@
       <div class="part-break" id="part-3">
         <p class="part-num">Part III</p>
         <p class="part-title">Systems and production</p>
-        <p class="part-summary">Binary zero-copy reads, quotas, object serialization, staged writes, non-raising error handling, fault rehearsals, live hooks, and replication.</p>
+        <p class="part-summary">Binary zero-copy reads, quotas, object serialization, validated staged writes, non-raising error handling, fault rehearsals, chaos verification, live hooks, and replication.</p>
       </div>
 
       <div class="chapter-break" id="ch-8">
@@ -36,13 +38,21 @@
       </div>
 
       <div class="chapter-art">
-        <img src="assets/ch8-weights.png" width="960" height="609" alt="An antique cast-iron two-pan balance scale on a wooden grain bin with five graduated weights, a scoop, and a burlap seed sack" />
+        <img src="assets/ch8-cow.png" width="1080" height="613" alt="The spotted cow fitted with engraved riveted spot plates, foreleg braces, and an optical monocle gliding calmly on a wheelless hovering skateboard past the antique cast-iron balance scales while scanning a milk crate; Clara and Mateo work at the rear bench without looking up" />
       </div>
+
+      <p>
+        The spotted cow glided silently past the grain scales on a board that does not touch the floor, checking
+        the CRC32 of each milk record through an eye that was not originally hers, and nobody looked up. She
+        stopped at the third crate. The checksum matched. According to the record, the milk had crossed the ford
+        at four hundred degrees Celsius.
+      </p>
 
       <p>
         When memory budgets tighten or hot paths cannot afford extra string copies or exceptions, you can drop
         straight down to <code>nim-cow</code>'s binary, zero-copy, and non-raising core on the exact same
-        <code>Volume</code>.
+        <code>Volume</code>. Almost nobody needs a zero-copy staging allocator or a hook multiplexer, right up
+        until the afternoon they do, and on that afternoon they need it very much.
       </p>
 
       <h2 id="binary-values-zero-copy-reads-and-memory-quotas">Binary values, zero-copy reads, and memory quotas</h2>
@@ -66,22 +76,10 @@
       </p>
 
       <p>
-        As in Chapter 7, putting the example inside <code>proc main()</code> keeps <code>byteCount</code> local so
-        the <code>{.gcsafe, raises: [].}</code> callback can update <code>byteCount</code> without touching module
-        globals.
-      </p>
-
-      <p>
         Passing <code>maxBytes = 1024'u64</code> to <code>withVolume</code> puts a hard ceiling on live payload
         bytes in RAM (and passing <code>maxKeys</code> caps the total number of live keys, including zero-byte
-        values and secondary-index entries).
-      </p>
-
-      <p>
-        Below, <code>vol.put("too_big", newString(2048))</code> attempts a 2048-byte write and returns a
-        <code>Result[BlockRef, CowError]</code> without raising; checking <code>res.isErr</code> and
-        <code>res.error.kind == cowFull</code> verifies that the oversized write failed cleanly while leaving
-        existing keys untouched.
+        values and secondary-index entries). Below, <code>vol.put("too_big", newString(2048))</code> returns a
+        <code>Result[BlockRef, CowError]</code> with <code>cowFull</code> while leaving existing keys untouched.
       </p>
 
       <pre><code>import cow
@@ -92,7 +90,7 @@ type Tally = object
 
 proc main() =
   withVolume(vol, maxBytes = 1024'u64):
-    discard vol.putVal(1'u64, Tally(cows: 4, eggs: 6)).get()
+    discard vol.putVal(1'u64, Tally(cows: 1, eggs: 6)).get()
     let t = readVal[Tally](vol, 1'u64).get()
     echo "tally: cows=", t.cows, " eggs=", t.eggs
 
@@ -116,7 +114,7 @@ main()</code></pre>
         program prints:
       </p>
 
-      <pre class="output"><code>tally: cows=4 eggs=6
+      <pre class="output"><code>tally: cows=1 eggs=6
 zero-copy bytes: 10
 quota enforced: true</code></pre>
 
@@ -124,20 +122,12 @@ quota enforced: true</code></pre>
 
       <p>
         <code>putVal</code> and <code>readVal</code> work on fixed-size plain objects with no heap fields.
-      </p>
-
-      <p>
         When you want to store an ordinary Nim object containing strings, sequences, or nested fields under a
         single key without opening a full <code>Collection[T]</code>, call <code>cowEncode(note)</code> (or
         non-raising <code>cowEncodeResult(note)</code> when you want a <code>Result</code> enforcing a byte
-        budget) to serialize <code>note</code> into portable binary bytes and
-        <code>cowDecode[HarvestNote](raw).get()</code> to decode <code>raw</code> back into a
-        <code>HarvestNote</code>.
-      </p>
-
-      <p>
-        <code>vol["note:1"] = cowEncode(note)</code> writes the byte slice directly, and
-        <code>vol.readBytes("note:1").get()</code> reads those raw bytes back after verifying the block's CRC32.
+        budget) to serialize <code>note</code> into portable binary bytes, <code>cowInspectObject(raw)</code> to
+        inspect its self-describing field names offline without the original type definition, and
+        <code>cowDecode[HarvestNote](raw).get()</code> to decode <code>raw</code> back.
       </p>
 
       <pre><code>import cow
@@ -147,10 +137,15 @@ type HarvestNote = object
   baskets: seq[int]
 
 withVolume(vol):
-  let note = HarvestNote(season: "autumn", baskets: @[12, 18, 9])
+  let note = HarvestNote(season: "autumn-2061", baskets: @[12, 18, 9])
   vol["note:1"] = cowEncode(note)
 
   let raw = vol.readBytes("note:1").get()
+  var fields: seq[string]
+  for f in cowInspectObject(raw).get():
+    fields.add(f.name)
+  echo "fields: ", fields
+
   let decoded = cowDecode[HarvestNote](raw).get()
   echo "season: ", decoded.season
   echo "baskets: ", decoded.baskets</code></pre>
@@ -160,36 +155,45 @@ withVolume(vol):
         prints:
       </p>
 
-      <pre class="output"><code>season: autumn
+      <pre class="output"><code>fields: @["season", "baskets"]
+season: autumn-2061
 baskets: @[12, 18, 9]</code></pre>
 
       <h2 id="zero-copy-staged-writes">Zero-copy staged writes</h2>
 
       <p>
-        When receiving or validating an incoming payload before publishing it, <code>vol.alloc(data)</code>
-        allocates a temporary scratch block directly in the volume's C memory and returns a <code>BlockRef</code>
-        handle (<code>good</code>, <code>bad</code> below) without adding a key or touching the WAL.
+        A CRC32 checksum verifies that bytes arrived uncorrupted; it cannot tell you that four-hundred-degree milk
+        is nonsense. When receiving an incoming payload that must be inspected before publishing,
+        <code>vol.alloc(data)</code> allocates a temporary scratch block directly in C memory and returns a
+        <code>BlockRef</code> handle without adding a key or touching the WAL.
       </p>
 
       <p>
-        If validation succeeds, <code>vol.link(good, "delivery:1")</code> promotes that block into the live map
-        with zero byte copy (returning <code>Result[EntryMeta, CowError]</code>, discarded below), releasing the
-        scratch pin and queueing a WAL entry so you do not call <code>release</code> afterward.
-      </p>
-
-      <p>
-        If validation fails, <code>vol.release(bad)</code> frees the scratch block cleanly without ever making it
+        You inspect the staged bytes in place via <code>vol.readView</code>. If validation passes,
+        <code>vol.link(good, "delivery:1")</code> promotes that block into the live map with zero byte copy
+        (releasing the scratch pin and queueing a WAL entry so you do not call <code>release</code> afterward). If
+        validation fails, <code>vol.release(bad)</code> frees the scratch block cleanly without ever making it
         visible to readers.
       </p>
 
       <pre><code>import cow
 
-withVolume(vol):
-  let good = vol.alloc("crate: apples=24").get()
-  discard vol.link(good, "delivery:1").get()
+proc stageAndCheck(vol: Volume, key, payload: string) =
+  let h = vol.alloc(payload).get()
+  var valid = false
+  vol.readView(
+    h,
+    proc(raw: openArray[byte]) {.gcsafe, raises: [].} =
+      valid = cowString(raw) == "milk: 4C"
+  ).get()
+  if valid:
+    discard vol.link(h, key).get()
+  else:
+    vol.release(h).get()
 
-  let bad = vol.alloc("corrupt-payload").get()
-  vol.release(bad).get()
+withVolume(vol):
+  stageAndCheck(vol, "delivery:1", "milk: 4C")
+  stageAndCheck(vol, "delivery:2", "milk: 400C")
 
   echo "delivery:1 = ", vol["delivery:1"]
   echo "live keys: ", vol.len</code></pre>
@@ -199,13 +203,13 @@ withVolume(vol):
         program prints:
       </p>
 
-      <pre class="output"><code>delivery:1 = crate: apples=24
+      <pre class="output"><code>delivery:1 = milk: 4C
 live keys: 1</code></pre>
 
-      <figure class="tv" id="staging-tv" aria-label="Animated diagram of zero-copy staged writes with alloc, link, and release">
+      <figure class="tv" id="staging-tv" aria-label="Animated diagram of zero-copy staged writes with alloc, readView, link, and release">
         <div class="story-bars" id="staging-bars">
           <div class="story-bar" data-beat="0" title="vol.alloc() scratch block"></div>
-          <div class="story-bar" data-beat="1" title="Validate payload"></div>
+          <div class="story-bar" data-beat="1" title="Inspect with readView"></div>
           <div class="story-bar" data-beat="2" title="link() or release()"></div>
           <div class="story-bar" data-beat="3" title="Final live map state"></div>
         </div>
@@ -215,7 +219,7 @@ live keys: 1</code></pre>
           <label class="tv-switch">
             <input type="checkbox" id="staging-mode" />
             <span class="tv-switch-track" aria-hidden="true"></span>
-            <span>Corrupt payload</span>
+            <span>400C reading</span>
           </label>
         </div>
       </figure>
@@ -232,21 +236,11 @@ live keys: 1</code></pre>
 
       <p>
         The <code>?</code> operator from <code>results</code> unwraps each call or returns any
-        <code>CowError</code> immediately.
-      </p>
-
-      <p>
-        In <code>recordEggs</code> below (opening <code>./strict_barn</code>), placing <code>defer: vol.close()</code>
-        right after <code>openVolume</code> guarantees the directory lock and C memory are released if an early
-        <code>?</code> returns an error.
-      </p>
-
-      <p>
-        Calling <code>?vol.closeChecked()</code> at the end runs any mounted close hooks and catches close-time
-        errors on the normal path (pass <code>flushFirst = true</code> if you also want buffered manual-flush
-        writes synced before closing; calling <code>vol.close()</code> again inside <code>defer</code> is a safe
-        no-op). Finally, <code>ok(saved)</code> wraps the return value, and the caller reads <code>r.value</code>
-        once <code>r.isOk</code> holds.
+        <code>CowError</code> immediately. Placing <code>defer: vol.close()</code> right after
+        <code>openVolume</code> guarantees the directory lock and C memory are released if an early <code>?</code>
+        returns an error; calling <code>?vol.closeChecked()</code> at the end runs mounted close hooks and
+        surfaces close-time errors on the normal path (calling <code>vol.close()</code> again inside
+        <code>defer</code> is a safe no-op).
       </p>
 
       <pre><code>import cow
@@ -254,7 +248,7 @@ live keys: 1</code></pre>
 proc recordEggs(
     dir, count: string
 ): Result[string, CowError] {.raises: [].} =
-  let vol = ?openVolume(dir)
+  let vol = ?openVolume(dir, deleteData = true)
   defer:
     vol.close()
   discard ?vol.put("eggs", count)
@@ -275,12 +269,17 @@ else:
       </p>
 
       <pre class="output"><code>saved: 6</code></pre>
+
+      <p>
+        The old cast-iron scale is still on the workbench, between the oscilloscope and the cow's charging cradle.
+        Nobody uses it. Nobody would dream of moving it.
+      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
         <div class="chapter-nav-prev"><span class="nav-label">← Chapter 7</span><a href="ch7-archives.html">Cold archives bigger than RAM</a></div>
         <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
-        <div class="chapter-nav-next"><span class="nav-label">Chapter 9 →</span><a href="ch9-storms.html">Storms, observers, and replication</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 9 →</span><a href="ch9-storms.html">Storms, chaos engines, and replication</a></div>
       </nav>
       <div class="chapter-trail" aria-label="Jump to chapter">
         <a href="index.html" title="Introduction">Intro</a>
@@ -289,11 +288,11 @@ else:
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <span class="trail-current" aria-current="page" title="Chapter 8: Binary data, quotas, and strict errors">8</span> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <span class="trail-current" aria-current="page" title="Chapter 8: Binary data, quotas, and strict errors">8</span> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

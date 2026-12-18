@@ -68,10 +68,11 @@ h1 {
 .vignette img {
   display: block;
   width: 100%;
-  max-width: 340px;
+  max-width: 360px;
   height: auto;
   margin: 0 auto;
-  mix-blend-mode: multiply;
+  background: #ffffff;
+  border-radius: 3px;
 }
 
 /* Homely 3-panel comic strip: pure ink on paper, unhurried, zero UI chrome */
@@ -84,7 +85,8 @@ figure.comic img {
   display: block;
   width: 100%;
   height: auto;
-  mix-blend-mode: multiply;
+  background: #ffffff;
+  border-radius: 3px;
 }
 
 .comic-captions {
@@ -194,6 +196,18 @@ figure.tv {
   border-bottom: 1px solid var(--border);
 }
 
+.story-head {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  margin-bottom: 1rem;
+}
+
+.story-head .story-bars {
+  flex: 1;
+  margin-bottom: 0;
+}
+
 .story-bars {
   display: flex;
   gap: 6px;
@@ -202,9 +216,9 @@ figure.tv {
 
 .story-bar {
   flex: 1;
-  height: 2px;
+  height: 3px;
   background: var(--border);
-  border-radius: 1px;
+  border-radius: 1.5px;
   overflow: hidden;
   cursor: pointer;
   position: relative;
@@ -224,8 +238,51 @@ figure.tv {
   transition: none;
 }
 
+.story-bar.paused::after {
+  transform: scaleX(1);
+  transition: none;
+}
+
 .story-bar.active::after {
   animation: storyFill var(--dur, 2800ms) linear forwards;
+}
+
+.tv-step-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.12rem;
+  flex-shrink: 0;
+}
+
+.tv-step-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.45rem;
+  height: 1.35rem;
+  padding: 0 0.28rem;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--subtle);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 0.72rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.tv-step-btn:hover {
+  color: var(--ink);
+  border-color: var(--border);
+  background: var(--code-bg);
+}
+
+.tv-step-btn[aria-pressed="true"] {
+  color: var(--ink);
+  border-color: var(--line);
+  background: var(--code-bg);
 }
 
 @keyframes storyFill {
@@ -528,32 +585,90 @@ figure.tv figcaption {
 }
 
 .chapter-art {
-  margin: 1.35rem 0 1.85rem;
+  margin: 1.45rem 0 2rem;
   text-align: center;
 }
 
 .chapter-art img {
   display: block;
-  max-width: min(100%, 360px);
-  max-height: 215px;
+  max-width: min(100%, 560px);
+  max-height: 360px;
   width: auto;
   height: auto;
   margin: 0 auto;
-  mix-blend-mode: multiply;
+  background: #ffffff;
+  border-radius: 3px;
 }
 
 .epilogue-art {
-  margin: 2.2rem 0 1.5rem;
+  margin: 2.3rem 0 1.6rem;
   text-align: center;
 }
 
 .epilogue-art img {
   display: block;
   width: 100%;
-  max-width: 480px;
+  max-width: 580px;
   height: auto;
   margin: 0 auto;
-  mix-blend-mode: multiply;
+  background: #ffffff;
+  border-radius: 3px;
+}
+
+.epilogue-sep {
+  border: 0;
+  text-align: center;
+  margin: 2rem 0;
+  color: var(--subtle);
+  letter-spacing: 0.45em;
+  font-size: 0.85rem;
+}
+
+.epilogue-sep::before {
+  content: "· · ·";
+}
+
+.code-wrap {
+  position: relative;
+  margin: 1.35rem 0 1.45rem;
+}
+
+.code-wrap > pre {
+  margin: 0;
+}
+
+.copy-btn {
+  appearance: none;
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--subtle);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 0.7rem;
+  line-height: 1.25;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.code-wrap:hover .copy-btn,
+.code-wrap:focus-within .copy-btn,
+.copy-btn.is-copied {
+  opacity: 1;
+}
+
+.copy-btn:hover {
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+.copy-btn.is-copied {
+  color: var(--ok);
+  border-color: var(--ok-bd);
 }
 
 /* Sub-section headings keep legacy h4/h5 sizes if referenced */

@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Chapter 7: Cold archives bigger than RAM · nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="prev" href="ch6-indexes.html" />
     <link rel="next" href="ch8-binary.html" />
   </head>
@@ -19,6 +19,8 @@
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
       </nav>
@@ -30,56 +32,40 @@
       </div>
 
       <div class="chapter-art">
-        <img src="assets/ch7-loft.png" width="770" height="683" alt="Wooden barn loft shelves lined with clothbound seasonal ledgers, a short stepladder, and hanging bundles of dried herbs" />
+        <img src="assets/ch7-vault.png" width="960" height="722" alt="Cozy barn hayloft with hanging herbs, a tiny wooden stepladder, pitchfork, and fiber bundles tied with twine opening directly into a cavernous subterranean vault of magnetic tape reels and disc packs where Mateo rides a brass pneumatic lift" />
       </div>
 
       <p>
-        A <code>Volume</code> holds its working keys in RAM for instant reads and Copy-on-Write snapshots. That
-        works cleanly for live operational state, active indexes, and metadata, but ten years of daily harvest
-        logs, soil samples, and weather readings will eventually grow larger than memory.
+        Behind the hayloft, where the back wall used to be, the archive runs on into the hillside in racks of
+        sealed reels that the lamplight does not reach the end of. A <code>Volume</code> holds its working keys
+        in RAM for instant reads and Copy-on-Write snapshots, which works cleanly for live state and active
+        indexes; ten years of daily harvest logs and cold-chain readings will eventually outgrow memory.
       </p>
 
       <p>
         For historical data that does not fit on the kitchen table, <code>nim-cow</code> provides
-        <code>SegmentStore</code>: numbered, append-only segment files on disk named with 16-digit lowercase hex
-        IDs (so segment <code>2022</code> is <code>seg_00000000000007e6.dat</code>, segment <code>2023</code> is
-        <code>seg_00000000000007e7.dat</code>, and so on).
+        <code>SegmentStore</code>: numbered, append-only CRC32-framed segment files on disk named with 16-digit
+        lowercase hex IDs (so segment <code>2022</code> is <code>seg_00000000000007e6.dat</code>, segment
+        <code>2023</code> is <code>seg_00000000000007e7.dat</code>, and so on). Reads use the operating system's
+        <code>pread</code> call at an exact byte offset, so the OS page cache keeps hot slices warm automatically
+        without loading whole files into your process.
       </p>
 
-      <p>
-        Reads use the operating system's <code>pread</code> call at an exact byte offset, so the OS page cache
-        keeps recently read segments warm automatically without loading whole files into your process.
-      </p>
-
-      <h2 id="skipping-unread-shelves-with-zone-maps">Skipping unread shelves with zone maps</h2>
+      <h2 id="skipping-unread-shelves-with-zone-maps">Skipping unread segments with zone maps</h2>
 
       <p>
-        Keeping ten years of books on disk is only fast if you can skip the books that cannot match your
-        question. Each segment can carry a <code>SegmentZoneMap</code> summary slip holding its minimum and
-        maximum integer range (such as year or timestamp) plus a
+        Keeping decades of records on disk is only fast if you can skip the segments that cannot match your
+        question. Each segment can carry a <code>SegmentZoneMap</code> summary holding its minimum and maximum
+        integer range (such as year or timestamp) plus a
         <a href="https://en.wikipedia.org/wiki/Bloom_filter">Bloom filter</a> for categorical fields like crop
         name.
       </p>
 
       <p>
-        A Bloom filter is a compact bit checklist that can answer <em>"definitely not in this book"</em> with
-        zero false negatives. Before touching disk, <code>pruneSegments</code> checks every segment's summary
-        slip and hands back only the segment IDs that can possibly match your query.
+        A Bloom filter is a compact bit checklist that answers <em>"definitely not in this segment"</em> with zero
+        false negatives. Before touching disk, <code>pruneSegments</code> checks every segment's summary and hands
+        back only the segment IDs that can possibly match your query.
       </p>
-
-      <figure class="comic" aria-label="Three-panel illustration of numbered shelf books with spine summary labels">
-        <img
-          src="assets/shelves-comic.png"
-          width="1344"
-          height="454"
-          alt="Three pen-and-ink panels of a wooden barn shelf: three thick ledger books labeled 2022 Apples, 2023 Oats, and 2024 Apples on their spines; Clara's knitted sleeve reaching past 2022 and 2023 directly to 2024 Apples; Clara opening only the 2024 book to read Oct 14: Apples 42 while 2022 and 2023 stay closed on the shelf."
-        />
-        <figcaption class="comic-captions">
-          <p><em>1. Label every spine</em>Each sealed ledger book carries its year and crop summary right on the spine.</p>
-          <p><em>2. Prune before opening</em>Looking for <code>2024</code> + <code>Apples</code>, Clara skips <code>2022</code> and <code>2023</code> without pulling them out.</p>
-          <p><em>3. Read only what matches</em>Only the <code>2024</code> book is opened on the table to read <code>Oct 14: Apples 42</code>.</p>
-        </figcaption>
-      </figure>
 
       <p>
         Just like <code>withVolume</code> and <code>chainVolumeHooks</code>, <code>withSegmentStore</code>
@@ -89,49 +75,21 @@
       <ul>
         <li>
           <code>syncOnRotate()</code> fsyncs each completed segment as soon as writes move to a new segment ID
-          (and syncs trailing data on close).
+          (and syncs trailing data on <code>closeChecked()</code>).
         </li>
         <li>
-          <code>retentionBudget(maxBytes)</code> automatically drops the oldest non-active segments once disk
-          usage passes your cap.
+          <code>retentionBudget(maxBytes, syncDir = true)</code> automatically drops the oldest non-active
+          segments once disk usage passes your soft cap (passing <code>syncDir = true</code> enforces strict
+          power-cut directory ordering on sealed drops).
         </li>
       </ul>
 
       <p>
-        In the program below, <code>withSegmentStore(segs, "shelves", ...)</code> opens <code>./shelves</code>,
-        and <code>segs.append(2024'u64, "Oct 14: Apples 42").get()</code> writes a checksummed record into segment
-        <code>2024</code> and returns a 24-byte <code>SegmentLoc</code> bookmark pointing to the record's exact
-        byte offset.
-      </p>
-
-      <p>
-        For each year (stored as <code>int64</code> for <code>observeInt</code> and cast to <code>uint64</code>
-        for the segment ID), <code>initZoneMap</code> starts the spine summary and
-        <code>addBloomField("crop", initBloomFor(16))</code> sizes a Bloom filter for about 16 distinct crop
-        values.
-      </p>
-
-      <p>
-        <code>observeInt</code> and <code>observeField</code> record the year and crop, while
-        <code>observeLoc</code> stamps the segment's byte length and fingerprint so later file changes are
-        detected.
-      </p>
-
-      <p>
-        To query those zone maps across restarts, the first block passes <code>deleteData = true</code> so
-        re-running starts from a clean <code>./shelves</code> folder. Rotating from <code>2022</code> to
-        <code>2023</code> to <code>2024</code> automatically synced segments <code>2022</code> and
-        <code>2023</code> via <code>syncOnRotate()</code>; calling <code>segs.syncSegment(2024'u64).get()</code>
-        syncs the active <code>2024</code> segment before saving <code>maps</code> atomically via
-        <code>segs.saveZoneMaps(maps).get()</code>. The second block reopens <code>./shelves</code> and reloads
-        the zone maps with <code>segs.loadZoneMaps().get()</code>.
-      </p>
-
-      <p>
-        On the reloaded maps, build a <code>ZoneQuery</code>: enable integer bounds with <code>hasMinInt</code>
-        and <code>hasMaxInt</code>, and add a crop filter with <code>q.addFieldEq</code>. Calling
-        <code>segs.pruneSegments(reloaded, q)</code> narrows the search to <code>@[2024]</code>, and
-        <code>segs[loc24]</code> reads that record via <code>pread</code>.
+        In the program below, <code>segs.append(2024'u64, "Oct 14: Apples 42").get()</code> writes a checksummed
+        record into segment <code>2024</code> and returns a 24-byte <code>SegmentLoc</code> bookmark pointing to
+        its exact byte offset. For each segment, <code>initZoneMap</code>, <code>addBloomField</code>,
+        <code>observeInt</code>, <code>observeField</code>, and <code>observeLoc</code> record its bounds and file
+        fingerprint before <code>saveZoneMaps</code> writes them atomically.
       </p>
 
       <pre><code>import cow
@@ -171,7 +129,7 @@ withSegmentStore(segs, "shelves"):
     hasMaxInt: true, maxInt: 2024,
   )
   q.addFieldEq("crop", "apples")
-  echo "books to open: ", segs.pruneSegments(reloaded, q)
+  echo "segments to open: ", segs.pruneSegments(reloaded, q)
   echo "read from 2024: ", segs[loc24]</code></pre>
 
       <p>
@@ -179,7 +137,7 @@ withSegmentStore(segs, "shelves"):
         program prints:
       </p>
 
-      <pre class="output"><code>books to open: @[2024]
+      <pre class="output"><code>segments to open: @[2024]
 read from 2024: Oct 14: Apples 42</code></pre>
 
       <p>
@@ -206,20 +164,23 @@ read from 2024: Oct 14: Apples 42</code></pre>
         </div>
       </figure>
 
-      <h2 id="sealing-scanning-after-restart-and-dropping-shelves">Sealing, scanning after restart, and dropping shelves</h2>
+      <h2 id="sealing-scanning-after-restart-and-dropping-shelves">Sealing, fast restarts, and dropping segments</h2>
 
       <p>
-        The previous example read <code>segs[loc24]</code> while <code>loc24</code> was still sitting in a local
-        variable. After a restart, your program finds records on disk using four companion tools on
-        <code>SegmentStore</code> (with <code>cowBytes</code> and <code>cowString</code> converting between
-        strings and raw byte slices):
+        An important operational rule lives here: on startup, <code>openSegmentStore</code> linearly CRC-verifies
+        every <em>unsealed</em> <code>.dat</code> file to repair any torn crash tail. Always call
+        <code>sealIndex</code> on rotated segments (even with empty index bytes) so reopening stays
+        <code>O(active segment)</code> instead of rescanning decades of cold history. Four companion tools cover
+        the full lifecycle (with <code>cowBytes</code> and <code>cowString</code> converting strings and raw byte
+        slices):
       </p>
 
       <ul>
         <li>
           <code>segs.sealIndex(2024'u64, idxBytes)</code> fsyncs segment <code>2024</code>, marks it read-only,
           and writes an atomic checksummed sidecar index file (<code>seg_00000000000007e8.idx</code>) that
-          <code>segs.readIndex(2024'u64)</code> reloads later.
+          <code>segs.readIndex(2024'u64)</code> reloads in full — or <code>segs.preadIndexBody</code> slices
+          directly off disk for large sidecar indexes without reading the entire file into RAM.
         </li>
         <li>
           <code>segs.writeMeta("catalog", bytes)</code> and <code>segs.readMeta("catalog")</code> store small
@@ -228,25 +189,14 @@ read from 2024: Oct 14: Apples 42</code></pre>
         <li>
           <code>segs.iterRecords(2024'u64, callback)</code> walks every checksummed record in a segment straight
           off disk, passing each record's <code>SegmentLoc</code> and raw bytes to your callback (return
-          <code>false</code> to stop early) and returning a scan summary (discarded below).
+          <code>false</code> to stop early).
         </li>
         <li>
-          <code>segs.dropSegment(2022'u64)</code> deletes an expired segment and its sidecar index in one
-          crash-atomic call, and <code>segs.listSegments()</code> lists every segment ID still on disk.
+          <code>segs.dropSegment(2022'u64)</code> removes an expired segment and its sidecar index in one
+          crash-atomic step using a <code>.drop</code> marker, and <code>segs.listSegments()</code> lists every
+          segment ID still on disk.
         </li>
       </ul>
-
-      <p>
-        Because <code>sealIndex</code> marks segment <code>2024</code> read-only, the first block passes
-        <code>deleteData = true</code> so running the example again starts from a fresh <code>./shelves_2</code>
-        folder.
-      </p>
-
-      <p>
-        Wrapping the code in <code>proc main()</code> keeps <code>rows</code> local so the
-        <code>{.gcsafe, raises: [].}</code> callback passed to <code>iterRecords</code> collects strings cleanly
-        without accessing module globals.
-      </p>
 
       <pre><code>import cow
 
@@ -273,7 +223,7 @@ proc main() =
     for row in rows:
       echo "  ", row
     segs.dropSegment(2022'u64).get()
-    echo "remaining shelves: ", segs.listSegments()
+    echo "remaining segments: ", segs.listSegments()
 
 main()</code></pre>
 
@@ -286,7 +236,7 @@ main()</code></pre>
 index: items=2
   Oct 14: Apples 42
   Oct 15: Pears 18
-remaining shelves: @[2024]</code></pre>
+remaining segments: @[2024]</code></pre>
 
       <h2 id="hot-index-in-ram-cold-archive-on-disk">Hot index in RAM, cold archive on disk</h2>
 
@@ -299,18 +249,9 @@ remaining shelves: @[2024]</code></pre>
 
       <p>
         <code>Collection[LogRef]</code> serializes the <code>SegmentLoc</code> field automatically alongside
-        ordinary Nim fields.
-      </p>
-
-      <p>
-        In the program below, <code>cold.syncSegment(1'u64).get()</code> flushes the cold segment file before
-        <code>hot.sync()</code> commits the pointers, so a power cut never leaves a pointer referring to an
-        unsynced segment.
-      </p>
-
-      <p>
-        Queries hit the secondary index in RAM at memory speed and fetch only matching records off disk via
-        <code>cold[hit.val.loc]</code>.
+        ordinary Nim fields. In the program below, <code>cold.syncSegment(1'u64).get()</code> flushes the cold
+        segment file before <code>hot.sync()</code> commits the pointers, so a power cut never leaves a pointer
+        referring to an unsynced segment.
       </p>
 
       <pre><code>import cow
@@ -331,7 +272,7 @@ withVolume(hot, "hybrid_hot", deleteData = true):
       ],
     ).get()
 
-    let loc1 = cold.append(1'u64, "rain: 14mm in north valley").get()
+    let loc1 = cold.append(1'u64, "1996-11-12 ford froze at -4C").get()
     let loc2 = cold.append(1'u64, "frost warning at ridge").get()
     cold.syncSegment(1'u64).get()
 
@@ -347,16 +288,19 @@ withVolume(hot, "hybrid_hot", deleteData = true):
         program prints:
       </p>
 
-      <pre class="output"><code>m1 -&gt; rain: 14mm in north valley</code></pre>
+      <pre class="output"><code>m1 -&gt; 1996-11-12 ford froze at -4C</code></pre>
 
       <h2 id="concurrent-cold-reads-across-os-threads">Concurrent cold reads across OS threads</h2>
 
       <p>
-        Just as <code>vol.id()</code> and <code>volumeById</code> share a live <code>Volume</code> across OS
-        threads (Chapter 5), every open <code>SegmentStore</code> has a <code>uint32</code> identifier returned by
-        <code>segs.id()</code>. Worker threads resolve the store with <code>segmentStoreById(job.storeId).get()</code>
-        and execute unlocked concurrent <code>pread</code> calls on any <code>SegmentLoc</code> without serializing
-        on the store lock.
+        Mirroring <code>Volume</code>, <code>SegmentStore</code> uses a symmetric two-tier
+        <code>writeLock -> stateLock</code> split: mutating and syncing calls (<code>append</code>,
+        <code>syncSegment</code>, <code>sealIndex</code>, <code>writeMeta</code>, <code>dropSegment</code>)
+        release <code>stateLock</code> across disk writes and <code>fsync</code>, while worker threads resolve the
+        store with <code>segmentStoreById(job.storeId).get()</code> and run unlocked concurrent
+        <code>pread</code> calls plus slicing-by-8 CRC32 checks via a bounded refcounted read-FD LRU
+        (<code>maxOpenReadFds</code>, default <code>32</code>; see
+        <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a>).
       </p>
 
       <pre><code>import cow
@@ -379,6 +323,10 @@ withSegmentStore(segs, "shelves_mt", deleteData = true):
       </p>
 
       <pre class="output"><code>worker read: Oct 14: Apples 42</code></pre>
+
+      <p>
+        The oldest reel in the vault holds the egg count for the third of April, 1887. It says six.
+      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
@@ -393,11 +341,11 @@ withSegmentStore(segs, "shelves_mt", deleteData = true):
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <span class="trail-current" aria-current="page" title="Chapter 7: Cold archives bigger than RAM">7</span>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

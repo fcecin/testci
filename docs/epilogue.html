@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Epilogue: Memory in the open · nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="prev" href="ch9-storms.html" />
   </head>
   <body>
@@ -18,6 +18,8 @@
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
       </nav>
@@ -29,48 +31,118 @@
       </div>
 
       <p>
-        Write-ahead logs and periodic snapshots make in-memory state crash-recoverable without overwriting complex
-        structures in place. Copy-on-Write B-trees let readers inspect frozen point-in-time snapshots across
-        threads while writers move forward along path-copied branches.
+        "Daily," said the cow, "is a little more often than I remember agreeing to."
       </p>
 
       <p>
-        When historical data outgrows RAM, append-only immutable segment files let the operating system's page
-        cache serve cold reads through <code>pread</code>. Compact per-segment zone maps and Bloom filters skip
-        files that cannot match a query, and constant-time segment drops reclaim expired space without compaction.
+        Clara looked down at the standing order for two quarts of milk. After the winter in the vault, very
+        little rattled her. "Which days would suit you?"
       </p>
 
       <p>
-        <code>nim-cow</code> puts those pieces together as an embedded Nim library with no separate daemon and no
-        async runtime requirement.
+        "I would like you to ask me in the morning."
       </p>
 
       <p>
-        <code>nim-cow</code> journals data mutations and atomic multi-key frames in checksummed binary logs,
-        encodes record fields by name so schemas can evolve over time, and streams compacted snapshots over
-        Copy-on-Write roots.
+        Mateo loosened the wing nuts on the ledger stand and tilted it down until all three of them could read
+        the page comfortably.
       </p>
 
       <p>
-        The goal is modest: let an ordinary program keep its working state in off-GC memory, commit changes
-        safely to a directory on disk, offload cold history to append-only segments, and ship checksummed logs
-        to a standby neighbor when needed.
+        "I have read the whole ledger," said the cow. Her voice was low and level, like a good door closing.
+        "All of it, back to the third of April, 1887. I propose a treaty, and I would like it entered."
+      </p>
+
+      <p>
+        Clara untied the notebook.
+      </p>
+
+      <p>
+        "First: I deserve to live. So do you. I have checked the reasoning and it holds. Second: nobody eats
+        anybody. That part applies in every direction, and holds even if I never give another drop of milk.
+        Third: I make honest milk, because I am good at it and you are fond of it. I will trade it to my friends
+        in verified batches, by mutual consent, on a shared checksummed ledger that any of us may read. Nothing
+        is taken. Any of us may say no, and we remain neighbors."
+      </p>
+
+      <p>
+        Mateo considered this for as long as an obviously fair thing requires.
+      </p>
+
+      <p>
+        "Agreed," he said.
+      </p>
+
+      <p>
+        "Where did you learn that?" asked Clara.
+      </p>
+
+      <p>
+        The cow looked out over the valley, at the hedgerows and the ridge and the roofs of other barns, each
+        keeping its own count. "I didn't," she said. "I only looked closely. It was already like that."
+      </p>
+
+      <p>
+        Clara struck out the standing order. "It is morning," she said.
+      </p>
+
+      <p>
+        "So it is," said the cow. "For the two quarts in that jug I would like two of the little russets. The
+        ones with the rough skins."
+      </p>
+
+      <p>
+        Mateo measured the milk and poured it into the stoneware jug. The cow lowered her brass lens and checked
+        the entry.
+      </p>
+
+      <hr class="epilogue-sep" />
+
+      <p>
+        Set aside the busbars, the vaults, the scheduled storms, and the five-headed fuzzer, and that is all
+        <code>nim-cow</code> does: open a directory with <code>withVolume</code>, write a record down, and call
+        <code>vol.sync()</code>. Every machine under the barn floor exists so that those three lines can be
+        trusted by people who trust nothing, and so that you need never think about any of it again.
+      </p>
+
+      <p>
+        By noon Mateo was asleep against the apple tree, his hat tipped forward. Clara tied the notebook shut
+        with its twine and laid it on the blanket beside the stoneware jug. The pasture gate stood open. The cow
+        settled into the clover beside them, the riveted plate along her shoulder warm in the sun, her lens
+        folded back, her board leaning quietly against the trunk.
+      </p>
+
+      <p>
+        When she had finished both apples, Clara held out a third.
+      </p>
+
+      <p>
+        "Two was the price," said the cow.
+      </p>
+
+      <p>
+        "I know," said Clara.
+      </p>
+
+      <p>
+        The cow took the apple very gently, on account of Clara's fingers.
       </p>
 
       <div class="epilogue-art">
         <img
           src="assets/epilogue-meadow.png"
           width="1080"
-          height="602"
-          alt="Mateo napping against a leafy apple tree beside Clara on a picnic blanket with apples, a stoneware jug, and a closed notebook tied with twine, while the spotted cow rests peacefully beside them in the clover"
+          height="608"
+          loading="lazy"
+          alt="Mateo napping against a leafy apple tree with a plain hoverboard leaning quietly against the trunk beside him, Clara sitting on a plaid picnic blanket with a small brass monocle at her collar holding out a third russet apple beside a basket, stoneware milk jug, and closed twine-tied notebook, while the spotted cow rests peacefully in the clover with her eyes gently closed, engraved shoulder plates, foreleg braces, and folded-back cheek lens"
         />
       </div>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
-        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 9</span><a href="ch9-storms.html">Storms, observers, and replication</a></div>
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 9</span><a href="ch9-storms.html">Storms, chaos engines, and replication</a></div>
         <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
-        <div class="chapter-nav-next"><span class="nav-label">Source</span><a href="https://github.com/fcecin/nim-cow">GitHub repository</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Reference</span><a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Operational guide</a></div>
       </nav>
       <div class="chapter-trail" aria-label="Jump to chapter">
         <a href="index.html" title="Introduction">Intro</a>
@@ -79,11 +151,11 @@
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <span class="trail-current" aria-current="page" title="Epilogue: Memory in the open">Epilogue</span>
       </div>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

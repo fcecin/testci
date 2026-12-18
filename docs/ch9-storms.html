@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Chapter 9: Storms, observers, and replication · nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <title>Chapter 9: Storms, chaos engines, and replication · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="prev" href="ch8-binary.html" />
     <link rel="next" href="epilogue.html" />
   </head>
@@ -19,6 +19,8 @@
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
       </nav>
@@ -26,22 +28,23 @@
       <div class="page-start">
       <div class="chapter-break" id="ch-9">
         <p class="chapter-num">Chapter 9</p>
-        <h1 class="chapter-title">Storms, observers, and replication</h1>
+        <h1 class="chapter-title">Storms, chaos engines, and replication</h1>
       </div>
 
       <div class="chapter-art">
-        <img src="assets/ch9-dusk.png" width="960" height="466" alt="Clara and Mateo by their fence beside their lit barn at twilight looking across a misty hollow toward a second lit barn on the far ridge under a crescent moon" />
+        <img src="assets/ch9-storm.png" width="1080" height="609" alt="Night storm inside the barn test laboratory: Mateo in oilskins pulling a sparking knife switch, a five-armed riveted chaos engine shaking loose floorboards and skidding a milk pail, Clara steadying a drum chart recorder beneath a safe in a bell jar and six eggs, forked lightning over the twin ridge barn, and the augmented cow standing calm on her hoverboard in the doorway" />
       </div>
 
       <p>
-        Before storm season arrives, Clara and Mateo test a power cut on purpose, attach a write counter that
-        cannot break a barn update, and mirror the ledger to Sofia's farm on the next ridge.
+        The first two power cuts were Mateo's doing, because Clara had scheduled them. The third came with the
+        thunder. By the time Sofia called from the far ridge, the five-headed machine in the corner had shaken the
+        milk pail halfway across the floor.
       </p>
 
       <h2 id="simulating-crashes-and-bit-rot">Simulating crashes and bit-rot</h2>
 
       <p>
-        Every <code>Volume</code> ships with two deterministic fault-injection helpers for tests:
+        Every <code>Volume</code> ships with two deterministic fault-injection helpers for your own test suites:
       </p>
 
       <ul>
@@ -88,6 +91,54 @@ withVolume(vol, "rehearsal", deleteData = true):
 after crash: eggs=true milk=false
 bit-rot caught: true</code></pre>
 
+      <h2 id="fsync-poisoning-and-chaos-lab">Failed fsyncs and the chaos lab</h2>
+
+      <p>
+        Real storage fails in subtler ways than a clean torn tail. On Linux, once an <code>fsync</code> call
+        fails with <code>EIO</code>, the kernel may mark the dirty pages clean and evict them, so a second blind
+        <code>fsync</code> retry can falsely return success while data was silently lost. Both
+        <code>Volume</code> WAL writers and <code>SegmentStore</code> segment writers defend against this by
+        immediately <strong>poisoning</strong> the affected writer and closing its descriptor after a failed
+        <code>osSync</code>. Blind retries fail loudly with <code>cowIo</code>; once the underlying disk issue is
+        resolved, heal a poisoned <code>Volume</code> live with <code>vol.save()</code> (writing a fresh
+        <code>snapshot.cow</code> and resetting <code>wal.cow</code>) or reopen cleanly.
+      </p>
+
+      <p>
+        In hostile directories where external processes might replace or unlink files beneath <code>.lock</code>,
+        pass <code>verifyExternalChanges = true</code> to <code>openVolume</code> or <code>openSegmentStore</code>
+        to enable live per-operation file identity checks. For the full failure-mode matrix and recovery runbook,
+        see <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a>.
+      </p>
+
+      <p>
+        Inside the repository itself, the test and fuzzing lab breaks the engine continuously before any release:
+      </p>
+
+      <ul>
+        <li>
+          <strong>Compile-time syscall fault injection &amp; crash-model (<code>-d:cowFaultHooks</code>):</strong>
+          reorders POSIX file and directory operations across power cuts and verifies exact durability invariants
+          (<code>tests/test_cow_crash_model.nim</code>).
+        </li>
+        <li>
+          <strong>Deterministic VOPR power-loss oracle (<code>tests/test_cow_vopr.nim</code>):</strong> drives
+          seeded randomized operations through an inode-accurate virtual disk with torn partial writes,
+          <code>fsyncgate</code> eviction, and chained multi-generation power cuts across <code>Volume</code>,
+          <code>Collection</code>, <code>SegmentStore</code>, <code>ZoneMap</code>, and replication.
+        </li>
+        <li>
+          <strong>Real OS <code>SIGKILL</code> &amp; concurrency fuzzing:</strong> kills live writer processes
+          mid-flight (<code>tests/test_cow_sigkill.nim</code>) and hammers two-tier locking and group commit under
+          injected disk jitter in RAM (<code>tests/test_cow_fuzz_mt.nim</code>).
+        </li>
+        <li>
+          <strong>Five coverage-guided LLVM <code>libFuzzer</code> targets (<code>tools/fuzz/</code>):</strong>
+          pound the WAL/snapshot/replication, segment, codec, zone-map, and key-encoder/B-tree parsers under
+          AddressSanitizer, LeakSanitizer, and UndefinedBehaviorSanitizer.
+        </li>
+      </ul>
+
       <h2 id="composing-and-toggling-hooks-live">Composing and toggling hooks live</h2>
 
       <p>
@@ -106,27 +157,12 @@ bit-rot caught: true</code></pre>
       </p>
 
       <p>
-        Adding a slot returns a <code>HookId</code> (<code>counterId</code>). While <code>./mux_barn</code> stays
-        open, <code>mux.setEnabled(counterId, false)</code> pauses the observer,
-        <code>mux.setEnabled(counterId, true)</code> resumes it, and <code>mux.detach(counterId).get()</code>
-        removes it permanently (each returns a <code>bool</code> reporting whether the slot existed, discarded
-        below).
-      </p>
-
-      <p>
-        Because callbacks can run concurrently from any thread writing to the volume, the program imports
-        <code>std/atomics</code> and wraps a non-raising <code>{.nimcall, gcsafe, raises: [].}</code> procedure
-        taking a user <code>ctx: pointer</code> and a <code>VolumeWriteEvent</code> (returning <code>ok()</code>)
-        inside <code>VolumeHooks(ctx: addr writes, onWrite: countWrite)</code>. Inside <code>countWrite</code>,
-        <code>fetchAdd(1, moRelaxed)</code> increments the <code>Atomic[int]</code> counter without data races,
-        and <code>writes.load(moAcquire)</code> reads the final total after closing. As in Chapter 2,
-        <code>walCompactor</code> takes an <code>onError</code> callback (<code>onCompactError</code>) so
-        compaction failures are reported explicitly.
-      </p>
-
-      <p>
-        Passing <code>mux.toHooks()</code> adapts the live <code>VolumeMux</code> into the <code>hooks</code>
-        argument of <code>withVolume</code>.
+        Because callbacks can run concurrently from any thread writing to the volume, callbacks must be
+        <code>{.nimcall, gcsafe, raises: [].}</code> and use atomics or locks for shared state. In the compact
+        scoped example below, <code>writes</code> outlives the <code>withVolume</code> block; whenever a
+        <code>Volume</code> or <code>VolumeMux</code> outlives the current stack frame, allocate your hook
+        <code>ctx</code> on the C heap (<code>malloc</code>/<code>free</code>) and clean it up in
+        <code>onDestroy</code> so it can never dangle.
       </p>
 
       <pre><code>import std/atomics
@@ -163,7 +199,7 @@ let counterId = mux.add(
   critical = false,
 ).get()
 
-withVolume(vol, "mux_barn", hooks = mux.toHooks()):
+withVolume(vol, "mux_barn", hooks = mux.toHooks(), deleteData = true):
   vol["eggs"] = "6"
   discard mux.setEnabled(counterId, false)
   vol["milk"] = "2"
@@ -181,37 +217,20 @@ echo "writes observed: ", writes.load(moAcquire)</code></pre>
 
       <pre class="output"><code>writes observed: 2</code></pre>
 
-      <p>
-        Only <code>"eggs"</code> (before pausing) and <code>"honey"</code> (after resuming, before detaching)
-        incremented <code>writes</code>.
-      </p>
-
-      <h2 id="replicating-to-a-sister-farm">Replicating to a sister farm</h2>
+      <h2 id="replicating-to-a-sister-farm">Replicating across the ridge</h2>
 
       <p>
         Every synced frame in <code>wal.cow</code> carries a strictly increasing sequence number, so single-leader
-        log shipping from Clara's primary volume to Sofia's standby follower volume on the next ridge takes two
-        calls.
-      </p>
-
-      <p>
-        <code>clara.exportFramesEx(sinceSeq = ...)</code> exports raw checksummed frames after the last sequence
-        Sofia saw (starting from <code>0'u64</code> for the first frame and returning both <code>bytes</code> and
-        <code>lastSeq</code>), and <code>sofia.applyFrames(batch.bytes)</code> verifies and applies those frames
-        in order (returning the count of applied frames, discarded below).
+        log shipping from Clara's primary volume to Sofia's standby follower volume on the far ridge takes two
+        calls: <code>clara.exportFramesEx(sinceSeq = ...)</code> exports raw checksummed frames after the last
+        sequence Sofia saw, and <code>sofia.applyFrames(batch.bytes)</code> verifies and applies them in order.
       </p>
 
       <p>
         If Clara compacts her WAL while Sofia is offline, the old WAL frames Sofia missed are gone. The next
         <code>exportFramesEx</code> returns <code>cowSeqGap</code> instead of silently skipping data, telling
         your transport layer to ship one full snapshot via <code>exportSnapshot()</code> and
-        <code>applySnapshot(snap)</code> (returning the installed sequence number) so Sofia catches right back up
-        cleanly.
-      </p>
-
-      <p>
-        The example below opens two in-memory volumes side by side, <code>clara</code> and <code>sofia</code>,
-        to walk through normal frame streaming followed by compaction and snapshot catch-up in one file.
+        <code>applySnapshot(snap)</code> so Sofia catches right back up cleanly.
       </p>
 
       <pre><code>import cow
@@ -219,6 +238,7 @@ echo "writes observed: ", writes.load(moAcquire)</code></pre>
 withVolume(clara):
   withVolume(sofia):
     clara["eggs"] = "6"
+    clara["milk:order:2094"] = "two quarts daily"
     clara.sync()
 
     let batch = clara.exportFramesEx(sinceSeq = 0'u64).get()
@@ -233,7 +253,8 @@ withVolume(clara):
     if gap.isErr and gap.error.kind == cowSeqGap:
       let snap = clara.exportSnapshot().get()
       discard sofia.applySnapshot(snap).get()
-      echo "sofia after snapshot catch-up: ", sofia["eggs"]</code></pre>
+      echo "sofia after snapshot catch-up: ", sofia["eggs"]
+      echo "standing order: ", sofia["milk:order:2094"]</code></pre>
 
       <p>
         Save the program as <code>sister_farm.nim</code> and run <code>nim c -r sister_farm.nim</code>. The
@@ -241,7 +262,8 @@ withVolume(clara):
       </p>
 
       <pre class="output"><code>sofia after frame sync: 6
-sofia after snapshot catch-up: 12</code></pre>
+sofia after snapshot catch-up: 12
+standing order: two quarts daily</code></pre>
 
       <figure class="tv" id="repl-tv" aria-label="Animated diagram of WAL frame replication and snapshot catch-up between two volumes">
         <div class="story-bars" id="repl-bars">
@@ -264,14 +286,11 @@ sofia after snapshot catch-up: 12</code></pre>
 
       <p>
         Because every WAL frame is numbered sequentially, the same <code>applyFrames</code> call that replicates
-        across farms also lets you rewind past an accidental write or delete.
-      </p>
-
-      <p>
-        Reading <code>live.stats().durableFrameSeq</code> records the exact frame sequence right before a risky
-        operation. Passing <code>stopAtSeq = safeSeq</code> to <code>recovered.applyFrames(...)</code> replays the
-        exported WAL frames into a fresh volume (<code>recovered</code>) only through <code>safeSeq</code>,
-        stopping before the later mistake ever happened.
+        across the ridge also lets you rewind past an accidental write or delete. Reading
+        <code>live.stats().durableFrameSeq</code> records the exact frame sequence right before a risky
+        operation; passing <code>stopAtSeq = safeSeq</code> to <code>recovered.applyFrames(...)</code> replays the
+        exported WAL frames into a fresh volume only through <code>safeSeq</code>, stopping before the later
+        mistake ever happened.
       </p>
 
       <pre><code>import cow
@@ -303,6 +322,10 @@ withVolume(live):
       <pre class="output"><code>live eggs after mistake: false
 rewound eggs: 6
 rewound milk: 2</code></pre>
+
+      <p>
+        By morning the two ledgers agreed on every word. The cow disagreed with one.
+      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
@@ -317,11 +340,11 @@ rewound milk: 2</code></pre>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <span class="trail-current" aria-current="page" title="Chapter 9: Storms, observers, and replication">9</span>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <span class="trail-current" aria-current="page" title="Chapter 9: Storms, chaos engines, and replication">9</span>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

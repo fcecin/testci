@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Chapter 2: Automatic syncing and compaction · nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="prev" href="ch1-getting-started.html" />
     <link rel="next" href="ch3-scans.html" />
   </head>
@@ -18,6 +18,8 @@
         </div>
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
@@ -33,9 +35,10 @@
         <img src="assets/ch2-harvest.png" width="960" height="523" alt="Mateo and Clara loading harvest baskets of apples and pears onto a wooden farm handcart under an apple tree" />
       </div>
 
-<p>
-        On a busy harvest morning, Clara and Mateo record baskets from ten different parts of the program.
-        Calling <code>vol.sync()</code> by hand after every update scatters disk decisions all over your code.
+      <p>
+        Mateo had just tied down the fourth basket when Clara came out with a fifth. It was honey, and it had to
+        travel level. Calling <code>vol.sync()</code> by hand after every update scatters disk decisions all over
+        your code; this chapter hands the remembering to the volume.
       </p>
 
       <p>
@@ -59,41 +62,34 @@
       <h2 id="policies-at-open-time">Policies at open time</h2>
 
       <p>
-        Without hooks (and with the default <code>syncOnWrite = false</code>), a volume uses the manual flush
-        policy (<code>manualFlush()</code>): nothing syncs automatically until you call <code>vol.sync()</code>.
-        If you want every individual write to write and sync <code>wal.cow</code> <em>before</em> updating RAM
-        (so a disk-full error never leaves an unpersisted value in memory), pass <code>syncOnWrite = true</code>
-        directly to <code>withVolume</code> or <code>openVolume</code>.
+        Without hooks, a volume uses the default manual flush policy (<code>manualFlush()</code>): nothing syncs
+        automatically until you call <code>vol.sync()</code>. To avoid sprinkling <code>vol.sync()</code> and
+        <code>vol.compact()</code> across your program, configure durability and compaction rules once when
+        opening the volume using the <code>hooks</code> argument.
       </p>
 
       <p>
-        To avoid sprinkling <code>vol.sync()</code> and <code>vol.compact()</code> across your program, configure
-        durability and compaction rules once when opening the volume using the <code>hooks</code> argument.
-      </p>
-
-      <p>
-        <code>nim-cow</code> includes three automatic hook policies for volumes:
+        <code>nim-cow</code> includes three everyday automatic hook policies for volumes:
       </p>
 
       <ul>
         <li>
-          <code>writeThrough()</code> runs after each write updates RAM and immediately syncs <code>wal.cow</code>
-          before returning, without manual <code>vol.sync()</code> calls (and can be toggled live inside a
-          <code>VolumeMux</code>; prefer <code>syncOnWrite = true</code> when strict WAL-before-RAM ordering is
-          required).
+          <code>writeThrough()</code> runs after each write and immediately syncs <code>wal.cow</code> before
+          returning, without manual <code>vol.sync()</code> calls.
         </li>
         <li>
           <code>coalescedFlush(maxOps = 4)</code> buffers writes in RAM at memory speed, automatically syncs one
-          combined frame every 4 writes (or when a byte threshold is reached), and flushes any remaining writes
-          when the <code>withVolume</code> block closes.
+          combined frame every 4 writes (or when a byte threshold is reached), and drains any trailing writes when
+          the <code>withVolume</code> block closes cleanly.
         </li>
         <li>
-          <code>walCompactor(maxWalBytes = 64 * 1024, onError = ...)</code> watches the size of
-          <code>wal.cow</code> after each sync and automatically writes a fresh <code>snapshot.cow</code> whenever
-          the log outgrows its budget. Because compaction runs from an observer callback, supply an
-          <code>onError</code> handler in real services (a <code>{.nimcall, gcsafe, raises: [].}</code> procedure
-          receiving <code>ctx</code>, <code>vol</code>, and <code>err</code>) so disk errors during compaction are
-          never ignored.
+          <code>walCompactor(maxWalBytes = 64 * 1024, ratio = 2, onError = ...)</code> watches the size of
+          <code>wal.cow</code> after each sync and automatically writes a fresh <code>snapshot.cow</code> once
+          <code>wal.cow</code> reaches <code>max(maxWalBytes, liveBytes * ratio)</code> (pass
+          <code>ratio = 0</code> when you want a strict byte cap regardless of live data size). Because compaction
+          runs from an observer callback, supply an <code>onError</code> handler in real services (a
+          <code>{.nimcall, gcsafe, raises: [].}</code> procedure receiving <code>ctx</code>, <code>vol</code>, and
+          <code>err</code>) so disk errors during compaction are never ignored.
         </li>
       </ul>
 
@@ -101,9 +97,9 @@
         To combine multiple policies, pass them to <code>chainVolumeHooks</code>. The program below defines a
         small <code>onCompactError</code> callback (wrapping <code>stderr.writeLine</code> in <code>try</code>
         because hook callbacks cannot raise), opens a folder named <code>./harvest</code> with
-        <code>coalescedFlush(maxOps = 4)</code> and <code>walCompactor</code>, writes five baskets without calling
-        <code>vol.sync()</code> once, and reopens <code>./harvest</code> to check the total key count with
-        <code>vol.len</code>.
+        <code>coalescedFlush(maxOps = 4)</code> and <code>walCompactor</code>, writes five baskets plus the
+        morning egg count (<code>"log/1887-04-03/eggs"</code>) without calling <code>vol.sync()</code> once, and
+        reopens <code>./harvest</code> to check the total key count with <code>vol.len</code>.
       </p>
 
       <pre><code>import cow
@@ -121,15 +117,16 @@ let policies = chainVolumeHooks(
   walCompactor(maxWalBytes = 64 * 1024, onError = onCompactError),
 )
 
-withVolume(vol, "harvest", hooks = policies):
+withVolume(vol, "harvest", hooks = policies, deleteData = true):
   vol["basket:1"] = "apples"
   vol["basket:2"] = "pears"
   vol["basket:3"] = "eggs"
   vol["basket:4"] = "milk"
   vol["basket:5"] = "honey"
+  vol["log/1887-04-03/eggs"] = "6"
 
 withVolume(vol, "harvest"):
-  echo "baskets: ", vol.len
+  echo "entries: ", vol.len
   echo "basket:5 = ", vol["basket:5"]</code></pre>
 
       <p>
@@ -138,13 +135,13 @@ withVolume(vol, "harvest"):
         <code>nim c -r barn_auto.nim</code>. The program prints:
       </p>
 
-      <pre class="output"><code>baskets: 5
+      <pre class="output"><code>entries: 6
 basket:5 = honey</code></pre>
 
       <p>
-        Writes 1 through 4 tripped <code>maxOps = 4</code> and synced together in one WAL frame. Write 5
-        (<code>"honey"</code>) stayed in RAM until the first <code>withVolume</code> block closed, when
-        <code>coalescedFlush</code> drained the trailing write to disk before releasing the lock.
+        Writes 1 through 4 tripped <code>maxOps = 4</code> and synced together in one WAL frame. Writes 5 and 6
+        (the honey and the dated egg count) stayed in RAM until the first <code>withVolume</code> block closed,
+        when <code>coalescedFlush</code> drained the remaining writes to disk before releasing the lock.
       </p>
 
       <p>
@@ -193,7 +190,7 @@ basket:5 = honey</code></pre>
 
       <pre><code>import cow
 
-withVolume(vol, "crates"):
+withVolume(vol, "crates", deleteData = true):
   vol["barn:eggs"] = "12"
   vol["market:eggs"] = "0"
   vol.sync()
@@ -265,6 +262,13 @@ withVolume(vol, "bulk_data"):
       <pre class="output"><code>loaded keys: 5000
 wal bytes: 0
 key 5000: record-5000</code></pre>
+
+      <p>
+        None of these policies starts a background thread. They act only when the volume is in use, and the rest
+        of the time they lie still, like a good dog on a warm step. (See
+        <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a> for the full
+        durability profile matrix.)
+      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
@@ -279,11 +283,11 @@ key 5000: record-5000</code></pre>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, observers, and replication">9</a>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

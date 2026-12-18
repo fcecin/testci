@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Contents · nim-cow</title>
-    <link rel="stylesheet" href="assets/book.css?v=2fd026d6" />
+    <link rel="stylesheet" href="assets/book.css?v=b972d122" />
     <link rel="next" href="index.html" />
   </head>
   <body>
@@ -17,6 +17,8 @@
         </div>
         <div class="top-nav-right">
           <a href="index.html">Start reading</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
           <a href="https://github.com/fcecin/nim-cow">GitHub</a>
         </div>
@@ -57,7 +59,7 @@
       <section class="toc-part" id="toc-part-2" data-rail-label="Part II · Working at scale">
         <p class="part-num">Part II</p>
         <h2 class="toc-part-head">Working at scale</h2>
-        <p class="toc-part-desc">Zero-copy snapshots, handles, optimistic transactions, OS multi-threading, typed collections, secondary indexes, and cold archives bigger than RAM.</p>
+        <p class="toc-part-desc">Zero-copy snapshots, handles, optimistic transactions, strict WAL-before-RAM group commit, OS multi-threading, typed collections, secondary indexes, and cold archives bigger than RAM.</p>
         <ol class="toc-list">
             <li>
               <span class="toc-ch-num">4.</span><a class="toc-ch-link" href="ch4-snapshots.html">Snapshots, handles, and safe edits</a>
@@ -65,15 +67,15 @@
             </li>
             <li>
               <span class="toc-ch-num">5.</span><a class="toc-ch-link" href="ch5-threads.html">Multiple threads and shared memory</a>
-              <div class="toc-sections"><a href="ch5-threads.html#sharing-a-volume-across-os-threads">Sharing a volume across OS threads</a> · <a href="ch5-threads.html#ephemeral-shared-memory">Ephemeral shared memory</a></div>
+              <div class="toc-sections"><a href="ch5-threads.html#strict-durability-and-group-commit">Strict durability and group commit</a> · <a href="ch5-threads.html#sharing-a-volume-across-os-threads">Sharing a volume across OS threads</a> · <a href="ch5-threads.html#ephemeral-shared-memory">Ephemeral shared memory</a></div>
             </li>
             <li>
               <span class="toc-ch-num">6.</span><a class="toc-ch-link" href="ch6-indexes.html">Typed records and secondary indexes</a>
-              <div class="toc-sections"><a href="ch6-indexes.html#collections-and-composite-sort-keys">Collections and composite sort keys</a> · <a href="ch6-indexes.html#zigzag-intersection">ZigZag intersection</a> · <a href="ch6-indexes.html#range-queries-and-evolving-indexes">Range queries and evolving indexes</a> · <a href="ch6-indexes.html#newest-first-timelines-and-job-queues">Newest-first timelines and job queues</a></div>
+              <div class="toc-sections"><a href="ch6-indexes.html#collections-and-composite-sort-keys">Collections and composite sort keys</a> · <a href="ch6-indexes.html#zigzag-intersection">ZigZag intersection</a> · <a href="ch6-indexes.html#range-queries-and-evolving-indexes">Range queries, batches, and evolving indexes</a> · <a href="ch6-indexes.html#newest-first-timelines-and-job-queues">Newest-first timelines and job queues</a></div>
             </li>
             <li>
               <span class="toc-ch-num">7.</span><a class="toc-ch-link" href="ch7-archives.html">Cold archives bigger than RAM</a>
-              <div class="toc-sections"><a href="ch7-archives.html#skipping-unread-shelves-with-zone-maps">Skipping unread shelves with zone maps</a> · <a href="ch7-archives.html#sealing-scanning-after-restart-and-dropping-shelves">Sealing, scanning after restart, and dropping shelves</a> · <a href="ch7-archives.html#hot-index-in-ram-cold-archive-on-disk">Hot index in RAM, cold archive on disk</a> · <a href="ch7-archives.html#concurrent-cold-reads-across-os-threads">Concurrent cold reads across OS threads</a></div>
+              <div class="toc-sections"><a href="ch7-archives.html#skipping-unread-shelves-with-zone-maps">Skipping unread segments with zone maps</a> · <a href="ch7-archives.html#sealing-scanning-after-restart-and-dropping-shelves">Sealing, fast restarts, and dropping segments</a> · <a href="ch7-archives.html#hot-index-in-ram-cold-archive-on-disk">Hot index in RAM, cold archive on disk</a> · <a href="ch7-archives.html#concurrent-cold-reads-across-os-threads">Concurrent cold reads across OS threads</a></div>
             </li>
         </ol>
       </section>
@@ -81,15 +83,15 @@
       <section class="toc-part" id="toc-part-3" data-rail-label="Part III · Systems">
         <p class="part-num">Part III</p>
         <h2 class="toc-part-head">Systems and production</h2>
-        <p class="toc-part-desc">Binary zero-copy reads, quotas, object serialization, staged writes, non-raising error handling, fault rehearsals, live hooks, and replication.</p>
+        <p class="toc-part-desc">Binary zero-copy reads, quotas, object serialization, validated staged writes, non-raising error handling, fault rehearsals, chaos verification, live hooks, and replication.</p>
         <ol class="toc-list">
             <li>
               <span class="toc-ch-num">8.</span><a class="toc-ch-link" href="ch8-binary.html">Binary data, quotas, and strict errors</a>
               <div class="toc-sections"><a href="ch8-binary.html#binary-values-zero-copy-reads-and-memory-quotas">Binary values, zero-copy reads, and memory quotas</a> · <a href="ch8-binary.html#serializing-arbitrary-objects-directly">Serializing arbitrary objects directly</a> · <a href="ch8-binary.html#zero-copy-staged-writes">Zero-copy staged writes</a> · <a href="ch8-binary.html#explicit-result-error-handling">Explicit Result error handling</a></div>
             </li>
             <li>
-              <span class="toc-ch-num">9.</span><a class="toc-ch-link" href="ch9-storms.html">Storms, observers, and replication</a>
-              <div class="toc-sections"><a href="ch9-storms.html#simulating-crashes-and-bit-rot">Simulating crashes and bit-rot</a> · <a href="ch9-storms.html#composing-and-toggling-hooks-live">Composing and toggling hooks live</a> · <a href="ch9-storms.html#replicating-to-a-sister-farm">Replicating to a sister farm</a> · <a href="ch9-storms.html#point-in-time-recovery">Point-in-time recovery</a></div>
+              <span class="toc-ch-num">9.</span><a class="toc-ch-link" href="ch9-storms.html">Storms, chaos engines, and replication</a>
+              <div class="toc-sections"><a href="ch9-storms.html#simulating-crashes-and-bit-rot">Simulating crashes and bit-rot</a> · <a href="ch9-storms.html#fsync-poisoning-and-chaos-lab">Failed fsyncs and the chaos lab</a> · <a href="ch9-storms.html#composing-and-toggling-hooks-live">Composing and toggling hooks live</a> · <a href="ch9-storms.html#replicating-to-a-sister-farm">Replicating across the ridge</a> · <a href="ch9-storms.html#point-in-time-recovery">Point-in-time recovery</a></div>
             </li>
         </ol>
       </section>
@@ -100,7 +102,14 @@
           <li><a class="toc-ch-link" href="epilogue.html">Memory in the open</a></li>
         </ul>
       </section>
+
+      <section class="toc-part" id="toc-reference" data-rail-label="Reference">
+        <p class="part-num">Reference</p>
+        <ul class="toc-list">
+          <li><a class="toc-ch-link" href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Durability Policies, Locking &amp; Operational Runbook (POLICIES.md)</a></li>
+        </ul>
+      </section>
     </main>
-    <script src="assets/book.js?v=c5cf8128"></script>
+    <script src="assets/book.js?v=07fe6243"></script>
   </body>
 </html>

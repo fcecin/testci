@@ -3,17 +3,90 @@
 
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
 
-  function setBars(bars, activeIdx, durationMs) {
+  function setBars(bars, activeIdx, durationMs, paused = false) {
     bars.forEach((bar, i) => {
-      bar.classList.remove("done", "active");
+      bar.classList.remove("done", "active", "paused");
       void bar.offsetWidth;
       if (i < activeIdx) {
         bar.classList.add("done");
       } else if (i === activeIdx) {
-        bar.style.setProperty("--dur", durationMs + "ms");
-        bar.classList.add("active");
+        if (paused || durationMs <= 0) {
+          bar.classList.add("paused");
+        } else {
+          bar.style.setProperty("--dur", durationMs + "ms");
+          bar.classList.add("active");
+        }
       }
     });
+  }
+
+  function attachStepControls(root, bars, { count, getBeat, getPaused, setPaused, jumpTo }) {
+    const barsEl = root.querySelector(".story-bars");
+    if (!barsEl) return { syncPauseBtn() {} };
+    const head = document.createElement("div");
+    head.className = "story-head";
+    barsEl.parentNode.insertBefore(head, barsEl);
+    head.append(barsEl);
+
+    const ctrls = document.createElement("div");
+    ctrls.className = "tv-step-controls";
+    ctrls.setAttribute("role", "group");
+    ctrls.setAttribute("aria-label", "Diagram playback");
+
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "tv-step-btn";
+    prevBtn.title = "Previous step";
+    prevBtn.setAttribute("aria-label", "Previous step");
+    prevBtn.textContent = "‹";
+
+    const pauseBtn = document.createElement("button");
+    pauseBtn.type = "button";
+    pauseBtn.className = "tv-step-btn";
+    pauseBtn.setAttribute("aria-pressed", "false");
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "tv-step-btn";
+    nextBtn.title = "Next step";
+    nextBtn.setAttribute("aria-label", "Next step");
+    nextBtn.textContent = "›";
+
+    function syncPauseBtn() {
+      const p = getPaused();
+      pauseBtn.setAttribute("aria-pressed", String(p));
+      pauseBtn.title = p ? "Resume playback" : "Pause playback";
+      pauseBtn.setAttribute("aria-label", p ? "Resume playback" : "Pause playback");
+      pauseBtn.textContent = p ? "▶" : "❚❚";
+    }
+
+    prevBtn.addEventListener("click", () => {
+      setPaused(true);
+      syncPauseBtn();
+      jumpTo((getBeat() - 1 + count) % count);
+    });
+    nextBtn.addEventListener("click", () => {
+      setPaused(true);
+      syncPauseBtn();
+      jumpTo((getBeat() + 1) % count);
+    });
+    pauseBtn.addEventListener("click", () => {
+      setPaused(!getPaused());
+      syncPauseBtn();
+      jumpTo(getBeat());
+    });
+    bars.forEach((bar) =>
+      bar.addEventListener("click", () => {
+        setPaused(true);
+        syncPauseBtn();
+        jumpTo(Number(bar.dataset.beat));
+      }),
+    );
+
+    ctrls.append(prevBtn, pauseBtn, nextBtn);
+    head.append(ctrls);
+    syncPauseBtn();
+    return { syncPauseBtn };
   }
 
   function watchVisibility(el, onChange) {
@@ -45,6 +118,7 @@
     let subTimer = null;
     let visible = false;
     let crashing = false;
+    let paused = false;
 
     function el(tag, attrs = {}, text) {
       const node = document.createElementNS(NS, tag);
@@ -249,11 +323,11 @@
       }
 
       const dur = NORMAL_DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => playBeat((b + 1) % NORMAL_DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
@@ -263,7 +337,7 @@
       clearTimeout(subTimer);
       crashing = true;
       plugBtn.disabled = true;
-      bars.forEach((b) => b.classList.remove("done", "active"));
+      bars.forEach((b) => b.classList.remove("done", "active", "paused"));
 
       renderWal({
         open: false,
@@ -298,7 +372,15 @@
       }, 3400);
     });
 
-    bars.forEach((bar) => bar.addEventListener("click", () => playBeat(Number(bar.dataset.beat))));
+    attachStepControls(walRoot, bars, {
+      count: NORMAL_DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => playBeat(b),
+    });
     playBeat(0);
 
     watchVisibility(walRoot, (isVis) => {
@@ -447,21 +529,30 @@
       cap.innerHTML = captions[b];
     }
 
+    let paused = false;
     function play(b) {
       clearTimeout(timer);
       beat = b;
       renderPolicy(b);
       const dur = DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => play((b + 1) % DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
     toggle.addEventListener("change", () => play(beat));
-    bars.forEach((bar) => bar.addEventListener("click", () => play(Number(bar.dataset.beat))));
+    attachStepControls(polRoot, bars, {
+      count: DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => play(b),
+    });
     play(0);
     watchVisibility(polRoot, (isVis) => {
       visible = isVis;
@@ -559,6 +650,7 @@
       }
     }
 
+    let paused = false;
     function play(b) {
       clearTimeout(timer);
       beat = b;
@@ -568,11 +660,11 @@
       }
       renderCursor(b);
       const dur = DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => play((b + 1) % DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
@@ -581,7 +673,15 @@
       insBtn.disabled = true;
       renderCursor(beat);
     });
-    bars.forEach((bar) => bar.addEventListener("click", () => play(Number(bar.dataset.beat))));
+    attachStepControls(curRoot, bars, {
+      count: DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => play(b),
+    });
     play(0);
     watchVisibility(curRoot, (isVis) => {
       visible = isVis;
@@ -680,21 +780,30 @@
       }
     }
 
+    let paused = false;
     function play(b) {
       clearTimeout(timer);
       beat = b;
       renderZigZag(b);
       const dur = DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => play((b + 1) % DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
     toggle.addEventListener("change", () => play(beat));
-    bars.forEach((bar) => bar.addEventListener("click", () => play(Number(bar.dataset.beat))));
+    attachStepControls(zzRoot, bars, {
+      count: DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => play(b),
+    });
     play(0);
     watchVisibility(zzRoot, (isVis) => {
       visible = isVis;
@@ -716,6 +825,7 @@
     let subTimer = null;
     let visible = false;
     let cutting = false;
+    let paused = false;
 
     function renderRepl(scene) {
       while (svg.firstChild) svg.removeChild(svg.firstChild);
@@ -828,11 +938,11 @@
 
       renderRepl(scenes[b]);
       const dur = DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => play((b + 1) % DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
@@ -842,7 +952,7 @@
       clearTimeout(subTimer);
       cutting = true;
       cutBtn.disabled = true;
-      bars.forEach((bar) => bar.classList.remove("done", "active"));
+      bars.forEach((bar) => bar.classList.remove("done", "active", "paused"));
 
       renderRepl({
         claraSeq: "seq #2 · compacted",
@@ -882,7 +992,15 @@
       }, 3800);
     });
 
-    bars.forEach((bar) => bar.addEventListener("click", () => play(Number(bar.dataset.beat))));
+    attachStepControls(repRoot, bars, {
+      count: DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => play(b),
+    });
     play(0);
     watchVisibility(repRoot, (isVis) => {
       visible = isVis;
@@ -1034,21 +1152,30 @@
       }
     }
 
+    let paused = false;
     function play(b) {
       clearTimeout(timer);
       beat = b;
       renderBlockRef(b);
       const dur = DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => play((b + 1) % DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
     toggle.addEventListener("change", () => play(beat));
-    bars.forEach((bar) => bar.addEventListener("click", () => play(Number(bar.dataset.beat))));
+    attachStepControls(brRoot, bars, {
+      count: DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => play(b),
+    });
     play(0);
     watchVisibility(brRoot, (isVis) => {
       visible = isVis;
@@ -1195,21 +1322,30 @@
       cap.innerHTML = caps[b];
     }
 
+    let paused = false;
     function play(b) {
       clearTimeout(timer);
       beat = b;
       renderThreads(b);
       const dur = DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => play((b + 1) % DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
     toggle.addEventListener("change", () => play(beat));
-    bars.forEach((bar) => bar.addEventListener("click", () => play(Number(bar.dataset.beat))));
+    attachStepControls(thRoot, bars, {
+      count: DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => play(b),
+    });
     play(0);
     watchVisibility(thRoot, (isVis) => {
       visible = isVis;
@@ -1324,21 +1460,30 @@
       cap.innerHTML = caps[b];
     }
 
+    let paused = false;
     function play(b) {
       clearTimeout(timer);
       beat = b;
       renderZoneMap(b);
       const dur = DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => play((b + 1) % DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
     toggle.addEventListener("change", () => play(beat));
-    bars.forEach((bar) => bar.addEventListener("click", () => play(Number(bar.dataset.beat))));
+    attachStepControls(zmRoot, bars, {
+      count: DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => play(b),
+    });
     play(0);
     watchVisibility(zmRoot, (isVis) => {
       visible = isVis;
@@ -1390,11 +1535,11 @@
             "stroke-width": 1.3,
           }),
           svgEl("text", { x: 30, y: 76, class: "svg-mono", "font-size": 10, fill: promoted ? "#216e49" : bad && b === 1 ? "#a63228" : "#8f5600" }, bad ? "handle: bad (BlockRef)" : "handle: good (BlockRef)"),
-          svgEl("text", { x: 30, y: 98, class: "svg-mono", "font-size": 11.5, "font-weight": 600, fill: "#1a1a1a" }, bad ? '"corrupt-payload"' : '"crate: apples=24"'),
+          svgEl("text", { x: 30, y: 98, class: "svg-mono", "font-size": 11.5, "font-weight": 600, fill: "#1a1a1a" }, bad ? '"milk: 400C"' : '"milk: 4C"'),
           svgEl(
             "text",
             { x: 30, y: 114, class: "svg-mono", "font-size": 9, fill: "#8c8c84" },
-            b === 0 ? "allocated in C memory" : b === 1 ? (bad ? "validation failed ✗" : "validation passed ✓") : "owned by key (0 bytes copied)",
+            b === 0 ? "allocated in C memory" : b === 1 ? (bad ? "readView check failed ✗" : "readView check passed ✓") : "owned by key (0 bytes copied)",
           ),
         );
       }
@@ -1428,35 +1573,44 @@
 
       const caps = bad
         ? [
-            '<code>vol.alloc("corrupt-payload")</code> writes incoming bytes into a private C-memory scratch slot.',
-            "Validation rejects the payload before any key or reader ever sees it.",
+            '<code>vol.alloc("milk: 400C")</code> writes incoming bytes into a private C-memory scratch slot.',
+            "<code>readView</code> inspects the bytes in place and rejects the impossible reading before any reader sees it.",
             "<code>vol.release(bad)</code> frees the scratch slot immediately.",
             "The live map still has <code>0</code> keys and <code>wal.cow</code> was never touched.",
           ]
         : [
-            '<code>vol.alloc("crate: apples=24")</code> allocates a scratch block directly in C memory with zero WAL writes.',
-            "Your code inspects and validates the payload while the live map stays untouched.",
+            '<code>vol.alloc("milk: 4C")</code> allocates a scratch block directly in C memory with zero WAL writes.',
+            "<code>readView</code> inspects and validates the bytes in place while the live map stays untouched.",
             '<code>vol.link(good, "delivery:1")</code> promotes the block into the live map with zero byte copy.',
             '<code>delivery:1</code> is now visible to readers, the scratch pin is released, and the WAL entry is queued.',
           ];
       cap.innerHTML = caps[b];
     }
 
+    let paused = false;
     function play(b) {
       clearTimeout(timer);
       beat = b;
       renderStaging(b);
       const dur = DURATIONS[b];
-      if (!reducedMotion && visible) {
-        setBars(bars, b, dur);
+      if (!reducedMotion && visible && !paused) {
+        setBars(bars, b, dur, false);
         timer = setTimeout(() => play((b + 1) % DURATIONS.length), dur);
       } else {
-        setBars(bars, b, 0);
+        setBars(bars, b, 0, true);
       }
     }
 
     toggle.addEventListener("change", () => play(beat));
-    bars.forEach((bar) => bar.addEventListener("click", () => play(Number(bar.dataset.beat))));
+    attachStepControls(stRoot, bars, {
+      count: DURATIONS.length,
+      getBeat: () => beat,
+      getPaused: () => paused,
+      setPaused: (v) => {
+        paused = v;
+      },
+      jumpTo: (b) => play(b),
+    });
     play(0);
     watchVisibility(stRoot, (isVis) => {
       visible = isVis;
@@ -1497,6 +1651,36 @@
   const headings = isContents ? [] : [...scope.querySelectorAll("h2[id], h3[id]")];
   const isIntro = !isContents && !pageStart;
   const isEpilogue = Boolean(document.getElementById("epilogue"));
+
+  // Quiet copy button on code blocks (excluding terminal output blocks)
+  for (const pre of main.querySelectorAll("pre:not(.output)")) {
+    const code = pre.querySelector("code");
+    if (!code) continue;
+    const wrap = document.createElement("div");
+    wrap.className = "code-wrap";
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.append(pre);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copy-btn";
+    btn.textContent = "Copy";
+    btn.setAttribute("aria-label", "Copy code");
+    btn.addEventListener("click", () => {
+      const text = code.textContent || "";
+      const done = () => {
+        btn.textContent = "Copied";
+        btn.classList.add("is-copied");
+        setTimeout(() => {
+          btn.textContent = "Copy";
+          btn.classList.remove("is-copied");
+        }, 1400);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => {});
+      }
+    });
+    wrap.append(btn);
+  }
 
   // Quiet hover section anchors on every chapter section & subsection
   for (const h of headings) {
