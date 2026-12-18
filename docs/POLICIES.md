@@ -31,7 +31,7 @@ discard segMux.add(
 ).get()
 
 let archive = openSegmentStore(dir = "data/archive", hooks = segMux.toHooks()).get()
-# Rotate ascending segIds, sealing each closed segment so startup stays O(active segment).
+# Rotate ascending segIds, sealing each closed segment so startup stays O(active segment + .idx sidecars).
 # On rotation: archive.sealIndex(prevSegId, emptyOrIndexBytes).get()
 archive.closeChecked().get() # Non-discardable: surfaces any final syncSegment error
 ```
@@ -42,9 +42,9 @@ archive.closeChecked().get() # Non-discardable: surfaces any final syncSegment e
 | **`retentionBudget(maxBytes, syncDir = false)`** | Process-crash (`SIGKILL`) atomic via `.drop` markers; pass **`syncDir = true`** for strict power-cut directory ordering on sealed drops. | **Soft post-append budget:** drops only segments with `id < ev.segId`, so transient disk usage can reach `maxBytes + activeSegmentSize`. `totalBytes()` tracks `.dat` + `.idx` (excluding `.meta` and `.lock`). |
 
 > **Operational checklist:**
-> - **Seal rotated cold segments (`sealIndex`) for fast restarts:** `openSegmentStore()` linearly CRC-verifies every unsealed `.dat` file to repair torn tails. Sealing rotated segments (even with empty index bytes) keeps startup `O(active segment)`.
+> - **Seal rotated cold segments (`sealSegment` / `sealIndex`) for fast restarts:** `openSegmentStore()` linearly CRC-verifies every unsealed `.dat` file to repair torn tails, and verifies `.idx` sidecar CRCs plus `.dat` incarnation/size bindings on open. Sealing rotated segments (even with empty index bytes via `sealSegment`) keeps startup `O(active segment + total .idx bytes)` instead of rescanning cold `.dat` history.
 > - **Pair WAL durability with compaction:** use **either** `walCompactor(..., onError = ...)` **or** `openVolume(autoCompactWalBytes = ...)` (not both). Always supply `onError` to `walCompactor` because `onFlush` returns `void`. Default `ratio = 2` triggers at `max(maxWalBytes, liveBytes * ratio)` (`ratio = 0` enforces a strict byte cap).
-> - **Use `closeChecked().get()` on graceful shutdown:** void `close()` is intended for `defer:` cleanup on early error exits and discards close errors; `closeChecked()` surfaces final flush/sync/close errors explicitly.
+> - **Use `closeChecked().get()` on graceful shutdown:** void `close()` is intended for `defer:` cleanup on early error exits and discards close errors; `closeChecked()` surfaces final flush/sync/close errors explicitly (pass `closeChecked(flushFirst = true).get()` under `manualFlush()` if you want unsynced pending writes flushed before closing).
 
 ---
 
@@ -63,7 +63,7 @@ archive.closeChecked().get() # Non-discardable: surfaces any final syncSegment e
 
 - **Single-process exclusive ownership:** `<dir>/.lock` permits one active writable handle per directory. Handles opened with `readOnly = true` take a shared lock on an existing `.lock` (they never create it), so several readers can share a directory, but never with a writer (`cowAlreadyLocked`).
 - **In-RAM hot dataset:** `Volume` holds live keys and blocks in memory. `save()` and `openVolume()` stream through a 64 KiB buffer (avoiding whole-file multi-copy RAM spikes), while the live dataset itself still fits in RAM. Keep `Volume` sized to working state and place large historical payloads in `SegmentStore`.
-- **Memory & key quotas (`maxBytes`, `maxKeys`) & OS OOM:** `maxBytes` strictly caps `BlockArena` payload bytes (`CowStats.liveBytes`); `maxKeys` strictly caps total live keys (`CowStats.liveKeys`, including 0-byte values and `Collection[T]` secondary-index entries, enforced across writes, batches, `applySnapshot`, and reopen). Neither caps buffered `pendingOpBuf` before flush. If libc allocation returns `NULL` under OS/cgroup OOM, `nim-cow` raises `OutOfMemDefect` cleanly.
+- **Memory & key quotas (`maxBytes`, `maxKeys`) & OS OOM:** `maxBytes` strictly caps `BlockArena` payload bytes (`CowStats.liveBytes`); `maxKeys` strictly caps total live keys (`CowStats.liveKeys`, including 0-byte values and `Collection[T]` secondary-index entries, enforced across writes, batches, `applySnapshot`, and reopen). Neither caps buffered `pendingOpBuf` before flush. Arena value-block allocations return `cowFull` cleanly on libc OOM (batch commits pre-allocate blocks before WAL write or RAM mutation so a failed batch leaves zero partial changes); internal B-tree/state libc allocations raise `OutOfMemDefect` on OS/cgroup OOM.
 - **Single-leader replication:** `exportFramesEx` / `applyFrames` / `exportSnapshot` / `applySnapshot` provide single-leader log shipping to standby followers, not distributed consensus or automatic failover.
 - **Transaction scope:** `VolumeTx` / `transact` / `withTx` validate point reads (`exists`, `readBytes`, `readString`, `readVal`) on raw `Volume` keys; range-scan predicate serializability and `Collection[T]` multi-record transactions are not provided.
 
@@ -86,7 +86,7 @@ archive.closeChecked().get() # Non-discardable: surfaces any final syncSegment e
    - `Volume`, `SegmentStore`, `VolumeMux`, and `SegmentMux` are libc-backed off-GC handles safe to clone and share across OS threads even without `-d:useMalloc`.
    - `Collection[T]`, `VolumeCursor`, and `VolumeTx` are thread-local Nim `ref` objects: open one `Collection[T]` per worker thread on the shared `Volume`, and close/abort cursors and transactions on the thread that created them.
 5. **Schema evolution in `cow/codec`:**
-   - Plain `object` values serialize with self-describing length-prefixed named fields (`[0xC0, 0x01, fieldCount]` + `[nameLen][name][byteLen][val]`). Adding fields with valid zero defaults, removing fields, and reordering fields decode cleanly without migrations; missing fields whose type lacks a valid zero default (`range[1..10]`, holey enums without `0`) fail cleanly with `cowCodec`. Changing a field's type or renaming a field still requires a custom versioned codec or namespace migration.
+   - Plain `object` values serialize with self-describing length-prefixed named fields (`[0xC0, 0x01, fieldCount]` + `[nameLen][name][wireTag][byteLen][val]`). Adding fields with valid zero defaults, removing fields, reordering fields, and Nim style-only renames (`user_id` ↔ `userId`) decode cleanly without migrations; missing fields whose type lacks a valid zero default (`range[1..10]`, holey enums without `0`) and mismatched wire tags (`int64` ↔ `uint64`/`float64`/`enum`) fail cleanly with `cowCodec`. Changing a field's type or doing a semantic rename still requires a custom versioned codec or namespace migration.
 
 ### Failure-Mode Matrix
 

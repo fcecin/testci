@@ -105,9 +105,12 @@ else:
 
       <p>
         Plain fixed-size Nim objects with no heap strings or sequences (such as
-        <code>Tally</code> below) can be stored as raw object bytes with zero serialization overhead via
+        <code>Tally</code> below) can be stored as raw host-native POD bytes with zero serialization overhead via
         <code>vol.putVal</code> and read back with <code>readVal[Tally](vol, 1'u64)</code> (written in call syntax
-        because of Nim's generic type parameter).
+        because of Nim's generic type parameter). <code>putVal</code> and <code>readVal</code> reject pointers,
+        <code>cstring</code>, and OS handles at compile time, and store raw host-ABI memory; use
+        <code>cowEncode</code> / <code>putEncoded</code> below whenever records must be portable across
+        architectures or evolve over time.
       </p>
 
       <p>

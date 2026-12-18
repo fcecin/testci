@@ -72,7 +72,8 @@
           <strong>Cold archives bigger than RAM (<code>SegmentStore</code>, <code>cow/segments</code>, <code>cow/zonemap</code>):</strong>
           append-only CRC32-framed <code>.dat</code> segments with symmetric two-tier locking, unlocked concurrent
           <code>pread()</code> over a bounded refcounted read-FD LRU, sealed <code>.idx</code> sidecars keeping
-          startup <code>O(active segment)</code> (<code>sealIndex</code> / <code>readIndex</code> /
+          startup <code>O(active segment + .idx sidecars)</code> (<code>sealIndex</code> /
+          <code>sealSegment</code> / <code>readIndex</code> /
           <code>preadIndexBody</code>), crash-atomic <code>dropSegment()</code> with Windows NTFS tombstone
           handling, atomic <code>meta_*.meta</code> manifests, and min/max + Bloom <code>SegmentZoneMap</code>
           pruning.

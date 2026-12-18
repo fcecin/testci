@@ -39,7 +39,7 @@ Read the **[Guide (`docs/index.html`)](https://fcecin.github.io/nim-cow/)** or t
   - On-disk format v1 (`CowVersion = "0.1.0"`): every `CWAL` frame and `CSNP` snapshot header carries `flags` and a random non-zero `lineageId` (one database history) under its header CRC. A reader checks the magic and the header CRC before the version, so a file or frame from a newer format gives `cowUnsupportedFormat` and is never truncated as a torn tail (the same rule holds for `CSEG`, `CIDX`, `CMET` and `CZM1`). A snapshot and a WAL from different histories refuse to open (`cowCorrupt`), and `applyFrames` returns `cowSeqGap` for frames of another history.
 - **Typed collections, self-describing binary codec & cold archives:**
   - `cow/keyenc`: order-preserving binary tuple encoding (`bool`, `int8..int64`, `uint8..uint64`, canonical `float32`/`float64`, ascending/descending strings and numbers).
-  - `cow/codec`: zero-dependency portable little-endian codec using self-describing `[u16 nameLen][name][u8 CowWireTag][u32 valLen][value]` fields for `object` types (trading modest per-field name/tag/length byte overhead for automatic schema evolution: adding defaultable fields, removing fields, reordering fields, or a Nim style-only rename such as `user_id` to `userId` decodes cleanly without rewriting existing data; a field whose stored `CowWireTag` differs from the target type, such as `int64` to `uint64`, `float64` or an `enum`, returns `cowCodec` instead of garbage; pass custom encoders to `openCollection` or `putVal` for dense fixed-layout records). Includes `cowInspectObject` (name, tag and raw bytes per field) for schema-free offline field inspection, strict scalar/float range checks, holey enum checks, depth limits, and symmetric encode/decode byte budgets.
+  - `cow/codec`: zero-dependency portable little-endian codec using self-describing `[u16 nameLen][name][u8 CowWireTag][u32 valLen][value]` fields for `object` types (trading modest per-field name/tag/length byte overhead for automatic schema evolution: adding defaultable fields, removing fields, reordering fields, or a Nim style-only rename such as `user_id` to `userId` decodes cleanly without rewriting existing data; a field whose stored `CowWireTag` differs from the target type, such as `int64` to `uint64`, `float64` or an `enum`, returns `cowCodec` instead of garbage; pass custom encoders to `openCollection` for dense fixed-layout records, or use host-native POD `putVal`/`readVal` for raw fixed-ABI structs). Includes `cowInspectObject` (name, tag and raw bytes per field) for schema-free offline field inspection, strict scalar/float range checks, holey enum checks, depth limits, and symmetric encode/decode byte budgets.
   - `cow/index`: atomic secondary-indexed `Collection[T]` with per-namespace write serialization, atomic `putBatch`/`delBatch`, atomic read-modify-write `update` and conditional `putIfAbsent` / `putIfVersion`, `clear` / `dropCollection`, versioned index catalog (`IndexDef.version`) with ABA-free per-handle prefix caching, crash-atomic shadow-generation `rebuildIndex` / `autoSyncIndexes`, `verifyCollection` integrity checking, O(min * log max) ZigZag `intersect`, zero-decode `countExact` / `countPrefix` / `countRange`, snapshot-pinned `*At` queries, `afterPk` keyset pagination, and typed `CollectionCursor` / `CollectionIndexCursor` cursors.
   - `cow/segments` + `cow/zonemap`: append-only `CREC` header-CRC + payload-CRC32 cold segments with single-syscall unlocked concurrent `pread()` via a configurable refcounted read-FD LRU (`maxOpenReadFds`, opt-in `verifyExternalChanges = true` for hostile directories), sealed `.idx` immutability, `.drop` crash markers, atomic `meta_*.meta` files, and content-fingerprinted min/max + Bloom `SegmentZoneMap` summaries.
 - **Deterministic fault simulation, crash-model, OS `SIGKILL` & concurrency fuzzing:** `crash(corruptTail = true)`, `injectBitRot(h)`, `maxBytes` & `maxKeys` quotas, compile-time `-d:cowFaultHooks` syscall fault injection + POSIX crash-reordering verification (`tests/test_cow_crash_model.nim`), real multi-process OS `SIGKILL` (`TerminateProcess` on Windows) crash torture (`tests/test_cow_sigkill.nim`), and a zero-SSD-wear `/dev/shm` randomized concurrency & deadlock fuzzer with injected disk-delay jitter (`tests/test_cow_fuzz_mt.nim`).
@@ -69,13 +69,14 @@ proc main() =
 
   # O(1) MVCC snapshot + CoW patch (h1 stays immutable; patch returns fresh BlockRef)
   let snap = vol.snapshot().get()
-  let h2 = vol.patch(42'u64, 6, cowBytes("IMMUTABLE ")).get()
+  let h2 = vol.patch(42'u64, 6, "IMMUTABLE ").get()
 
-  echo vol.readString(vol.lookupAt(snap, 42'u64).get()).get() # "hello persistent cow"
-  echo vol.readString(h2).get()                              # "hello IMMUTABLE  cow"
+  echo vol.readStringAt(snap, 42'u64).get() # "hello persistent cow"
+  echo vol.readString(h2).get()             # "hello IMMUTABLE  cow"
 
   vol.releaseSnapshot(snap).get()
   discard vol.save().get() # Streaming non-blocking snapshot + WAL compaction
+  vol.closeChecked().get()
 
 main()
 ```
@@ -84,7 +85,7 @@ main()
 
 ## Choosing a Durability Profile
 
-Configure your durability and compaction contract once when opening a store. Pair WAL durability with `walCompactor(..., onError = ...)` (or `autoCompactWalBytes`), and call `closeChecked().get()` on graceful shutdown so final flush/close errors are checked explicitly:
+Configure your durability and compaction contract once when opening a store. Pair WAL durability with `walCompactor(..., onError = ...)` (or `autoCompactWalBytes`), and call `closeChecked().get()` on graceful shutdown so final hook flush/close errors are checked explicitly (pass `closeChecked(flushFirst = true).get()` under `manualFlush()` if you want any remaining pending writes flushed on exit; with `flushFirst = false`, unsynced manual writes are discarded):
 
 ```nim
 # 1. Explicit / Deterministic (default) — commit(flushNow = true), tx.commit(flushNow = true),
@@ -110,7 +111,7 @@ let vol = openVolume(
 ).get()
 
 # 4. Cold Archive Budget — buffered rotation fsync + soft post-append disk budget.
-#    Call segs.sealIndex(prevSegId, ...) on rotated segments so startup stays O(active segment).
+#    Call segs.sealSegment(prevSegId) / segs.sealIndex(...) on rotated segments so startup stays O(active segment + .idx sidecars).
 let segs = openSegmentStore(
   dir = "data/archive",
   hooks = chainSegmentHooks(
@@ -148,7 +149,7 @@ Importing `cow` re-exports all public modules while keeping internal storage plu
 
 | Module | Responsibility | Key symbols |
 | --- | --- | --- |
-| `cow/types` | Handles, typed errors, sortable binary keys, batch builder | `BlockRef`, `SnapId`, `CowError`, `CowErrorKind`, `CowStats`, `WriteBatch`, `cowKey`, `cowBytes`, `cowString` |
+| `cow/types` | Handles, typed errors, sortable binary keys, batch builder | `CowVersion`, `BlockRef`, `SnapId`, `CowError`, `CowErrorKind`, `CowStats`, `WriteBatch`, `cowKey`, `cowBytes`, `cowString`, `validatePodType` |
 | `cow/volume` | CoW persistent shared memory, MVCC cursors, OCC transactions | `Volume`, `VolumeTx`, `openVolume`, `put`, `putIfVersion`, `putIfHandle`, `putEncoded`, `readEncoded`, `patch`, `clone`, `alloc`, `link`, `snapshot`, `existsAt`, `statAt`, `readStringAt`, `openCursor`, `readView`, `beginTx`, `transact`, `committed`, `flush`, `save`, `backupTo`, `verify`, `closeChecked`, `exportFramesEx`, `exportSnapshotEx`, `applyFrames`, `applySnapshot`, `applySnapshotFromFile`, `crash` |
 | `cow/sugar` | Scoped RAII macros (`CowException`), map operators, MVCC iterators | `CowException`, `withVolume`, `withEphemeralVolume`, `withSegmentStore`, `withSnapshot`, `withCursor`, `withPrefixCursor`, `withCursorAt`, `withPrefixCursorAt`, `withBatch`, `withTx`, `sync`, `compact`, `pairs`, `prefix`, `records` |
 | `cow/btree` | Standalone libc-backed persistent path-copying CoW B-tree | `BTree`, `BTreeCursor`, `initBTree`, `initCursor`, `cloneShallow`, `scanRange`, `prefixStop` |
@@ -215,7 +216,9 @@ Every fallible core API returns `Result[T, CowError]` (`cow/sugar` wraps failure
 - **4 GiB per-item ceiling:** Individual blocks, single WAL frames, and single `.dat` segment files use 32-bit length fields (`< 4 GiB`). Rotate to ascending `segId`s for larger cold archives.
 - **Replication model:** `exportFramesEx` / `applyFrames` / `exportSnapshotEx` / `applySnapshot` provide single-leader WAL/snapshot log shipping to standby followers, not multi-leader consensus or automatic failover. `exportFramesEx` ships only `fsync`ed frames by default (`stats().durableFrameSeq`; `flush(sync = false)` advances only `stats().writtenFrameSeq`), and accepts `maxBytes` for bounded batches. A follower appends each `applyFrames` batch with one write and one `fsync`, and runs its own `autoCompactWalBytes` / `walCompactor` compaction.
 - **Segment identity after a tail repair:** when `openSegmentStore` or `iterRecords` cuts committed bytes from the tail of an unsealed segment, the segment keeps its incarnation and the `tailTruncCount` in its 24-byte `CSEG` header grows by 1 before the cut. The `SegmentLoc` of every surviving record stays valid. A `SegmentLoc` of a cut record never reads a later record at its offset: a read compares the record CRC in the locator (and its `tailTruncCount`) and returns `cowStaleHandle`. Zone maps of the segment become stale, also after regrowth to the same size.
-- **Transaction scope:** `VolumeTx` / `transact` / `withTx` provide ABA-free optimistic serializability over point reads (`exists`, `readBytes`, `readString`, `readVal`) on raw `Volume` keys; they do not provide range-predicate/phantom serializability or participate in `Collection[T]` secondary-index mutations.
+- **Transaction & CAS scope:** `VolumeTx` / `transact` / `withTx` provide ABA-free optimistic serializability over point reads (`exists`, `readBytes`, `readString`, `readVal`, `readEncoded`) on raw `Volume` keys; they do not provide range-predicate/phantom serializability or participate in `Collection[T]` secondary-index mutations (for single-record `Collection[T]` RMW, use `col.update` / `col.putIfAbsent` / `col.putIfVersion`). For single-key `Volume` CAS, `putIfVersion` compares the key's numeric version (which resets to `1` if the key is deleted and recreated); use `putIfHandle` for ABA-safe `(slot, gen)` verification across delete-and-recreate.
+- **Native POD (`putVal`/`readVal`) vs. portable codec (`cow/codec`):** `putVal`/`readVal` reject pointers, `cstring`, and OS handles at compile time via `validatePodType[T]()`, and store raw host-endian fixed-ABI bytes; use `putEncoded`/`readEncoded` or `cowEncode`/`cowDecode` for cross-architecture or schema-evolving records.
+- **Format stability & downgrade:** Format v1 (`CowVersion = "0.1.0"`) freezes header offsets and validates header CRCs before checking versions/flags. Opening files written by a future format version (or exceeding 32-bit platform limits) returns `cowUnsupportedFormat` non-destructively without truncating or modifying any bytes on disk.
 - **Codec evolution scope:** `cow/codec` handles adding defaultable fields, removing fields, reordering fields, and Nim style-only renames automatically; changing an existing field's type (refused with `cowCodec` by the wire tag) or a real rename requires a custom versioned codec or namespace migration.
 - **`preadIndexBody` & `injectBitRot`:** `preadIndexBody` skips whole-file `.idx` CRC verification by design (use `readIndex` for full verification); `injectBitRot` is a deterministic testing helper and must not race with unlocked readers on the same block.
 

@@ -67,8 +67,9 @@
       <p>
         On startup, <code>openSegmentStore</code> linearly CRC-verifies
         every <em>unsealed</em> <code>.dat</code> file to repair any torn crash tail. Always call
-        <code>sealIndex</code> on rotated segments (even with empty index bytes) so reopening stays
-        <code>O(active segment)</code> instead of rescanning decades of cold history. Four companion operations
+        <code>sealIndex</code> (or <code>sealSegment</code> when you have no sidecar bytes) on rotated segments so
+        reopening stays <code>O(active segment + .idx sidecars)</code> instead of rescanning decades of cold
+        history. Four companion operations
         cover the full segment lifecycle (using <code>cowBytes</code> and <code>cowString</code> to convert
         between Nim strings and raw byte slices):
       </p>

@@ -4,6 +4,7 @@ author        = "Fabiana Cecin"
 description   = "Embedded Copy-on-Write persistent memory (Volume, MVCC snapshots, OCC transactions, Collection[T] secondary indexes, self-describing cow/codec) and append-only cold segment archives (SegmentStore, SegmentZoneMap, composable cow/hooks) for Nim."
 license       = "Unlicense"
 skipDirs      = @["tests", "examples", "benchmarks", "docs", "tools", "local", "build", "tmp"]
+skipFiles     = @["config.nims"]
 
 # Dependencies
 requires "nim >= 2.2.0"
