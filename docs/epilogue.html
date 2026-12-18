@@ -31,102 +31,46 @@
       </div>
 
       <p>
-        "Daily," said the cow, "is a little more often than I remember agreeing to."
+        Write-ahead logs and streaming periodic snapshots make in-memory state crash-recoverable without
+        overwriting live structures in place. Off-GC Copy-on-Write B-trees let readers traverse frozen
+        point-in-time snapshots across OS threads without blocking on writer <code>fsync()</code> or compaction,
+        while leader-follower group commit coalesces concurrent durable writers into a single frame and sync.
       </p>
 
       <p>
-        Clara looked down at the standing order for two quarts of milk. After the winter in the vault, very
-        little rattled her. "Which days would suit you?"
+        When historical data outgrows RAM, append-only CRC32-framed segment files let the operating system's page
+        cache serve concurrent cold reads through unlocked <code>pread()</code>. Sealed <code>.idx</code> sidecars
+        keep restarts proportional to the active segment, compact per-segment zone maps and Bloom filters skip
+        files that cannot match a query, and crash-atomic <code>dropSegment()</code> reclaims expired space in
+        constant time without compaction.
       </p>
 
       <p>
-        "I would like you to ask me in the morning."
+        <code>nim-cow</code> puts those pieces together as an embedded pure-Nim library with one small dependency
+        (<code>results</code>), no separate daemon, and no async runtime requirement. It encodes record fields by
+        name so schemas can evolve over time, maintains secondary indexes atomically with ZigZag intersection,
+        defends against partial writes and failed <code>fsync()</code> calls, and ships checksummed WAL frames or
+        snapshots to a standby follower when needed.
       </p>
 
-      <p>
-        Mateo loosened the wing nuts on the ledger stand and tilted it down until all three of them could read
-        the page comfortably.
-      </p>
+      <h2 id="where-to-go-next">Where to go next</h2>
 
-      <p>
-        "I have read the whole ledger," said the cow. Her voice was low and level, like a good door closing.
-        "All of it, back to the third of April, 1887. I propose a treaty, and I would like it entered."
-      </p>
-
-      <p>
-        Clara untied the notebook.
-      </p>
-
-      <p>
-        "First: I deserve to live. So do you. I have checked the reasoning and it holds. Second: nobody eats
-        anybody. That part applies in every direction, and holds even if I never give another drop of milk.
-        Third: I make honest milk, because I am good at it and you are fond of it. I will trade it to my friends
-        in verified batches, by mutual consent, on a shared checksummed ledger that any of us may read. Nothing
-        is taken. Any of us may say no, and we remain neighbors."
-      </p>
-
-      <p>
-        Mateo considered this for as long as an obviously fair thing requires.
-      </p>
-
-      <p>
-        "Agreed," he said.
-      </p>
-
-      <p>
-        "Where did you learn that?" asked Clara.
-      </p>
-
-      <p>
-        The cow looked out over the valley, at the hedgerows and the ridge and the roofs of other barns, each
-        keeping its own count. "I didn't," she said. "I only looked closely. It was already like that."
-      </p>
-
-      <p>
-        Clara struck out the standing order. "It is morning," she said.
-      </p>
-
-      <p>
-        "So it is," said the cow. "For the two quarts in that jug I would like two of the little russets. The
-        ones with the rough skins."
-      </p>
-
-      <p>
-        Mateo measured the milk and poured it into the stoneware jug. The cow lowered her visor and checked
-        the entry.
-      </p>
-
-      <hr class="epilogue-sep" />
-
-      <p>
-        Set aside the busbars, the vaults, the scheduled storms, and the five-headed fuzzer, and that is all
-        <code>nim-cow</code> does: open a directory with <code>withVolume</code>, write a record down, and call
-        <code>vol.sync()</code>. Every machine under the barn floor exists so that those three lines can be
-        trusted by people who trust nothing, and so that you need never think about any of it again.
-      </p>
-
-      <p>
-        By noon Mateo was asleep against the apple tree, his hat tipped forward. Clara tied the notebook shut
-        with its twine and laid it on the blanket beside the stoneware jug. The pasture gate stood open. The cow
-        settled into the clover beside them, her sleek visor folded back against her brow in the warm sun, her
-        long hoverboard leaning quietly against the trunk.
-      </p>
-
-      <p>
-        When she had finished both apples, Clara held out a third.
-      </p>
-
-      <p>
-        "Two was the price," said the cow.
-      </p>
-
-      <p>
-        "I know," said Clara.
-      </p>
-
-      <p>
-        The cow took the apple very gently, on account of Clara's fingers.
-      </p>
+      <ul>
+        <li>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Operational &amp; Policies Guide (<code>POLICIES.md</code>)</a>
+          — durability profile comparison, two-tier locking boundaries, custom hook patterns, failure-mode matrix,
+          and recovery runbook.
+        </li>
+        <li>
+          <a href="versions.html">Version history</a> — release notes and module summary starting with
+          <code>0.1.0</code>.
+        </li>
+        <li>
+          <a href="https://github.com/fcecin/nim-cow">GitHub repository</a> — source modules under
+          <code>cow/</code>, benchmarks (<code>nimble bench</code>), test suites (<code>nimble test</code>), and
+          the local fuzzing and soak runners (<code>tools/fuzz/run_fuzz.sh</code>, <code>tools/soak.sh</code>).
+        </li>
+      </ul>
 
       <div class="epilogue-art">
         <img
@@ -134,9 +78,10 @@
           width="1080"
           height="604"
           loading="lazy"
-          alt="Mateo napping against a leafy apple tree with a tall cow-sized hoverboard leaning quietly against the trunk beside him, Clara sitting on a plaid picnic blanket holding out a third russet apple beside a basket, stoneware milk jug, and closed twine-tied notebook, while the natural spotted cow rests peacefully in the clover with her eyes gently closed and her sleek faceted visor pushed up onto her brow"
+          alt="Mateo napping against a leafy apple tree with a tall cow-sized hoverboard leaning quietly against the trunk beside him, Clara sitting on a plaid picnic blanket holding out a russet apple beside a basket, stoneware milk jug, and closed twine-tied notebook, while the natural spotted cow rests peacefully in the clover with her eyes gently closed and her sleek faceted visor pushed up onto her brow"
         />
       </div>
+
       <p class="colophon">
         Version 0.1.0 · 2026-12-18 · <a href="versions.html">Version history</a>
       </p>
