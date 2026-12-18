@@ -43,6 +43,8 @@ when defined(posix):
       cowFull
     elif e == ENOENT:
       cowNotFound
+    elif e == EROFS:
+      cowReadOnly
     else:
       cowIo
 elif defined(windows):
@@ -75,6 +77,7 @@ elif defined(windows):
     ErrFileNotFound = 2'u32
     ErrPathNotFound = 3'u32
     ErrAccessDenied = 5'u32
+    ErrWriteProtect = 19'u32
     ErrSharingViolation = 32'u32
     ErrLockViolation = 33'u32
     ErrHandleDiskFull = 39'u32
@@ -139,6 +142,8 @@ elif defined(windows):
       cowNotFound
     elif isLockOp and (e == ErrSharingViolation or e == ErrLockViolation):
       cowAlreadyLocked
+    elif e == ErrWriteProtect:
+      cowReadOnly
     else:
       cowIo
 
@@ -748,6 +753,43 @@ proc fsyncDir*(dir: string): Result[void, CowError] =
     when defined(cowFaultHooks):
       emitFsTraceEmpty(ffFsyncDir, dir)
     ok()
+
+proc resolveStoreDir*(dir: string): Result[string, CowError] =
+  ## Returns the absolute, normalized form of `dir` (`""` stays `""`). Stores
+  ## use it before they create, lock, delete or remember the directory, so a
+  ## later change of the current directory cannot move them.
+  if dir.len == 0:
+    return ok("")
+  try:
+    ok(normalizedPath(absolutePath(dir)))
+  except CatchableError as e:
+    err(cowErr(cowIo, "cannot resolve directory `" & dir & "`: " & e.msg))
+
+proc createDirDurable*(dir: string): Result[void, CowError] =
+  ## Creates `dir` and each missing ancestor. Then it syncs the parent of each
+  ## new directory, so that the new entries survive a power loss. Returns the
+  ## first `fsyncDir` error. `dir` must be absolute.
+  var missing: seq[string]
+  var cur = dir
+  try:
+    while cur.len > 0 and not dirExists(cur):
+      missing.add(cur)
+      let parent = parentDir(cur)
+      if parent == cur or parent.len == 0:
+        break
+      cur = parent
+    if missing.len == 0:
+      return ok()
+    os.createDir(dir)
+  except CatchableError as e:
+    return err(cowErr(cowIo, "cannot create directory `" & dir & "`: " & e.msg))
+  # Sync from the top new directory down to `dir`.
+  for i in countdown(missing.len - 1, 0):
+    let parent = parentDir(missing[i])
+    let dr = fsyncDir(if parent.len > 0: parent else: ".")
+    if dr.isErr:
+      return err(cowErr(dr.error.kind, "cannot sync new directory `" & missing[i] & "`: " & $dr.error))
+  ok()
 
 proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
   ## Acquires an exclusive non-blocking OS lock on `<dir>/.lock` (`O_CLOEXEC`

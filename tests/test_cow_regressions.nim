@@ -398,30 +398,29 @@ suite "nim-cow adversarial regression suite":
     check rv.exists("good") and not rv.exists("backup")
 
   test "hostile CRC-valid counts in WAL, snapshot, and ZoneMap fail cleanly without OOM":
-    # 32-byte crafted WAL frame claiming opCount = 0xFFFFFFFF (with valid headerCrc & frameCrc)
-    var badWal = newSeq[byte](32)
+    # 44-byte crafted WAL frame claiming opCount = 0xFFFFFFFF (with valid headerCrc & frameCrc)
+    var badWal = newSeq[byte](WalHeaderSize + 4)
     for i in 0 ..< 4: badWal[i] = WalMagic[i]
-    badWal[4] = 1'u8 # version 1
-    badWal[8] = 1'u8 # seq 1
-    badWal[16] = 4'u8 # payloadLen 4
-    let hc = crc32(badWal.toOpenArray(0, 19))
-    for i in 0 ..< 4: badWal[20 + i] = byte((hc shr (i * 8)) and 0xFF'u32)
-    for i in 28 ..< 32: badWal[i] = 0xFF'u8 # opCount = 0xFFFFFFFF
-    var c = crc32Update(0xFFFFFFFF'u32, badWal.toOpenArray(0, 23))
-    c = crc32Update(c, badWal.toOpenArray(28, 31))
+    badWal[4] = 1'u8 # version 1 (flags and lineage stay 0)
+    badWal[20] = 1'u8 # seq 1
+    badWal[28] = 4'u8 # payloadLen 4
+    let hc = crc32(badWal.toOpenArray(0, WalHdrCrcSpan - 1))
+    for i in 0 ..< 4: badWal[WalHdrCrcSpan + i] = byte((hc shr (i * 8)) and 0xFF'u32)
+    for i in WalHeaderSize ..< WalHeaderSize + 4: badWal[i] = 0xFF'u8 # opCount = 0xFFFFFFFF
+    var c = crc32Update(0xFFFFFFFF'u32, badWal.toOpenArray(0, WalFrameCrcPos - 1))
+    c = crc32Update(c, badWal.toOpenArray(WalHeaderSize, WalHeaderSize + 3))
     let fc = not c
-    for i in 0 ..< 4: badWal[24 + i] = byte((fc shr (i * 8)) and 0xFF'u32)
+    for i in 0 ..< 4: badWal[WalFrameCrcPos + i] = byte((fc shr (i * 8)) and 0xFF'u32)
     let decW = decodeWalFrames(badWal)
     check decW.truncatedTail and decW.frames.len == 0
 
-    # 28-byte crafted snapshot claiming blockCount = 0xFFFFFFFF
-    var badSnap = newSeq[byte](28)
-    for i in 0 ..< 4: badSnap[i] = SnapMagic[i]
-    badSnap[4] = 1'u8
-    badSnap[8] = 1'u8
-    for i in 16 ..< 20: badSnap[i] = 0xFF'u8
-    let sc = crc32(badSnap.toOpenArray(0, 23))
-    for i in 0 ..< 4: badSnap[24 + i] = byte((sc shr (i * 8)) and 0xFF'u32)
+    # 44-byte crafted snapshot claiming blockCount = 0xFFFFFFFF
+    var badSnap = newSeq[byte](SnapMinSize)
+    let sh = encodeSnapshotHeader(0'u64, 1'u64)
+    for i in 0 ..< SnapHeaderSize: badSnap[i] = sh[i]
+    for i in SnapHeaderSize ..< SnapHeaderSize + 4: badSnap[i] = 0xFF'u8
+    let sc = crc32(badSnap.toOpenArray(0, badSnap.len - 5))
+    for i in 0 ..< 4: badSnap[badSnap.len - 4 + i] = byte((sc shr (i * 8)) and 0xFF'u32)
     let decS = decodeSnapshot(badSnap)
     check decS.isErr and decS.error.kind == cowCorrupt
 
@@ -631,7 +630,6 @@ suite "nim-cow adversarial regression suite":
     defer: s.close()
     let loc1 = s.append(7'u64, cowBytes("r1")).get()
     var zm = initZoneMap(7'u64)
-    zm.observeRecord()
     zm.observeLoc(loc1)
     zm.observeInt(10)
     s.saveZoneMaps(@[zm]).get()
@@ -965,7 +963,6 @@ suite "nim-cow adversarial regression suite":
     defer: s.close()
     let locA = s.append(9'u64, cowBytes("AAAA-1111")).get()
     var zm = initZoneMap(9'u64, @[(field: "f", expectedItems: 10, fpRate: NaN)])
-    zm.observeRecord()
     zm.observeLoc(locA)
     zm.observeInt(10)
     s.saveZoneMaps(@[zm]).get()
@@ -1097,7 +1094,6 @@ suite "nim-cow adversarial regression suite":
       for i in 0 ..< 5:
         let body = if i == 2: "MID-AAA-" & repeat('x', 150) else: "REC-" & $i & "-" & repeat('x', 150)
         let loc = s.append(7'u64, cowBytes(body), sync = true).get()
-        liveZm.observeRecord()
         liveZm.observeLoc(loc)
         liveZm.observeInt(10)
         liveZm.observeField("topic", "ALPHA")
@@ -1698,3 +1694,724 @@ suite "nim-cow adversarial regression suite":
       discard v.put("r8\x00i\x00" & encodeString("by_tag") & encodeU64(999'u64) & "orphan", "").get()
       discard c.rebuildAllIndexes(flushNow = true).get()
       check v.stats().pendingOps == 0
+
+# --- Milestone 1 (pre-0.1.0) format, wire, key, POD, and replication contracts ---
+
+type
+  M1TagI64 = object
+    count: int64
+  M1TagU64 = object
+    count: uint64
+  M1TagF64 = object
+    count: float64
+  M1Color = enum
+    m1Red
+    m1Green
+  M1TagEnum = object
+    count: M1Color
+  M1TagStr = object
+    name: string
+  M1TagU32 = object
+    name: uint32
+  M1Snake = object
+    user_id: int64
+    display_name: string
+  M1Camel = object
+    userId: int64
+    displayName: string
+  M1Upper = object
+    UserId: int64
+  M1Meters = distinct int64
+  M1Dist = object
+    m: M1Meters
+  M1TimeRec = object
+    t: Time
+  M1DurRec = object
+    t: Duration
+  M1PtrPod = object
+    a: int
+    p: ptr int
+  M1NestedPtr = object
+    inner: array[2, M1PtrPod]
+  M1ProcPod = object
+    f: proc(x: int): int {.nimcall.}
+  M1GoodPod = object
+    a: uint32
+    b: array[4, int16]
+    c: tuple[x: float64, y: char]
+
+proc m1Bin(path: string): seq[byte] =
+  cowBytes(readFile(path))
+
+proc m1Write(path: string, b: openArray[byte]) =
+  writeFile(path, cowString(b))
+
+proc m1U32(b: openArray[byte], off: int): uint32 =
+  for i in 0 ..< 4:
+    result = result or (uint32(b[off + i]) shl (i * 8))
+
+proc m1U64(b: openArray[byte], off: int): uint64 =
+  for i in 0 ..< 8:
+    result = result or (uint64(b[off + i]) shl (i * 8))
+
+proc m1PutU32(b: var seq[byte], off: int, v: uint32) =
+  for i in 0 ..< 4:
+    b[off + i] = byte((v shr (i * 8)) and 0xFF'u32)
+
+proc m1PutU64(b: var seq[byte], off: int, v: uint64) =
+  for i in 0 ..< 8:
+    b[off + i] = byte((v shr (i * 8)) and 0xFF'u64)
+
+proc m1ResealWalHeader(b: var seq[byte], off: int) =
+  m1PutU32(b, off + WalHdrCrcSpan, crc32(b.toOpenArray(off, off + WalHdrCrcSpan - 1)))
+
+proc m1ResealWalFrame(b: var seq[byte], off: int) =
+  m1ResealWalHeader(b, off)
+  let payLen = int(m1U32(b, off + 28))
+  var c = crc32Update(0xFFFFFFFF'u32, b.toOpenArray(off, off + WalFrameCrcPos - 1))
+  if payLen > 0:
+    c = crc32Update(c, b.toOpenArray(off + WalHeaderSize, off + WalHeaderSize + payLen - 1))
+  m1PutU32(b, off + WalFrameCrcPos, not c)
+
+proc m1ResealSnapshot(b: var seq[byte]) =
+  m1PutU32(b, SnapHdrCrcSpan, crc32(b.toOpenArray(0, SnapHdrCrcSpan - 1)))
+  m1PutU32(b, b.len - 4, crc32(b.toOpenArray(0, b.len - 5)))
+
+proc m1FrameOffsets(wal: openArray[byte]): seq[int] =
+  var off = 0
+  while off + WalHeaderSize <= wal.len:
+    result.add(off)
+    off += WalHeaderSize + int(m1U32(wal, off + 28))
+
+proc m1Dir(tag: string): string =
+  getTempDir() / ("cow_m1_" & tag & "_" & $getCurrentProcessId())
+
+var m1FlushCount: int
+
+proc m1CountFlush(ctx: pointer, v: Volume, ev: VolumeFlushEvent) {.nimcall, gcsafe, raises: [].} =
+  {.cast(gcsafe).}:
+    inc m1FlushCount
+
+proc m1FailWrite(
+    ctx: pointer, v: Volume, ev: VolumeWriteEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  err(cowErr(cowVersionMismatch, "post-commit hook conflict"))
+
+suite "Milestone 1 (0.1.0) format, wire, key, POD, and replication contracts":
+  test "#1 version constant and final error kinds":
+    check CowVersion == "0.1.0"
+    check $cowUnsupportedFormat == "cowUnsupportedFormat"
+    check $cowReadOnly == "cowReadOnly"
+    check cowUnsupportedFormat notin {cowCorrupt, cowBitRot, cowIo}
+
+  test "#2 CWAL and CSNP v1 headers carry flags and lineageId under the header CRC":
+    check WalHeaderSize == 40 and SnapHeaderSize == 32
+    let fr = encodeWalFrame(
+      5'u64, [WalOp(kind: CowOpKind.Put, key: "k", data: cowBytes("v"))], lineageId = 0xABCD'u64
+    ).get()
+    check m1U32(fr, 4) == FormatVersion and m1U32(fr, 8) == 0'u32
+    check m1U64(fr, 12) == 0xABCD'u64 and m1U64(fr, 20) == 5'u64
+    var h: WalHeader
+    check checkWalHeader(fr, h) == whcValid and h.lineageId == 0xABCD'u64
+    # Every byte before the header CRC is covered by it.
+    for i in 0 ..< WalHdrCrcSpan:
+      var bad = fr
+      bad[i] = bad[i] xor 0x01'u8
+      check checkWalHeader(bad, h) == whcBad
+    var v2 = fr
+    m1PutU32(v2, 4, 2'u32)
+    m1ResealWalHeader(v2, 0)
+    check checkWalHeader(v2, h) == whcUnsupported
+    var f1 = fr
+    m1PutU32(f1, 8, 1'u32)
+    m1ResealWalHeader(f1, 0)
+    check checkWalHeader(f1, h) == whcUnsupported
+    let d = decodeWalFrames(fr & v2)
+    check d.frames.len == 1 and d.unsupported and not d.truncatedTail and not d.corruptMiddle
+    var badOp = fr
+    badOp[WalHeaderSize + 4] = 9'u8 # first op kind
+    m1ResealWalFrame(badOp, 0)
+    let dOp = decodeWalFrames(badOp)
+    check dOp.unsupported and not dOp.truncatedTail
+
+    let snap = encodeSnapshot(
+      7'u64, [@[1'u8]], [SnapEntry(key: "a", version: 1'u64, blockIdx: 0'u32)], lineageId = 77'u64
+    ).get()
+    check m1U64(snap, 12) == 77'u64 and m1U64(snap, 20) == 7'u64
+    check decodeSnapshot(snap).get().lineageId == 77'u64
+    for i in 4 ..< SnapHdrCrcSpan:
+      var bad = snap
+      bad[i] = bad[i] xor 0x01'u8
+      check decodeSnapshot(bad).error.kind == cowBitRot
+    var sv2 = snap
+    m1PutU32(sv2, 4, 2'u32)
+    m1ResealSnapshot(sv2)
+    check decodeSnapshot(sv2).error.kind == cowUnsupportedFormat
+    var sf1 = snap
+    m1PutU32(sf1, 8, 4'u32)
+    m1ResealSnapshot(sf1)
+    check decodeSnapshot(sf1).error.kind == cowUnsupportedFormat
+    let rv = openVolume().get()
+    defer: rv.close()
+    check rv.applySnapshot(sv2).error.kind == cowUnsupportedFormat
+    check rv.applyFrames(v2).error.kind == cowUnsupportedFormat
+
+  test "#2 on-disk future-format frames, ops and snapshots are refused without touching files":
+    let dir = m1Dir("future")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir, deleteData = true).get()
+      discard v.put("a", "1").get()
+      discard v.flush().get()
+      discard v.put("b", "2").get()
+      discard v.flush().get()
+      v.close()
+    let wp = dir / "wal.cow"
+    let orig = m1Bin(wp)
+    let offs = m1FrameOffsets(orig)
+    check offs.len == 2
+    # Version and flags, on the first frame and on the tail frame.
+    for (field, value) in [(4, 2'u32), (8, 1'u32)]:
+      for off in offs:
+        var b = orig
+        m1PutU32(b, off + field, value)
+        m1ResealWalHeader(b, off)
+        m1Write(wp, b)
+        let r = openVolume(dir)
+        check r.isErr and r.error.kind == cowUnsupportedFormat
+        check m1Bin(wp) == b
+    # Unknown op kind in the tail frame, with correct CRCs.
+    var bop = orig
+    bop[offs[1] + WalHeaderSize + 4] = 0x7F'u8
+    m1ResealWalFrame(bop, offs[1])
+    m1Write(wp, bop)
+    let rop = openVolume(dir)
+    check rop.isErr and rop.error.kind == cowUnsupportedFormat
+    check m1Bin(wp) == bop
+    m1Write(wp, orig)
+    block:
+      let v = openVolume(dir).get()
+      check v.readString("b").get() == "2"
+      discard v.save().get()
+      v.close()
+    let sp = dir / "snapshot.cow"
+    let sorig = m1Bin(sp)
+    for (field, value) in [(4, 3'u32), (8, 2'u32)]:
+      var sb = sorig
+      m1PutU32(sb, field, value)
+      m1ResealSnapshot(sb)
+      m1Write(sp, sb)
+      let rs = openVolume(dir)
+      check rs.isErr and rs.error.kind == cowUnsupportedFormat
+      check m1Bin(sp) == sb
+    m1Write(sp, sorig)
+    let ok2 = openVolume(dir).get()
+    check ok2.readString("a").get() == "1" and ok2.readString("b").get() == "2"
+    ok2.close()
+
+  test "#2 a complete WAL frame above this build's size limit is refused, never truncated":
+    when defined(linux) and sizeof(int) > 4:
+      let dir = m1Dir("bigframe")
+      if dirExists(dir): removeDir(dir)
+      createDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      var hdr = newSeq[byte](WalHeaderSize)
+      for i in 0 ..< 4: hdr[i] = WalMagic[i]
+      m1PutU32(hdr, 4, FormatVersion)
+      m1PutU64(hdr, 12, 1'u64)
+      m1PutU64(hdr, 20, 1'u64)
+      m1PutU32(hdr, 28, high(uint32))
+      m1ResealWalHeader(hdr, 0)
+      let wp = dir / "wal.cow"
+      let total = int64(WalHeaderSize) + int64(high(uint32))
+      block:
+        var f = open(wp, fmWrite)
+        f.write(cowString(hdr))
+        f.setFilePos(total - 1) # sparse on tmpfs and ext4
+        f.write('\0')
+        f.close()
+      let r = openVolume(dir)
+      check r.isErr and r.error.kind == cowUnsupportedFormat
+      check getFileSize(wp) == total
+
+  test "#2 lineage: a snapshot and a WAL from different histories refuse to open":
+    let dirA = m1Dir("linA")
+    let dirB = m1Dir("linB")
+    for d in [dirA, dirB]:
+      if dirExists(d): removeDir(d)
+    defer:
+      for d in [dirA, dirB]:
+        if dirExists(d): removeDir(d)
+    var linA, linB: uint64
+    block:
+      let a = openVolume(dirA, deleteData = true).get()
+      discard a.put("x", "A").get()
+      discard a.save().get()
+      linA = a.stats().lineageId
+      a.close()
+      let b = openVolume(dirB, deleteData = true).get()
+      discard b.put("y", "B").get()
+      discard b.flush().get()
+      linB = b.stats().lineageId
+      b.close()
+    check linA != 0'u64 and linB != 0'u64 and linA != linB
+    # Lineage persists across reopen.
+    block:
+      let a = openVolume(dirA).get()
+      check a.stats().lineageId == linA
+      a.close()
+    let walB = m1Bin(dirB / "wal.cow")
+    copyFile(dirA / "snapshot.cow", dirB / "snapshot.cow")
+    let r = openVolume(dirB)
+    check r.isErr and r.error.kind == cowCorrupt
+    check m1Bin(dirB / "wal.cow") == walB
+
+  test "#2 applyFrames and applySnapshot follow lineage rules":
+    let leader = openVolume().get()
+    defer: leader.close()
+    discard leader.put("a", "1").get()
+    discard leader.flush().get()
+    discard leader.put("b", "2").get()
+    discard leader.flush().get()
+    let lin = leader.stats().lineageId
+    check lin != 0'u64
+    # An empty follower takes the stream's history.
+    let follower = openVolume().get()
+    defer: follower.close()
+    check follower.stats().lineageId != lin
+    check follower.applyFrames(leader.exportFrames().get()).get() == 2
+    check follower.stats().lineageId == lin
+    # A follower with its own history refuses the stream.
+    let other = openVolume().get()
+    defer: other.close()
+    discard other.put("z", "local").get()
+    discard other.flush().get()
+    let gap = other.applyFrames(leader.exportFrames().get())
+    check gap.isErr and gap.error.kind == cowSeqGap
+    check other.readString("z").get() == "local"
+    # A snapshot install switches the history; frames then apply.
+    discard leader.save().get()
+    let ex = leader.exportSnapshotEx().get()
+    check ex.snapSeq == 2'u64
+    check other.applySnapshot(ex.bytes).get() == 2'u64
+    check other.stats().lineageId == lin
+    discard leader.put("c", "3").get()
+    discard leader.flush().get()
+    check other.applyFrames(leader.exportFrames(sinceSeq = 2'u64).get()).get() == 1
+    check other.readString("c").get() == "3" and not other.exists("z")
+    # Frames without a lineage are refused.
+    let zero = encodeWalFrame(4'u64, [WalOp(kind: CowOpKind.Put, key: "q", data: cowBytes("q"))]).get()
+    check other.applyFrames(zero).error.kind == cowCorrupt
+    # A disk follower keeps the adopted lineage across reopen.
+    let fdir = m1Dir("linfollow")
+    if dirExists(fdir): removeDir(fdir)
+    defer:
+      if dirExists(fdir): removeDir(fdir)
+    block:
+      let f = openVolume(fdir, deleteData = true).get()
+      check f.applySnapshot(ex.bytes).get() == 2'u64
+      check f.applyFrames(leader.exportFrames(sinceSeq = 2'u64).get()).get() == 1
+      f.close()
+    let f2 = openVolume(fdir).get()
+    defer: f2.close()
+    check f2.stats().lineageId == lin and f2.stats().durableFrameSeq == 3'u64
+
+  test "#4 codec wire tags refuse cross-type decodes and Nim-style renames keep values":
+    let iBytes = cowEncode(M1TagI64(count: 7))
+    check cowDecode[M1TagI64](iBytes).get().count == 7
+    check cowDecode[M1TagU64](iBytes).error.kind == cowCodec
+    check cowDecode[M1TagF64](iBytes).error.kind == cowCodec
+    check cowDecode[M1TagEnum](iBytes).error.kind == cowCodec
+    check cowDecode[M1TagI64](cowEncode(M1TagU64(count: 7'u64))).error.kind == cowCodec
+    check cowDecode[M1TagU32](cowEncode(M1TagStr(name: ""))).error.kind == cowCodec
+    check cowDecode[M1TagStr](cowEncode(M1TagU32(name: 0'u32))).error.kind == cowCodec
+    # Style-only renames keep the stored value.
+    let sb = cowEncode(M1Snake(user_id: 42, display_name: "x"))
+    let c = cowDecode[M1Camel](sb).get()
+    check c.userId == 42 and c.displayName == "x"
+    check cowDecode[M1Snake](cowEncode(c)).get().user_id == 42
+    # The first character is case-sensitive, as in Nim.
+    check cowDecode[M1Upper](sb).get().UserId == 0
+    # Inspection exposes each tag.
+    let ins = cowInspectObject(sb).get()
+    check ins.len == 2 and ins[0].tag == cwtI64 and ins[1].tag == cwtString
+    # `distinct` uses the tag of its base type.
+    let db = cowEncode(M1Dist(m: M1Meters(5)))
+    check cowInspectObject(db).get()[0].tag == cwtI64
+    check int64(cowDecode[M1Dist](db).get().m) == 5
+    # `Time` and `Duration` have the same object shape but different tags.
+    let tb = cowEncode(M1TimeRec(t: fromUnix(5)))
+    check cowInspectObject(tb).get()[0].tag == cwtTime
+    check cowDecode[M1TimeRec](tb).get().t == fromUnix(5)
+    check cowDecode[M1DurRec](tb).error.kind == cowCodec
+    # Two wire names that are the same Nim identifier are duplicates.
+    var dup = @[0xC0'u8, 0x01'u8, 2'u8, 0'u8]
+    for nm in ["user_id", "userId"]:
+      dup.add(byte(nm.len))
+      dup.add(0'u8)
+      for ch in nm: dup.add(byte(ch))
+      dup.add(uint8(ord(cwtI64)))
+      dup.add(@[8'u8, 0'u8, 0'u8, 0'u8])
+      dup.add(cowEncode(1'i64))
+    check cowDecode[M1Camel](dup).error.kind == cowCodec
+    check cowInspectObject(dup).error.kind == cowCodec
+    # An unknown tag byte is refused by inspection.
+    var unk = @[0xC0'u8, 0x01'u8, 1'u8, 0'u8, 1'u8, 0'u8, byte('q'), 0xEE'u8, 0'u8, 0'u8, 0'u8, 0'u8]
+    check cowInspectObject(unk).error.kind == cowCodec
+    unk[7] = uint8(ord(cwtString))
+    check cowInspectObject(unk).get()[0].tag == cwtString
+
+  test "#5 CIDX binds the sealed .dat, v1 versions, and format refusals are non-destructive":
+    let dir = m1Dir("cidx")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let s = openSegmentStore(dir, deleteData = true).get()
+      discard s.append(1'u64, "rec-1", sync = true).get()
+      discard s.append(1'u64, "rec-2", sync = true).get()
+      s.sealIndex(1'u64, cowBytes("idx-body")).get()
+      s.writeMeta("m", cowBytes("meta-body")).get()
+      s.close()
+    let datP = dir / "seg_0000000000000001.dat"
+    let idxP = dir / "seg_0000000000000001.idx"
+    let metaP = dir / "meta_m.meta"
+    let dat = m1Bin(datP)
+    let idx = m1Bin(idxP)
+    let meta = m1Bin(metaP)
+    check m1U32(dat, 4) == 1'u32 and m1U32(idx, 4) == 1'u32 and m1U32(meta, 4) == 1'u32
+    check idx.len == 24 + "idx-body".len + 4
+    check m1U64(idx, 8) == m1U64(dat, 8)
+    check m1U64(idx, 16) == uint64(dat.len)
+    block:
+      let s = openSegmentStore(dir).get()
+      check cowString(s.readIndex(1'u64).get()) == "idx-body"
+      check cowString(s.preadIndexBody(1'u64, 4'i64, 4).get()) == "body"
+      s.close()
+    # A shorter sealed .dat is caught on open without verifyExternalChanges.
+    m1Write(datP, dat[0 ..< dat.len - 3])
+    check openSegmentStore(dir).error.kind == cowCorrupt
+    # A same-size .dat with another identity is caught too.
+    var swapped = dat
+    m1PutU64(swapped, 8, m1U64(dat, 8) xor 0x5A5A'u64)
+    m1PutU32(swapped, 16, crc32(swapped.toOpenArray(0, 15)))
+    m1Write(datP, swapped)
+    check openSegmentStore(dir).error.kind == cowCorrupt
+    m1Write(datP, dat)
+    # A damaged .idx body fails the streaming CRC.
+    var badIdx = idx
+    badIdx[25] = badIdx[25] xor 0x10'u8
+    m1Write(idxP, badIdx)
+    check openSegmentStore(dir).error.kind == cowCorrupt
+    m1Write(idxP, idx)
+    # Newer versions with correct checksums give cowUnsupportedFormat and
+    # leave every file unchanged.
+    var dat2 = dat
+    m1PutU32(dat2, 4, 2'u32)
+    m1PutU32(dat2, 16, crc32(dat2.toOpenArray(0, 15)))
+    m1Write(datP, dat2)
+    check openSegmentStore(dir).error.kind == cowUnsupportedFormat
+    check m1Bin(datP) == dat2
+    m1Write(datP, dat)
+    var idx2 = idx
+    m1PutU32(idx2, 4, 2'u32)
+    m1PutU32(idx2, idx2.len - 4, crc32(idx2.toOpenArray(0, idx2.len - 5)))
+    m1Write(idxP, idx2)
+    check openSegmentStore(dir).error.kind == cowUnsupportedFormat
+    check m1Bin(idxP) == idx2
+    m1Write(idxP, idx)
+    var meta2 = meta
+    m1PutU32(meta2, 4, 2'u32)
+    m1PutU32(meta2, meta2.len - 4, crc32(meta2.toOpenArray(0, meta2.len - 5)))
+    m1Write(metaP, meta2)
+    let s = openSegmentStore(dir).get()
+    defer: s.close()
+    check s.readMeta("m").error.kind == cowUnsupportedFormat
+    check m1Bin(metaP) == meta2
+
+  test "#5 a tail repair rotates the incarnation, stales old locators and zone maps, and observeLoc counts":
+    let dir = m1Dir("rotate")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    var l1, l2: SegmentLoc
+    var fpBefore = 0'u64
+    block:
+      let s = openSegmentStore(dir, deleteData = true).get()
+      l1 = s.append(5'u64, "keep-me", sync = true).get()
+      var zm = initZoneMap(5'u64)
+      zm.observeLoc(l1)
+      check zm.recordCount == 1'u32
+      l2 = s.append(5'u64, "also-kept", sync = true).get()
+      zm.observeLoc(l2)
+      check zm.recordCount == 2'u32 and not zm.stale
+      s.saveZoneMaps(@[zm], name = "z").get()
+      fpBefore = s.segmentFingerprint(5'u64)
+      s.crash(corruptSegId = 5'u64, corruptTail = true).get()
+      s.close()
+    let s2 = openSegmentStore(dir).get()
+    defer: s2.close()
+    check s2.readString(l1).error.kind == cowStaleHandle
+    check s2.segmentDataBytes(5'u64) == uint64(l2.offset) + uint64(SegRecordHeaderSize) + uint64(l2.len)
+    check s2.segmentFingerprint(5'u64) != fpBefore
+    check s2.loadZoneMaps(name = "z").get()[0].stale
+    var anyInc = l1
+    anyInc.incarnation = 0'u64
+    check s2.readString(anyInc).get() == "keep-me"
+    let l3 = s2.append(5'u64, "new-record", sync = true).get()
+    check l3.incarnation != l1.incarnation and l3.incarnation != 0'u64
+    check s2.readString(l3).get() == "new-record"
+    # Zone map payload refusals.
+    var zm = initZoneMap(9'u64)
+    zm.observeInt(1)
+    var enc = encodeZoneMaps(@[zm])
+    var encV = enc
+    encV[4] = 2'u8
+    check decodeZoneMaps(encV).error.kind == cowUnsupportedFormat
+    enc[40] = enc[40] or 0x80'u8 # flags byte of the first map
+    check decodeZoneMaps(enc).error.kind == cowUnsupportedFormat
+
+  test "#6 numeric keys: bare literals are ambiguous, u64 and i64 stay distinct everywhere":
+    check not compiles(cowKey(42))
+    check compiles(cowKey(42'u64)) and compiles(cowKey(42'i64)) and compiles(cowKey(42'u32))
+    let v = openVolume().get()
+    defer: v.close()
+    var wb: WriteBatch
+    check not compiles(v.put(42, "x"))
+    check not compiles(v.readString(42))
+    check not compiles(v[42])
+    check not compiles(wb.put(42, "x"))
+    check compiles(v.put(42'u64, "x")) and compiles(v.put(-5'i64, "x"))
+    discard v.put(42'u64, "u").get()
+    discard v.put(42'i64, "i").get()
+    discard v.put(-5'i64, "neg").get()
+    check cowKey(42'u64) != cowKey(42'i64)
+    check v.readString(42'u64).get() == "u" and v.readString(42'i64).get() == "i"
+    check v.readString(cowKey(-5'i64)).get() == "neg"
+    check cowKey(-5'i64) < cowKey(0'i64) and cowKey(0'i64) < cowKey(42'i64)
+    # An `int` variable resolves to the signed key, as `cowKey` did before.
+    let iv: int = 7
+    discard v.put(iv, "int-var").get()
+    check v.readString(7'i64).get() == "int-var" and cowKey(iv) == cowKey(7'i64)
+    wb.put(-1'i64, "m1")
+    wb.putVal(3'i64, 99'u32)
+    wb.clone(-1'i64, -2'i64)
+    v.commit(wb).get()
+    check readVal[uint32](v, 3'i64).get() == 99'u32
+    check v.readString(-2'i64).get() == "m1"
+    let tx = v.beginTx().get()
+    tx.put(8'i64, "t")
+    tx.putVal(10'i64, 5'u16)
+    check tx.commit().isOk
+    check v[8'i64] == "t" and readVal[uint16](v, 10'i64).get() == 5'u16
+    v[9'i64] = "s"
+    check 9'i64 in v and v.getOrDefault(11'i64, "d") == "d"
+    v.delete(9'i64)
+    check 9'i64 notin v
+    check v.del(-5'i64).get() and not v.exists(-5'i64)
+
+  test "#6 putVal and readVal refuse non-POD types at compile time":
+    let v = openVolume().get()
+    defer: v.close()
+    var wb: WriteBatch
+    let tx = v.beginTx().get()
+    defer: tx.abort()
+    check not compiles(v.putVal("k", cast[ptr int](nil)))
+    check not compiles(v.putVal("k", pointer(nil)))
+    check not compiles(v.putVal("k", cstring("x")))
+    check not compiles(v.putVal("k", M1PtrPod()))
+    check not compiles(v.putVal("k", M1NestedPtr()))
+    check not compiles(v.putVal("k", M1ProcPod()))
+    check not compiles(readVal[ptr int](v, "k"))
+    check not compiles(readVal[pointer](v, "k"))
+    check not compiles(readVal[cstring](v, "k"))
+    check not compiles(wb.putVal("k", pointer(nil)))
+    check not compiles(tx.putVal("k", cstring("x")))
+    check not compiles(readVal[ptr int](tx, "k"))
+    check validatePodType[ptr int]().len > 0
+    check validatePodType[File]().len > 0
+    check validatePodType[Lock]().len > 0
+    check validatePodType[string]().len > 0
+    check validatePodType[uint64]().len == 0
+    check validatePodType[M1GoodPod]().len == 0
+    discard v.putVal("good", M1GoodPod(a: 1, c: (2.5, 'z'))).get()
+    check readVal[M1GoodPod](v, "good").get().c.y == 'z'
+
+  test "#7 store paths are absolute, missing ancestors are created, autoCompactWalBytes is int64":
+    let base = m1Dir("relpath")
+    if dirExists(base): removeDir(base)
+    createDir(base)
+    let oldCwd = getCurrentDir()
+    defer:
+      setCurrentDir(oldCwd)
+      if dirExists(base): removeDir(base)
+    setCurrentDir(base)
+    let v = openVolume("rel/nested/vol", autoCompactWalBytes = 5'i64 * 1024 * 1024 * 1024).get()
+    let s = openSegmentStore("rel/segs").get()
+    setCurrentDir(oldCwd)
+    discard v.put("k", "v").get()
+    discard v.save().get()
+    v.close()
+    discard s.append(1'u64, "x", sync = true).get()
+    s.close()
+    check fileExists(base / "rel" / "nested" / "vol" / "snapshot.cow")
+    check fileExists(base / "rel" / "segs" / "seg_0000000000000001.dat")
+
+  test "#8 written and durable frame sequences, synced-only export, maxBytes, and writeThrough":
+    let dir = m1Dir("durable")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir, deleteData = true).get()
+      defer: v.close()
+      discard v.put("a", "1").get()
+      check v.flush(sync = true).get() == 1'u64
+      discard v.put("b", "2").get()
+      check v.flush(sync = false).get() == 2'u64
+      var st = v.stats()
+      check st.writtenFrameSeq == 2'u64 and st.durableFrameSeq == 1'u64 and not st.walSynced
+      check v.exportFramesEx(0'u64).get().lastSeq == 1'u64
+      check v.exportFramesEx(0'u64, includeUnsynced = true).get().lastSeq == 2'u64
+      let empty = v.exportFramesEx(1'u64).get()
+      check empty.bytes.len == 0 and empty.lastSeq == 1'u64
+      check v.exportFramesEx(3'u64, includeUnsynced = true).error.kind == cowSeqGap
+      # A sync with no pending ops syncs the written frame.
+      check v.flush(sync = true).get() == 2'u64
+      st = v.stats()
+      check st.durableFrameSeq == 2'u64 and st.walSynced
+      for i in 3 .. 6:
+        discard v.put("k" & $i, repeat('x', 20)).get()
+        discard v.flush().get()
+      let all = v.exportFramesEx(0'u64).get()
+      check all.lastSeq == 6'u64
+      let one = v.exportFramesEx(0'u64, maxBytes = 1'i64).get()
+      check one.lastSeq == 1'u64 and one.bytes.len > 1
+      var since = 0'u64
+      var acc: seq[byte]
+      var chunks = 0
+      while since < 6'u64:
+        let c = v.exportFramesEx(since, maxBytes = 90'i64).get()
+        check c.lastSeq > since
+        check c.bytes.len <= 90 or c.lastSeq == since + 1'u64
+        acc.add(c.bytes)
+        since = c.lastSeq
+        inc chunks
+      check acc == all.bytes and chunks > 1
+      let f = openVolume().get()
+      defer: f.close()
+      check f.applyFrames(acc).get() == 6
+      # Reopen syncs the WAL, so recovered frames are durable.
+      discard v.put("late", "x").get()
+      discard v.flush(sync = false).get()
+    block:
+      let v = openVolume(dir).get()
+      defer: v.close()
+      let st = v.stats()
+      check st.durableFrameSeq == st.writtenFrameSeq and st.writtenFrameSeq == 7'u64
+    let wdir = m1Dir("wt")
+    if dirExists(wdir): removeDir(wdir)
+    defer:
+      if dirExists(wdir): removeDir(wdir)
+    let w = openVolume(wdir, deleteData = true, hooks = writeThrough()).get()
+    defer: w.close()
+    var b: WriteBatch
+    b.put("x", "1")
+    w.commit(b, flushNow = true, sync = false).get()
+    let ws = w.stats()
+    check ws.walSynced and ws.durableFrameSeq == ws.writtenFrameSeq and ws.durableFrameSeq == 1'u64
+
+  test "#9 follower auto-compaction and onFlush, exportSnapshotEx contract":
+    let leader = openVolume().get()
+    defer: leader.close()
+    for i in 1 .. 20:
+      discard leader.put("k" & $i, repeat('v', 64)).get()
+      discard leader.flush().get()
+    check leader.exportSnapshotEx().error.kind == cowNotFound
+    check leader.exportSnapshot().get().len == 0
+    let fdir = m1Dir("autofollow")
+    if dirExists(fdir): removeDir(fdir)
+    defer:
+      if dirExists(fdir): removeDir(fdir)
+    m1FlushCount = 0
+    let follower = openVolume(
+      fdir, deleteData = true, autoCompactWalBytes = 512'i64, autoCompactWalRatio = 0,
+      hooks = VolumeHooks(onFlush: m1CountFlush),
+    ).get()
+    defer: follower.close()
+    check follower.applyFrames(leader.exportFrames().get()).get() == 20
+    check m1FlushCount >= 1
+    let st = follower.stats()
+    check st.walBaseSeq == 20'u64 and st.walBytes == 0'i64 and st.snapshotBytes > 0'i64
+    check follower.readString("k20").get() == repeat('v', 64)
+    check follower.exportSnapshotEx().get().snapSeq == 20'u64
+    discard leader.save().get()
+    let ex = leader.exportSnapshotEx().get()
+    check ex.snapSeq == 20'u64 and ex.bytes == leader.exportSnapshot().get()
+    let fresh = m1Dir("freshsnap")
+    if dirExists(fresh): removeDir(fresh)
+    defer:
+      if dirExists(fresh): removeDir(fresh)
+    let d = openVolume(fresh, deleteData = true).get()
+    defer: d.close()
+    discard d.put("a", "1").get()
+    discard d.flush().get()
+    check d.exportSnapshotEx().error.kind == cowNotFound
+
+  test "#11 transact never re-runs its body after a post-commit hook error":
+    var runs = 0
+    let v = openVolume(hooks = VolumeHooks(onWrite: m1FailWrite)).get()
+    defer: v.close()
+    let r = v.transact(
+      proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          inc runs
+        tx.put("k", "v")
+        ok()
+    )
+    check r.isErr and r.error.kind == cowVersionMismatch
+    check runs == 1 and v.readString("k").get() == "v"
+    # Disk volume with flushNow = true (group commit on threads builds).
+    let dir = m1Dir("txhook")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let dv = openVolume(dir, deleteData = true, hooks = VolumeHooks(onWrite: m1FailWrite)).get()
+    defer: dv.close()
+    runs = 0
+    let r2 = dv.transact(
+      proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          inc runs
+        tx.put("k", "v")
+        ok(),
+      flushNow = true,
+    )
+    check r2.isErr and r2.error.kind == cowVersionMismatch and runs == 1
+    check dv.stats().durableFrameSeq == 1'u64
+    # The sugar `withTx` follows the same rule.
+    var sugarRuns = 0
+    expect CowException:
+      withTx(v, tx):
+        inc sugarRuns
+        tx["s"] = "1"
+    check sugarRuns == 1 and v.readString("s").get() == "1"
+    # A conflict found before the commit still retries.
+    let plain = openVolume().get()
+    defer: plain.close()
+    discard plain.put("c", "0").get()
+    var attempts = 0
+    let r3 = plain.transact(
+      proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          inc attempts
+          discard tx.readString("c")
+          if attempts == 1:
+            discard plain.put("c", "changed").get()
+        tx.put("c", "mine")
+        ok()
+    )
+    check r3.isOk and attempts == 2 and plain.readString("c").get() == "mine"

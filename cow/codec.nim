@@ -22,26 +22,64 @@
 ##   in bucket order, so two equal `Table`/`HashSet` values may encode to
 ##   different byte orders (`OrderedTable`/`OrderedSet` preserve insertion order).
 ## * Self-describing named-field object format: plain `object` values encode
-##   with a 2-byte header (`0xC0, 0x01`), field count, and per-field
-##   `[nameLen][name][byteLen][encodedValue]` entries. Adding fields with valid
-##   zero defaults, removing fields, or reordering fields on a persisted record
-##   type decodes automatically without rewriting existing records (missing
-##   fields whose type has no valid zero default, such as `range[1..10]` or
-##   holey enums without `0`, are rejected with `cowCodec`). Unknown fields are
-##   skipped in O(1) by length prefix, duplicate wire field names are rejected,
-##   and `cowInspectObject` inspects raw field names and byte slices without the
-##   original Nim type definition. Changing a field's type or renaming a field
-##   still requires a versioned custom codec or collection migration.
+##   with a 2-byte header (`0xC0, 0x01`), a `u16` field count, and per-field
+##   `[u16 nameLen][name][u8 CowWireTag][u32 valLen][encodedValue]` entries.
+##   Adding fields with valid zero defaults, removing fields, or reordering
+##   fields on a persisted record type decodes automatically without rewriting
+##   existing records (missing fields whose type has no valid zero default, such
+##   as `range[1..10]` or holey enums without `0`, are rejected with `cowCodec`).
+##   Unknown fields are skipped in O(1) by length prefix, and duplicate wire
+##   field names are rejected.
+## * Field names match by Nim identifier equivalence (the first character
+##   exactly, then ASCII case-insensitive with `_` ignored). Thus a style-only
+##   rename (`user_id` to `userId`) keeps the stored value.
+## * Each field carries its `CowWireTag`. If the stored tag is not the tag of the
+##   target field type (for example `int64` to `uint64`, `float64` or an
+##   `enum`), decoding returns `cowCodec` and never reads the bytes as another
+##   type. `cowInspectObject` returns the name, tag and raw bytes of each field
+##   without the original Nim type definition. A real type change still
+##   requires a versioned custom codec or collection migration.
 
 {.push raises: [].}
 
-import std/[atomics, deques, heapqueue, locks, macros, options, rlocks, sets, strutils, tables, typetraits]
+import std/[atomics, deques, heapqueue, locks, macros, options, rlocks, sets, strutils, tables, times, typetraits]
 when compileOption("threads"):
   import std/typedthreads
 import results
 import ./types
 
 export results
+
+type
+  CowWireTag* = enum
+    ## Wire type of one self-describing object field. The byte values are part
+    ## of the format. A `distinct T` field uses the tag of `T`. `int` and `uint`
+    ## use `cwtI64` and `cwtU64`. `set`, `HashSet` and `OrderedSet` use
+    ## `cwtSet`. `Table` and `OrderedTable` use `cwtTable`. `Option` and `Opt`
+    ## use `cwtOption`.
+    cwtBool = 1'u8
+    cwtI8 = 2'u8
+    cwtI16 = 3'u8
+    cwtI32 = 4'u8
+    cwtI64 = 5'u8
+    cwtU8 = 6'u8
+    cwtU16 = 7'u8
+    cwtU32 = 8'u8
+    cwtU64 = 9'u8
+    cwtF32 = 10'u8
+    cwtF64 = 11'u8
+    cwtChar = 12'u8
+    cwtEnum = 13'u8
+    cwtString = 14'u8
+    cwtSeq = 15'u8
+    cwtArray = 16'u8
+    cwtSet = 17'u8
+    cwtTable = 18'u8
+    cwtOption = 19'u8
+    cwtObject = 20'u8
+    cwtTuple = 21'u8
+    cwtTime = 22'u8     ## `std/times.Time` (encoded as an object).
+    cwtDuration = 23'u8 ## `std/times.Duration` (encoded as an object).
 
 const
   MaxCodecDepth* = 64
@@ -229,7 +267,7 @@ macro codecObjectError(T: typedesc): untyped =
               idn = idn[0]
             if idn.kind == nnkPostfix and idn.len >= 2:
               idn = idn[1]
-            let fn = $idn
+            let fn = nimIdentNormalize($idn)
             if fn in names:
               return "cow/codec does not support shadowed inherited field name `" &
                 fn & "` in `" & tName & "`"
@@ -842,6 +880,105 @@ proc u32ToBoundedLen(v: uint32, maxAllowed: int, outLen: var int): bool {.inline
   outLen = int(v)
   true
 
+proc cowWireTagOf*[T](): CowWireTag {.compileTime.} =
+  ## Returns the `CowWireTag` that `cowEncode` writes for a field of type `T`.
+  when T is distinct:
+    cowWireTagOf[codecDistinctBaseType(T)]()
+  elif T is Time:
+    cwtTime
+  elif T is Duration:
+    cwtDuration
+  elif T is bool:
+    cwtBool
+  elif T is char:
+    cwtChar
+  elif T is uint8:
+    cwtU8
+  elif T is int8:
+    cwtI8
+  elif T is uint16:
+    cwtU16
+  elif T is int16:
+    cwtI16
+  elif T is uint32:
+    cwtU32
+  elif T is int32:
+    cwtI32
+  elif T is uint64 or T is uint:
+    cwtU64
+  elif T is int64 or T is int:
+    cwtI64
+  elif T is float32:
+    cwtF32
+  elif T is float64:
+    cwtF64
+  elif T is enum:
+    cwtEnum
+  elif T is string:
+    cwtString
+  elif T is seq:
+    cwtSeq
+  elif T is array:
+    cwtArray
+  elif T is set or T is HashSet or T is OrderedSet:
+    cwtSet
+  elif T is Table or T is OrderedTable:
+    cwtTable
+  elif T is Option or T is Opt:
+    cwtOption
+  elif T is object:
+    cwtObject
+  elif T is tuple:
+    cwtTuple
+  else:
+    {.error: "cow/codec has no wire tag for type `" & $T & "`".}
+
+func isKnownWireTag(b: uint8): bool {.inline.} =
+  b >= uint8(ord(low(CowWireTag))) and b <= uint8(ord(high(CowWireTag)))
+
+func identCharAt(src: openArray[byte], start, len: int, i: var int): int {.inline.} =
+  ## Returns the next significant lower-case character at or after `i`
+  ## (skipping `_`), or `-1` at the end.
+  while i < len and src[start + i] == byte('_'):
+    inc i
+  if i >= len:
+    return -1
+  result = int(toLowerAscii(char(src[start + i])))
+  inc i
+
+func nimIdentEq(src: openArray[byte], aStart, aLen: int, b: openArray[byte], bStart, bLen: int): bool =
+  ## Nim identifier equivalence: the first byte must match exactly, the rest
+  ## compares ASCII case-insensitively and ignores `_`.
+  if aLen == 0 or bLen == 0:
+    return aLen == bLen
+  if src[aStart] != b[bStart]:
+    return false
+  var i = 1
+  var j = 1
+  while true:
+    let ca = identCharAt(src, aStart, aLen, i)
+    let cb = identCharAt(b, bStart, bLen, j)
+    if ca != cb:
+      return false
+    if ca < 0:
+      return true
+
+func nimIdentEqName(src: openArray[byte], start, len: int, name: string): bool {.inline.} =
+  if name.len == 0:
+    return len == 0
+  nimIdentEq(src, start, len, name.toOpenArrayByte(0, name.len - 1), 0, name.len)
+
+func normIdentBytes(src: openArray[byte], start, len: int): string =
+  ## Normalized key for Nim identifier equivalence (see `nimIdentEq`).
+  if len == 0:
+    return ""
+  result = newStringOfCap(len)
+  result.add(char(src[start]))
+  for i in 1 ..< len:
+    let c = char(src[start + i])
+    if c != '_':
+      result.add(toLowerAscii(c))
+
 proc encodeIntoResultImpl[T](
     dst: var seq[byte], val: T, depth: int, budget: var int, enforceBudget: bool
 ): Result[void, CowError] {.gcsafe, raises: [].} =
@@ -1034,6 +1171,7 @@ proc encodeIntoResultImpl[T](
           dst.setLen(oldLen + fn.len)
           for i in 0 ..< fn.len:
             dst[oldLen + i] = byte(fn[i])
+        dst.add(uint8(ord(static(cowWireTagOf[typeof(f)]()))))
         let lenOff = dst.len
         dst.putLE32(0'u32)
         let valStart = dst.len
@@ -1350,7 +1488,7 @@ proc decodeFromImpl[T](
         return err(cowErr(cowCodec, "codec: invalid self-describing object header"))
       let wireCountU = getLE16(src, pos).valueOr: return err(error)
       let wireCount = int(wireCountU)
-      if uint64(wireCount) * 6'u64 > uint64(src.len - pos):
+      if uint64(wireCount) * 7'u64 > uint64(src.len - pos):
         return err(cowErr(cowCodec, "codec: truncated object field list"))
       let useLargeSet = wireCount > 32
       if useLargeSet:
@@ -1369,42 +1507,43 @@ proc decodeFromImpl[T](
           return err(cowErr(cowCodec, "codec: truncated object field name"))
         let nameStart = pos
         pos += nameLen
+        let wireTag = getU8(src, pos).valueOr: return err(error)
         let valLenU = getLE32(src, pos).valueOr: return err(error)
         if uint64(valLenU) > uint64(src.len - pos):
           return err(cowErr(cowCodec, "codec: truncated object field value"))
         let valLen = int(valLenU)
         let valStart = pos
         let valEnd = pos + valLen
-        # Reject duplicate field names on the wire.
+        # Reject duplicate field names on the wire (Nim identifier equivalence).
         if useLargeSet:
           let crName = chargeBudget(budget, uint64(nameLen) + 16'u64)
           if crName.isErr:
             return err(crName.error)
-          var nm = newString(nameLen)
-          if nameLen > 0:
-            copyMem(addr nm[0], unsafeAddr src[nameStart], nameLen)
+          let nm = normIdentBytes(src, nameStart, nameLen)
           if nm in seenLarge:
             return err(cowErr(cowCodec, "codec: duplicate object field `" & nm & "`"))
           seenLarge.incl(nm)
         else:
           for si in 0 ..< seenSmallLen:
             let prev = seenSmall[si]
-            if prev[1] == nameLen and
-                (nameLen == 0 or equalMem(unsafeAddr src[prev[0]], unsafeAddr src[nameStart], nameLen)):
+            if nimIdentEq(src, prev[0], prev[1], src, nameStart, nameLen):
               return err(cowErr(cowCodec, "codec: duplicate object field"))
           seenSmall[seenSmallLen] = (nameStart, nameLen)
           inc seenSmallLen
         when numTargetFields > 0:
           var fIdx = 0
           for fname, f in fieldPairs(val):
-            var nameEq = fname.len == nameLen
-            if nameEq:
-              for ci in 0 ..< nameLen:
-                if src[nameStart + ci] != byte(fname[ci]):
-                  nameEq = false
-                  break
-            if nameEq:
+            if nimIdentEqName(src, nameStart, nameLen, fname):
               seenTarget[fIdx] = true
+              const expectedTag = uint8(ord(cowWireTagOf[typeof(f)]()))
+              if wireTag != expectedTag:
+                return err(
+                  cowErr(
+                    cowCodec,
+                    "codec: wire type tag mismatch in field `" & fname & "` (stored " &
+                    $wireTag & ", expected " & $expectedTag & ")",
+                  )
+                )
               var subPos = 0
               let r =
                 if valLen > 0:
@@ -1677,6 +1816,7 @@ type
   CowFieldRaw* = object
     ## Schema-free inspected field entry returned by `cowInspectObject`.
     name*: string
+    tag*: CowWireTag ## Wire type of the field value.
     raw*: seq[byte]
 
 proc cowInspectObject*(
@@ -1684,7 +1824,8 @@ proc cowInspectObject*(
 ): Result[seq[CowFieldRaw], CowError] {.gcsafe, raises: [].} =
   ## Inspects a self-describing object payload produced by `cowEncode` without
   ## needing the original Nim `object` type definition, returning each field's
-  ## name and raw encoded value bytes.
+  ## name, `CowWireTag`, and raw encoded value bytes. Returns `cowCodec` for an
+  ## unknown tag byte or for two names that are the same Nim identifier.
   var pos = 0
   let magic = getU8(data, pos).valueOr: return err(error)
   let ver = getU8(data, pos).valueOr: return err(error)
@@ -1692,7 +1833,7 @@ proc cowInspectObject*(
     return err(cowErr(cowCodec, "codec: invalid self-describing object header"))
   let wireCountU = getLE16(data, pos).valueOr: return err(error)
   let wireCount = int(wireCountU)
-  if uint64(wireCount) * 6'u64 > uint64(data.len - pos):
+  if uint64(wireCount) * 7'u64 > uint64(data.len - pos):
     return err(cowErr(cowCodec, "codec: truncated object field list"))
   var budget = max(0, maxBytes)
   if wireCount > 0:
@@ -1714,21 +1855,25 @@ proc cowInspectObject*(
     var nm = newString(nameLen)
     if nameLen > 0:
       copyMem(addr nm[0], unsafeAddr data[pos], nameLen)
+    let normName = normIdentBytes(data, pos, nameLen)
     pos += nameLen
+    let tagByte = getU8(data, pos).valueOr: return err(error)
+    if not isKnownWireTag(tagByte):
+      return err(cowErr(cowCodec, "codec: unknown wire tag " & $tagByte & " in field `" & nm & "`"))
     let valLenU = getLE32(data, pos).valueOr: return err(error)
     if uint64(valLenU) > uint64(data.len - pos):
       return err(cowErr(cowCodec, "codec: truncated object field value"))
     let valLen = int(valLenU)
     let crVal = chargeBudget(budget, uint64(valLen))
     if crVal.isErr: return err(crVal.error)
-    if nm in seen:
+    if normName in seen:
       return err(cowErr(cowCodec, "codec: duplicate object field `" & nm & "`"))
-    seen.incl(nm)
+    seen.incl(normName)
     var rawVal = newSeq[byte](valLen)
     if valLen > 0:
       copyMem(addr rawVal[0], unsafeAddr data[pos], valLen)
     pos += valLen
-    fieldsOut.add(CowFieldRaw(name: nm, raw: rawVal))
+    fieldsOut.add(CowFieldRaw(name: nm, tag: CowWireTag(tagByte), raw: rawVal))
   if pos != data.len:
     return err(cowErr(cowCodec, "codec: trailing unread bytes (" & $(data.len - pos) & ")"))
   ok(fieldsOut)

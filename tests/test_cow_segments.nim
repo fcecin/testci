@@ -600,4 +600,17 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       s2.close()
       let s3 = openSegmentStore(dir).get()
       defer: s3.close()
-      check s3.readString(l2).get() == "survives-torn"
+      # The repair dropped bytes, so the segment has a new incarnation: the old
+      # locator fails cleanly and the record keeps its offset under the new one.
+      check s3.readString(l2).error.kind == cowStaleHandle
+      var found: seq[SegmentLoc]
+      discard s3.iterRecords(
+        2'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            found.add(loc)
+          true,
+      ).get()
+      check found.len == 1 and found[0].offset == l2.offset
+      check found[0].incarnation != l2.incarnation
+      check s3.readString(found[0]).get() == "survives-torn"

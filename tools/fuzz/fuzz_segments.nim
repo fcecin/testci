@@ -28,7 +28,7 @@ proc writeRawBytes(path: string, data: openArray[byte]) =
 proc buildValidDat(raw: openArray[byte]): seq[byte] =
   result = newSeq[byte](20)
   result[0] = byte('C'); result[1] = byte('S'); result[2] = byte('E'); result[3] = byte('G')
-  putU32LE(result, 4, 2'u32)
+  putU32LE(result, 4, 1'u32)
   putU64LE(result, 8, 777'u64)
   let hCrc = crc32(result.toOpenArray(0, 15))
   putU32LE(result, 16, hCrc)
@@ -58,11 +58,25 @@ proc buildValidDat(raw: openArray[byte]): seq[byte] =
     pos += take
 
 proc buildTagged(magic: array[4, byte], body: openArray[byte]): seq[byte] =
+  ## `CMET` frame: [magic][version 1][body][CRC].
   result = newSeq[byte](8 + body.len + 4)
   for i in 0 ..< 4: result[i] = magic[i]
-  putU32LE(result, 4, 2'u32)
+  putU32LE(result, 4, 1'u32)
   if body.len > 0:
     copyMem(addr result[8], unsafeAddr body[0], body.len)
+  let c = crc32(result.toOpenArray(0, result.len - 5))
+  putU32LE(result, result.len - 4, c)
+
+proc buildIdx(body: openArray[byte], datSize: int): seq[byte] =
+  ## `CIDX` frame bound to the `.dat` that `buildValidDat` makes:
+  ## [magic][version 1][datIncarnation][datSize][body][CRC].
+  result = newSeq[byte](24 + body.len + 4)
+  result[0] = byte('C'); result[1] = byte('I'); result[2] = byte('D'); result[3] = byte('X')
+  putU32LE(result, 4, 1'u32)
+  putU64LE(result, 8, 777'u64)
+  putU64LE(result, 16, uint64(datSize))
+  if body.len > 0:
+    copyMem(addr result[24], unsafeAddr body[0], body.len)
   let c = crc32(result.toOpenArray(0, result.len - 5))
   putU32LE(result, result.len - 4, c)
 
@@ -93,9 +107,10 @@ proc runOne(raw: openArray[byte]) =
     if (flags and 4'u8) != 0'u8:
       writeFile(dropPath, "")
   of 1'u8:
-    writeRawBytes(datPath, buildValidDat(body))
+    let dat = buildValidDat(body)
+    writeRawBytes(datPath, dat)
     if (flags and 1'u8) != 0'u8:
-      writeRawBytes(idxPath, buildTagged([byte('C'), byte('I'), byte('D'), byte('X')], body))
+      writeRawBytes(idxPath, buildIdx(body, dat.len))
     if (flags and 2'u8) != 0'u8:
       writeRawBytes(metaPath, buildTagged([byte('C'), byte('M'), byte('E'), byte('T')], body))
   of 2'u8:
@@ -104,8 +119,9 @@ proc runOne(raw: openArray[byte]) =
     let cut = min(int(uint16(body[0]) or (uint16(body[1]) shl 8)), body.len - 2)
     let p1 = if cut > 0: @(body.toOpenArray(2, 2 + cut - 1)) else: newSeq[byte]()
     let p2 = if 2 + cut < body.len: @(body.toOpenArray(2 + cut, body.len - 1)) else: newSeq[byte]()
-    writeRawBytes(datPath, if (flags and 1'u8) != 0'u8: buildValidDat(p1) else: p1)
-    writeRawBytes(idxPath, if (flags and 2'u8) != 0'u8: buildTagged([byte('C'), byte('I'), byte('D'), byte('X')], p2) else: p2)
+    let dat = if (flags and 1'u8) != 0'u8: buildValidDat(p1) else: p1
+    writeRawBytes(datPath, dat)
+    writeRawBytes(idxPath, if (flags and 2'u8) != 0'u8: buildIdx(p2, dat.len) else: p2)
   else:
     var dat = buildValidDat(body)
     if body.len >= 3 and dat.len > 0:

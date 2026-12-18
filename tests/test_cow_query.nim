@@ -921,6 +921,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
       bigUnknown.add(byte(nLen and 0xFF'u16))
       bigUnknown.add(byte((nLen shr 8) and 0xFF'u16))
       for ch in nm: bigUnknown.add(byte(ch))
+      bigUnknown.add(uint8(ord(cwtString)))
       bigUnknown.add(@[0'u8, 0'u8, 0'u8, 0'u8])
     check cowDecode[PlotV1](bigUnknown, maxBytes = 8_000).error.kind == cowCodec
     # Isolate upfront wireCount budget in cowInspectObject: 40 tiny 2-byte fields
@@ -929,7 +930,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     var manyTiny = @[0xC0'u8, 0x01'u8, 40'u8, 0'u8]
     for i in 0 ..< 40:
       let nm = align($i, 2, '0')
-      manyTiny.add(@[2'u8, 0'u8, byte(nm[0]), byte(nm[1]), 0'u8, 0'u8, 0'u8, 0'u8])
+      manyTiny.add(@[2'u8, 0'u8, byte(nm[0]), byte(nm[1]), uint8(ord(cwtString)), 0'u8, 0'u8, 0'u8, 0'u8])
     check cowInspectObject(manyTiny, maxBytes = 1_000).error.kind == cowCodec
 
     # Schema-free inspection works without the Nim struct definition
@@ -944,7 +945,7 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     # Reject duplicate wire field names
     var dupObj = @[0xC0'u8, 0x01'u8, 2'u8, 0'u8]
     for _ in 0 ..< 2:
-      dupObj.add(@[1'u8, 0'u8, byte('a'), 1'u8, 0'u8, 0'u8, 0'u8, 1'u8])
+      dupObj.add(@[1'u8, 0'u8, byte('a'), uint8(ord(cwtBool)), 1'u8, 0'u8, 0'u8, 0'u8, 1'u8])
     check cowInspectObject(dupObj).error.kind == cowCodec
     check cowDecode[PlotV1](dupObj).error.kind == cowCodec
 

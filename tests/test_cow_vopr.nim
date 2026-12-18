@@ -587,7 +587,7 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
       admissible[seqNo].add(kv)
 
   var minDurableSeq = v.stats().durableFrameSeq
-  recordAdmissible(minDurableSeq, liveKv)
+  recordAdmissible(v.stats().writtenFrameSeq, liveKv)
 
   installVoprHooks(activeDir, seed, failPct, partialPct)
 
@@ -610,7 +610,9 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
     gFault.walFrameWrittenThisStep = false
     gFault.rollbackSyncFailed = false
     let prevKv = liveKv
-    let prevSeq = v.stats().durableFrameSeq
+    # States are keyed by the frame that holds them (`writtenFrameSeq`);
+    # `durableFrameSeq` only advances when `fsync` succeeds.
+    let prevSeq = v.stats().writtenFrameSeq
     let opChoice = rng.nextInt(100)
     template walRollbackIncomplete(): bool =
       gFault.walFrameWrittenThisStep and (gFault.lastSyncFailed or gFault.lastTruncFailed or gFault.rollbackSyncFailed)
@@ -625,7 +627,7 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
       logOp("step=" & $step & " put(" & k & ",len=" & $payload.len & ") -> " & (if r.isOk: "ok" else: $r.error.kind) & " fault=" & gFault.lastFaultOp)
       if r.isOk:
         liveKv = candKv
-        let curSeq = v.stats().durableFrameSeq
+        let curSeq = v.stats().writtenFrameSeq
         if syncOnWrite:
           recordAdmissible(curSeq, liveKv)
           minDurableSeq = max(minDurableSeq, curSeq)
@@ -652,7 +654,7 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
           logOp("step=" & $step & " patch(" & k & ",off=" & $off & ",len=" & $patchData.len & ") -> " & (if r.isOk: "ok" else: $r.error.kind))
           if r.isOk:
             liveKv = candKv
-            let curSeq = v.stats().durableFrameSeq
+            let curSeq = v.stats().writtenFrameSeq
             if syncOnWrite:
               recordAdmissible(curSeq, liveKv)
               minDurableSeq = max(minDurableSeq, curSeq)
@@ -673,7 +675,7 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
         logOp("step=" & $step & " clone(" & src & "->" & dst & ") -> " & (if r.isOk: "ok" else: $r.error.kind))
         if r.isOk:
           liveKv = candKv
-          let curSeq = v.stats().durableFrameSeq
+          let curSeq = v.stats().writtenFrameSeq
           if syncOnWrite:
             recordAdmissible(curSeq, liveKv)
             minDurableSeq = max(minDurableSeq, curSeq)
@@ -693,7 +695,7 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
         logOp("step=" & $step & " del(" & k & ") -> " & (if r.isOk: "ok" else: $r.error.kind))
         if r.isOk:
           liveKv = candKv
-          let curSeq = v.stats().durableFrameSeq
+          let curSeq = v.stats().writtenFrameSeq
           if syncOnWrite and r.value:
             recordAdmissible(curSeq, liveKv)
             minDurableSeq = max(minDurableSeq, curSeq)
@@ -713,7 +715,7 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
         logOp("step=" & $step & " delRange(" & a & "," & b & ") -> " & (if r.isOk: "ok" else: $r.error.kind))
         if r.isOk:
           liveKv = candKv
-          let curSeq = v.stats().durableFrameSeq
+          let curSeq = v.stats().writtenFrameSeq
           if syncOnWrite and r.value > 0:
             recordAdmissible(curSeq, liveKv)
             minDurableSeq = max(minDurableSeq, curSeq)
@@ -748,7 +750,7 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
       logOp("step=" & $step & " transact(flush=" & $wantFlush & ",sync=" & $wantSync & ") -> " & (if r.isOk: "ok" else: $r.error.kind))
       if r.isOk:
         liveKv = readFullKv(v)
-        let curSeq = v.stats().durableFrameSeq
+        let curSeq = v.stats().writtenFrameSeq
         if wantFlush or syncOnWrite:
           recordAdmissible(curSeq, liveKv)
           if wantSync or syncOnWrite:
@@ -820,7 +822,7 @@ proc runVolumeVoprSeed(seed: uint64, numOps: int, rootDir: string) =
 
       if okOp:
         liveKv = readFullKv(v)
-        let curSeq = v.stats().durableFrameSeq
+        let curSeq = v.stats().writtenFrameSeq
         if wantFlush or syncOnWrite:
           recordAdmissible(curSeq, liveKv)
           if wantSync or syncOnWrite:
@@ -1225,7 +1227,13 @@ proc runSegmentVoprSeed(seed: uint64, numOps: int, rootDir: string) =
             rs.close()
             failVopr("SEGMENT LOST after power cut mode=" & $cutMode & ": synced seg " & $id & " vanished!")
           for rec in so.syncedRecs:
-            let rr = rs.read(rec.loc)
+            var rr = rs.read(rec.loc)
+            if rr.isErr and rr.error.kind == cowStaleHandle:
+              # A torn-tail repair gives the segment a new incarnation, so old
+              # locators fail cleanly. The synced bytes must stay at the same offset.
+              var cur = rec.loc
+              cur.incarnation = 0'u64
+              rr = rs.read(cur)
             if rr.isErr or rr.value != rec.data:
               rs.close()
               failVopr("SYNCED RECORD LOST after power cut mode=" & $cutMode & " seg=" & $id & " off=" & $rec.loc.offset & ": " & (if rr.isErr: $rr.error else: "bytes differ"))

@@ -359,10 +359,13 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
         check liveFileSize(wal) == before.walBytes
         if change == "missing snapshot": check not fileExists(path)
         writeFile(path, good)
+        # `flush(sync = false)` advanced `writtenFrameSeq` but not
+        # `durableFrameSeq`, so the repaired flush and save count from the
+        # last written frame.
         if action == "sync":
-          check v.flush().get() == before.durableFrameSeq
+          check v.flush().get() == before.writtenFrameSeq
         else:
-          check v.save().get() == before.durableFrameSeq + 1
+          check v.save().get() == before.writtenFrameSeq + 1
         discard v.crash().get()
         check v.readString("k").get() == "first"
         if action != "sync": check v.readString("next").get() == "value"
@@ -579,10 +582,13 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
           hooks = VolumeHooks(ctx: addr syncs, onFlush: countSync),
         ).get()
         defer: dst.close()
+        # Adopt the history of `src` first. An install from another history
+        # always uses the synced two-phase protocol.
+        check dst.applySnapshot(snap1).get() == 1'u64
         discard dst.put("old", "x").get()
         discard dst.flush(sync = true).get()
         check syncs == 1
-        # Forward applySnapshot with sync=false
+        # Forward applySnapshot with sync=false (same history: deferred dir sync)
         check dst.applySnapshot(snap2, sync = false).get() == 2'u64
         if useClose:
           dst.closeChecked(flushFirst = true).get()
@@ -590,13 +596,13 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
         else:
           check dst.flush(sync = true).get() == 2'u64
           check syncs == 2
-          # Rollback applySnapshot with sync=false -> next flush(sync=true) syncs dir
+          # A rollback always uses the synced two-phase `rollback.cow` install,
+          # even with sync=false, so the next flush(sync=true) has nothing to sync.
           check dst.applySnapshot(snap1, allowRollback = true, sync = false).get() == 1'u64
           check dst.flush(sync = true).get() == 1'u64
-          check syncs == 3
-          # Already synced now -> redundant flush(sync=true) emits no duplicate onFlush
+          check syncs == 2
           check dst.flush(sync = true).get() == 1'u64
-          check syncs == 3
+          check syncs == 2
 
     # 3. Regression (M1): Volume.commit on an empty WriteBatch must still reject a
     #    closed volume with cowClosed and flush pending ops when flushNow = true.

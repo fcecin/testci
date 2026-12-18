@@ -239,6 +239,9 @@ macro withTx*(vol: typed, tx: untyped, args: varargs[untyped]): untyped =
   ## * `flushNow = false`
   ## * `sync = true`
   ##
+  ## A post-commit hook error (for example `cowVersionMismatch` from `onWrite`)
+  ## never runs the body again, because the writes are already applied.
+  ##
   ## Exits cleanly without committing if the body raises an exception or exits
   ## early (`return` / `break` / `continue`). Because `withTx` expands to a
   ## retry loop, a bare `break` or `continue` aborts the transaction once; use
@@ -256,6 +259,7 @@ macro withTx*(vol: typed, tx: untyped, args: varargs[untyped]): untyped =
   let beginTxSym = bindSym("beginTx")
   let commitSym = bindSym("commit")
   let abortSym = bindSym("abort")
+  let txCommittedSym = bindSym("committed")
   let unwrapSym = bindSym("unwrapOrRaise")
   let raiseCowSym = bindSym("raiseCow")
   let cowExcSym = bindSym("CowException")
@@ -291,13 +295,16 @@ macro withTx*(vol: typed, tx: untyped, args: varargs[untyped]): untyped =
             let `errVarSym` = `commitCall`
             if `errVarSym`.isOk:
               `committedSym` = true
-            elif `errVarSym`.error.kind == `verMisSym` and `attemptSym` < `maxRetSym`:
+            elif `errVarSym`.error.kind == `verMisSym` and not `txCommittedSym`(`tx`) and
+                `attemptSym` < `maxRetSym`:
               `keepGoingSym` = true
               inc `attemptSym`
             else:
               `raiseCowSym`(`errVarSym`.error)
           except `cowExcSym` as `excSym`:
-            if `excSym`.err.kind == `verMisSym` and `attemptSym` < `maxRetSym`:
+            # Retry only a conflict found before the commit applied the writes.
+            if `excSym`.err.kind == `verMisSym` and not `txCommittedSym`(`tx`) and
+                `attemptSym` < `maxRetSym`:
               `keepGoingSym` = true
               inc `attemptSym`
             else:
@@ -320,6 +327,12 @@ proc `[]=`*(v: Volume, key: uint64, val: string) {.gcsafe, raises: [CowException
   if r.isErr:
     raiseCow(r.error)
 
+proc `[]=`*(v: Volume, key: int64, val: string) {.gcsafe, raises: [CowException].} =
+  ## Stores string `val` under signed `int64` `key`, raising `CowException` on error.
+  let r = v.put(key, val)
+  if r.isErr:
+    raiseCow(r.error)
+
 proc `[]=`*(
     v: Volume, key: string, val: openArray[byte]
 ) {.gcsafe, raises: [CowException].} =
@@ -336,6 +349,14 @@ proc `[]=`*(
   if r.isErr:
     raiseCow(r.error)
 
+proc `[]=`*(
+    v: Volume, key: int64, val: openArray[byte]
+) {.gcsafe, raises: [CowException].} =
+  ## Stores raw byte slice `val` under signed `int64` `key`.
+  let r = v.put(key, val)
+  if r.isErr:
+    raiseCow(r.error)
+
 proc `[]`*(v: Volume, key: string): string {.gcsafe, raises: [CowException].} =
   ## Atomically reads `key` as a string (verifying CRC32), raising `CowException`
   ## if missing or corrupted.
@@ -346,6 +367,13 @@ proc `[]`*(v: Volume, key: string): string {.gcsafe, raises: [CowException].} =
 
 proc `[]`*(v: Volume, key: uint64): string {.gcsafe, raises: [CowException].} =
   ## Atomically reads big-endian `uint64` `key` as a string.
+  let r = v.readString(key)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
+proc `[]`*(v: Volume, key: int64): string {.gcsafe, raises: [CowException].} =
+  ## Atomically reads signed `int64` `key` as a string.
   let r = v.readString(key)
   if r.isErr:
     raiseCow(r.error)
@@ -369,6 +397,12 @@ proc `[]`*(
   ## Reads big-endian `uint64` `key` as a string from frozen MVCC snapshot `snap`.
   v[snap, cowKey(key)]
 
+proc `[]`*(
+    v: Volume, snap: SnapId, key: int64
+): string {.gcsafe, raises: [CowException].} =
+  ## Reads signed `int64` `key` as a string from frozen MVCC snapshot `snap`.
+  v[snap, cowKey(key)]
+
 proc getOrDefault*(
     v: Volume, key: string, default = ""
 ): string {.gcsafe, raises: [CowException].} =
@@ -387,12 +421,22 @@ proc getOrDefault*(
   ## Reads big-endian `uint64` `key` as a string, returning `default` if absent.
   v.getOrDefault(cowKey(key), default)
 
+proc getOrDefault*(
+    v: Volume, key: int64, default = ""
+): string {.gcsafe, raises: [CowException].} =
+  ## Reads signed `int64` `key` as a string, returning `default` if absent.
+  v.getOrDefault(cowKey(key), default)
+
 proc contains*(v: Volume, key: string): bool {.inline, gcsafe, raises: [].} =
   ## Returns `true` if `key` currently exists in `v` (`key in v`).
   v.exists(key)
 
 proc contains*(v: Volume, key: uint64): bool {.inline, gcsafe, raises: [].} =
   ## Returns `true` if big-endian `uint64` `key` currently exists in `v`.
+  v.exists(key)
+
+proc contains*(v: Volume, key: int64): bool {.inline, gcsafe, raises: [].} =
+  ## Returns `true` if signed `int64` `key` currently exists in `v`.
   v.exists(key)
 
 proc len*(v: Volume): int {.inline, gcsafe, raises: [].} =
@@ -407,6 +451,12 @@ proc delete*(v: Volume, key: string) {.gcsafe, raises: [CowException].} =
 
 proc delete*(v: Volume, key: uint64) {.gcsafe, raises: [CowException].} =
   ## Deletes big-endian `uint64` `key` from `v` (no-op if absent).
+  let r = v.del(key)
+  if r.isErr:
+    raiseCow(r.error)
+
+proc delete*(v: Volume, key: int64) {.gcsafe, raises: [CowException].} =
+  ## Deletes signed `int64` `key` from `v` (no-op if absent).
   let r = v.del(key)
   if r.isErr:
     raiseCow(r.error)
@@ -472,12 +522,20 @@ proc `[]=`*(tx: VolumeTx, key: uint64, val: string) {.inline, gcsafe, raises: []
   ## Stages string `val` under big-endian `uint64` `key` inside `tx`.
   tx.put(key, val)
 
+proc `[]=`*(tx: VolumeTx, key: int64, val: string) {.inline, gcsafe, raises: [].} =
+  ## Stages string `val` under signed `int64` `key` inside `tx`.
+  tx.put(key, val)
+
 proc `[]=`*(tx: VolumeTx, key: string, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
   ## Stages raw bytes `val` under `key` inside `tx`.
   tx.put(key, val)
 
 proc `[]=`*(tx: VolumeTx, key: uint64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
   ## Stages raw bytes `val` under big-endian `uint64` `key` inside `tx`.
+  tx.put(key, val)
+
+proc `[]=`*(tx: VolumeTx, key: int64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
+  ## Stages raw bytes `val` under signed `int64` `key` inside `tx`.
   tx.put(key, val)
 
 proc `[]`*(tx: VolumeTx, key: string): string {.gcsafe, raises: [CowException].} =
@@ -489,6 +547,13 @@ proc `[]`*(tx: VolumeTx, key: string): string {.gcsafe, raises: [CowException].}
 
 proc `[]`*(tx: VolumeTx, key: uint64): string {.gcsafe, raises: [CowException].} =
   ## Reads big-endian `uint64` `key` as a string inside `tx`.
+  let r = tx.readString(key)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
+proc `[]`*(tx: VolumeTx, key: int64): string {.gcsafe, raises: [CowException].} =
+  ## Reads signed `int64` `key` as a string inside `tx`.
   let r = tx.readString(key)
   if r.isErr:
     raiseCow(r.error)
@@ -510,6 +575,11 @@ proc getOrDefault*(
 ): string {.gcsafe, raises: [CowException].} =
   tx.getOrDefault(cowKey(key), default)
 
+proc getOrDefault*(
+    tx: VolumeTx, key: int64, default = ""
+): string {.gcsafe, raises: [CowException].} =
+  tx.getOrDefault(cowKey(key), default)
+
 proc contains*(tx: VolumeTx, key: string): bool {.gcsafe, raises: [CowException].} =
   ## Returns `true` if `key` exists inside `tx` (recording `key` in read-set).
   unwrapOrRaise(tx.exists(key))
@@ -517,11 +587,17 @@ proc contains*(tx: VolumeTx, key: string): bool {.gcsafe, raises: [CowException]
 proc contains*(tx: VolumeTx, key: uint64): bool {.gcsafe, raises: [CowException].} =
   unwrapOrRaise(tx.exists(key))
 
+proc contains*(tx: VolumeTx, key: int64): bool {.gcsafe, raises: [CowException].} =
+  unwrapOrRaise(tx.exists(key))
+
 proc delete*(tx: VolumeTx, key: string) {.inline, gcsafe, raises: [].} =
   ## Stages deletion of `key` inside `tx`.
   tx.del(key)
 
 proc delete*(tx: VolumeTx, key: uint64) {.inline, gcsafe, raises: [].} =
+  tx.del(key)
+
+proc delete*(tx: VolumeTx, key: int64) {.inline, gcsafe, raises: [].} =
   tx.del(key)
 
 # --- Collection[T] map-like operators & iterators ----------------------------

@@ -41,6 +41,7 @@ type
     ## Fallible lifecycle or event phase reported to a mux `onError` handler.
     Attach
     Write
+    BeforeAppend
     Append
     Close
 
@@ -965,6 +966,18 @@ proc segMuxOnAttach(
     cast[ptr SegmentMuxState](ctx), s, "SegmentMux"
   )
 
+proc segMuxOnBeforeAppend(
+    ctx: pointer, s: SegmentStore, segId: uint64
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  dispatchMuxFallible(
+    cast[ptr SegmentMuxState](ctx),
+    SegmentHooks,
+    s,
+    CowHookPhase.BeforeAppend,
+    onBeforeAppend,
+    slot.hooks.onBeforeAppend(slot.hooks.ctx, s, segId),
+  )
+
 proc segMuxOnAppend(
     ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
@@ -1065,6 +1078,7 @@ proc toHooks*(m: SegmentMux): SegmentHooks =
   SegmentHooks(
     ctx: m.raw,
     onAttach: segMuxOnAttach,
+    onBeforeAppend: segMuxOnBeforeAppend,
     onAppend: segMuxOnAppend,
     onSync: segMuxOnSync,
     onSealIndex: segMuxOnSealIndex,
@@ -1104,7 +1118,9 @@ func manualFlush*(): VolumeHooks {.inline.} =
 proc wtSyncWrite(
     _: pointer, v: Volume, ev: VolumeWriteEvent
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  if ev.pendingOps > 0:
+  # Also sync a frame that `commit(..., flushNow = true, sync = false)` wrote
+  # without `fsync`: it is written but not durable yet.
+  if ev.pendingOps > 0 or ev.writtenFrameSeq > ev.durableFrameSeq:
     let fr = v.flush(sync = true)
     if fr.isErr:
       return err(fr.error)
@@ -1393,17 +1409,18 @@ proc refreshDirtySegLocked(c: ptr SyncOnRotateCtx, s: SegmentStore, segId: uint6
   else:
     removeDirtySegLocked(c, segId)
 
-proc syncOnRotateOnAppend(
-    ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+proc syncOnRotateOnBeforeAppend(
+    ctx: pointer, s: SegmentStore, segId: uint64
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  # Runs BEFORE the record is written. If a sync of a previous segment fails,
+  # `append` returns the error without writing, so a retry is duplicate-free.
   let c = cast[ptr SyncOnRotateCtx](ctx)
   var toSync: CVec[uint64]
   defer:
     toSync.freeVec()
   withLock c.lock:
-    refreshDirtySegLocked(c, s, ev.segId)
     for i in 0 ..< c.dirtySegs.len:
-      if c.dirtySegs[i] != ev.segId:
+      if c.dirtySegs[i] != segId:
         toSync.add(c.dirtySegs[i])
   # Sync outside lock; only remove from `dirtySegs` AFTER `syncSegment` succeeds
   # (so a transient `EIO` is never forgotten and will be retried on future rotations/close).
@@ -1419,6 +1436,15 @@ proc syncOnRotateOnAppend(
       hadErr = true
   if hadErr:
     return err(firstErr)
+  ok()
+
+proc syncOnRotateOnAppend(
+    ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  # Track the segment that this record made dirty.
+  let c = cast[ptr SyncOnRotateCtx](ctx)
+  withLock c.lock:
+    refreshDirtySegLocked(c, s, ev.segId)
   ok()
 
 proc syncOnRotateOnSync(
@@ -1496,6 +1522,11 @@ proc syncOnRotate*(syncOnClose = true): SegmentHooks =
   ## on `EIO`) and syncing remaining dirty segments on `closeChecked()` / `close()`
   ## when `syncOnClose = true`.
   ##
+  ## The sync of the previous segments runs in `onBeforeAppend`, BEFORE the
+  ## first record of the new segment is written. If that sync fails, `append`
+  ## returns the error and writes nothing, so the caller can retry the same
+  ## record without a duplicate.
+  ##
   ## Crash loss window: because this policy has no wall-clock timer, an abrupt
   ## power cut or `SIGKILL` before rotation or `closeChecked()` can lose up to
   ## the current unsynced active segment (all previously rotated segments are
@@ -1506,6 +1537,7 @@ proc syncOnRotate*(syncOnClose = true): SegmentHooks =
   c.syncOnClose = syncOnClose
   SegmentHooks(
     ctx: c,
+    onBeforeAppend: syncOnRotateOnBeforeAppend,
     onAppend: syncOnRotateOnAppend,
     onSync: syncOnRotateOnSync,
     onSealIndex: syncOnRotateOnSealIndex,

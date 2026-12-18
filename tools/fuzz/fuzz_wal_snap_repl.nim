@@ -20,61 +20,69 @@ func putU64LE(b: var seq[byte], off: int, v: uint64) {.inline.} =
   for i in 0 ..< 8:
     b[off + i] = byte((v shr (i * 8)) and 0xFF'u64)
 
+const
+  WalHdr = 40      # [magic][ver][flags][lineage][seq][payLen][hdrCrc][frameCrc]
+  WalHdrCrcAt = 32 # header CRC covers bytes 0 ..< 32
+  WalFrameCrcAt = 36
+  SnapHdr = 32     # [magic][ver][flags][lineage][lastSeq][hdrCrc]
+  SnapHdrCrcAt = 28
+  SnapMin = SnapHdr + 12
+  FuzzLineage = 1'u64
+
 proc fixSnapCrc(raw: openArray[byte]): seq[byte] =
+  ## Makes `raw` a format v1 snapshot with correct header and file CRCs.
   if raw.len >= 4 and raw[0] == byte('C') and raw[1] == byte('S') and
       raw[2] == byte('N') and raw[3] == byte('P'):
     result = @raw
-    if result.len < 20:
-      result.setLen(20)
-    putU32LE(result, 4, 1'u32)
-    let c = crc32(result.toOpenArray(0, result.len - 5))
-    putU32LE(result, result.len - 4, c)
+    if result.len < SnapMin:
+      result.setLen(SnapMin)
   else:
-    result = newSeq[byte](16 + raw.len + 4)
+    result = newSeq[byte](SnapHdr + raw.len + 4)
     result[0] = byte('C'); result[1] = byte('S'); result[2] = byte('N'); result[3] = byte('P')
-    putU32LE(result, 4, 1'u32)
-    putU64LE(result, 8, 1'u64)
+    putU64LE(result, 12, FuzzLineage)
+    putU64LE(result, 20, 1'u64)
     if raw.len > 0:
-      copyMem(addr result[16], unsafeAddr raw[0], raw.len)
-    let c = crc32(result.toOpenArray(0, result.len - 5))
-    putU32LE(result, result.len - 4, c)
+      copyMem(addr result[SnapHdr], unsafeAddr raw[0], raw.len)
+  putU32LE(result, 4, 1'u32)
+  putU32LE(result, 8, 0'u32)
+  putU32LE(result, SnapHdrCrcAt, crc32(result.toOpenArray(0, SnapHdrCrcAt - 1)))
+  putU32LE(result, result.len - 4, crc32(result.toOpenArray(0, result.len - 5)))
+
+proc sealFrame(b: var seq[byte], pos: int, payLen: uint32) =
+  putU32LE(b, pos + 4, 1'u32)
+  putU32LE(b, pos + 8, 0'u32)
+  putU64LE(b, pos + 12, FuzzLineage)
+  putU32LE(b, pos + 28, payLen)
+  putU32LE(b, pos + WalHdrCrcAt, crc32(b.toOpenArray(pos, pos + WalHdrCrcAt - 1)))
+  var c = crc32Update(0xFFFFFFFF'u32, b.toOpenArray(pos, pos + WalFrameCrcAt - 1))
+  if payLen > 0'u32:
+    c = crc32Update(c, b.toOpenArray(pos + WalHdr, pos + WalHdr + int(payLen) - 1))
+  putU32LE(b, pos + WalFrameCrcAt, not c)
 
 proc fixWalCrc(raw: openArray[byte]): seq[byte] =
-  if raw.len >= 28 and raw[0] == byte('C') and raw[1] == byte('W') and
+  ## Makes `raw` a stream of format v1 frames with correct header and frame
+  ## CRCs, so the fuzzer reaches the op decoder and the apply paths.
+  if raw.len >= WalHdr and raw[0] == byte('C') and raw[1] == byte('W') and
       raw[2] == byte('A') and raw[3] == byte('L'):
     result = @raw
     var pos = 0
-    while pos + 28 <= result.len:
+    while pos + WalHdr <= result.len:
       if result[pos] != byte('C') or result[pos + 1] != byte('W') or
           result[pos + 2] != byte('A') or result[pos + 3] != byte('L'):
         break
-      putU32LE(result, pos + 4, 1'u32)
-      let payLen = uint32(result[pos + 16]) or (uint32(result[pos + 17]) shl 8) or
-                   (uint32(result[pos + 18]) shl 16) or (uint32(result[pos + 19]) shl 24)
-      let avail = uint64(result.len - (pos + 28))
+      let payLen = uint32(result[pos + 28]) or (uint32(result[pos + 29]) shl 8) or
+                   (uint32(result[pos + 30]) shl 16) or (uint32(result[pos + 31]) shl 24)
+      let avail = uint64(result.len - (pos + WalHdr))
       let clampedPay = uint32(min(uint64(payLen), avail))
-      putU32LE(result, pos + 16, clampedPay)
-      let hCrc = crc32(result.toOpenArray(pos, pos + 19))
-      putU32LE(result, pos + 20, hCrc)
-      var fCrc = crc32Update(0'u32, result.toOpenArray(pos, pos + 23))
-      if clampedPay > 0'u32:
-        fCrc = crc32Update(fCrc, result.toOpenArray(pos + 28, pos + 28 + int(clampedPay) - 1))
-      putU32LE(result, pos + 24, fCrc)
-      pos += 28 + int(clampedPay)
+      sealFrame(result, pos, clampedPay)
+      pos += WalHdr + int(clampedPay)
   else:
-    result = newSeq[byte](28 + raw.len)
+    result = newSeq[byte](WalHdr + raw.len)
     result[0] = byte('C'); result[1] = byte('W'); result[2] = byte('A'); result[3] = byte('L')
-    putU32LE(result, 4, 1'u32)
-    putU64LE(result, 8, 1'u64)
-    putU32LE(result, 16, uint32(raw.len))
+    putU64LE(result, 20, 1'u64)
     if raw.len > 0:
-      copyMem(addr result[28], unsafeAddr raw[0], raw.len)
-    let hCrc = crc32(result.toOpenArray(0, 19))
-    putU32LE(result, 20, hCrc)
-    var fCrc = crc32Update(0'u32, result.toOpenArray(0, 23))
-    if raw.len > 0:
-      fCrc = crc32Update(fCrc, result.toOpenArray(28, 28 + raw.len - 1))
-    putU32LE(result, 24, fCrc)
+      copyMem(addr result[WalHdr], unsafeAddr raw[0], raw.len)
+    sealFrame(result, 0, uint32(raw.len))
 
 proc writeRawBytes(path: string, data: openArray[byte]) =
   var s = newString(data.len)

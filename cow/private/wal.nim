@@ -3,12 +3,13 @@
 ## Uses the exact same binary framing for both RAM-only volumes (simulation
 ## crash/torn-tail testing & replication streaming) and disk-backed directories.
 ##
-## WAL frame wire layout (little-endian):
+## WAL frame wire layout (format version 1, little-endian):
 ##
 ## .. code-block::
 ##
-##   [4B magic "CWAL"] [4B version=1] [8B frameSeq] [4B payloadLen]
-##   [4B headerCrc32(0..19)] [4B frameCrc32(0..23 + payload)]
+##   [4B magic "CWAL"] [4B version=1] [4B flags=0] [8B lineageId]
+##   [8B frameSeq] [4B payloadLen]
+##   [4B headerCrc32(bytes 0..31)] [4B frameCrc32(bytes 0..35 + payload)]
 ##   [payloadLen bytes]:
 ##     [4B opCount]
 ##     repeat opCount:
@@ -19,11 +20,12 @@
 ##       if DelRange: [4B hasStop] [4B stopLen] [stopLen bytes]
 ##       if Clone:    [4B dstLen]  [dstLen bytes]
 ##
-## Deduplicated snapshot wire layout (little-endian):
+## Deduplicated snapshot wire layout (format version 1, little-endian):
 ##
 ## .. code-block::
 ##
-##   [4B magic "CSNP"] [4B version=1] [8B lastFrameSeq]
+##   [4B magic "CSNP"] [4B version=1] [4B flags=0] [8B lineageId]
+##   [8B lastFrameSeq] [4B headerCrc32(bytes 0..27)]
 ##   [4B blockCount]
 ##   repeat blockCount:
 ##     [4B valLen] [valLen bytes]
@@ -31,6 +33,16 @@
 ##   repeat entryCount:
 ##     [4B keyLen] [keyLen bytes] [8B version] [4B blockIdx]
 ##   [4B crc32(all preceding bytes)]
+##
+## Format rules for all versions:
+## * Every format version keeps the header fields up to and including the
+##   header CRC at the offsets above. Thus a reader can always check the magic
+##   and the header CRC of a frame or snapshot from a newer writer.
+## * A reader checks the magic and the header CRC first. If both are correct
+##   but the version or the flags are unknown, the reader returns
+##   `cowUnsupportedFormat` and does not change the file.
+## * `lineageId` identifies one database history. The value `0` means that the
+##   history is not known. Volumes never write `0`.
 
 {.push raises: [].}
 
@@ -41,7 +53,18 @@ const
   WalMagic* = [byte('C'), byte('W'), byte('A'), byte('L')]
   SnapMagic* = [byte('C'), byte('S'), byte('N'), byte('P')]
   FormatVersion* = 1'u32
-  WalHeaderSize* = 28
+  WalHeaderSize* = 40
+    ## Size of the WAL frame header, including both checksums.
+  WalHdrCrcSpan* = 32
+    ## Number of WAL header bytes that the header CRC covers.
+  WalFrameCrcPos* = 36
+    ## Byte offset of the frame CRC inside the WAL header.
+  SnapHeaderSize* = 32
+    ## Size of the snapshot header, including the header CRC.
+  SnapHdrCrcSpan* = 28
+    ## Number of snapshot header bytes that the header CRC covers.
+  SnapMinSize* = SnapHeaderSize + 4 + 4 + 4
+    ## Smallest valid snapshot: header, block count, entry count, file CRC.
   WalMaxPayloadBytes* =
     when sizeof(int) > 4:
       uint64(high(uint32)) - uint64(WalHeaderSize)
@@ -51,6 +74,7 @@ const
 type
   WalFrame* = object
     seqNo*: uint64
+    lineageId*: uint64
     ops*: seq[WalOp]
     fileOffset*: int64
     frameLen*: int
@@ -61,11 +85,33 @@ type
     payloadLen*: uint32
     frameCrc*: uint32
 
+  WalHeader* = object
+    ## Decoded fields of a WAL frame header.
+    version*: uint32
+    flags*: uint32
+    lineageId*: uint64
+    seqNo*: uint64
+    payloadLen*: uint32
+    frameCrc*: uint32
+
+  WalHeaderCheck* = enum
+    whcValid       ## Magic, header CRC, version, flags and sequence are correct.
+    whcBad         ## Bad magic, bad header CRC or bad sequence. This is not a frame.
+    whcUnsupported ## Magic and header CRC are correct. The version or flags are unknown.
+
+  WalOpsCheck* = enum
+    wocValid       ## All ops decode and fill the payload exactly.
+    wocMalformed   ## The op structure is not correct.
+    wocUnsupported ## The payload has an op kind that this reader does not know.
+
   WalDecodeResult* = object
     frames*: seq[WalFrame]
     validBytes*: int
     truncatedTail*: bool
     corruptMiddle*: bool ## True if a valid intact frame exists AFTER the corrupted frame.
+    unsupported*: bool   ## True if a frame from a newer format stopped the decode.
+    mixedLineage*: bool  ## True if two frames have different non-zero lineage IDs.
+    lineageId*: uint64   ## Lineage ID of the first intact frame (0 if none).
     firstSeq*: uint64    ## Sequence number of first intact frame in the WAL (0 if none).
     lastSeq*: uint64     ## Sequence number of last intact frame in the WAL (0 if none).
 
@@ -74,7 +120,13 @@ type
     version*: uint64
     blockIdx*: uint32
 
+  SnapshotHeader* = object
+    ## Decoded fields of a snapshot header.
+    lineageId*: uint64
+    lastFrameSeq*: uint64
+
   DecodedSnapshot* = object
+    lineageId*: uint64
     lastFrameSeq*: uint64
     blocks*: seq[seq[byte]]
     entries*: seq[SnapEntry]
@@ -101,50 +153,85 @@ proc putRaw(dst: var seq[byte], bytes: openArray[byte]) {.inline.} =
     dst.setLen(oldLen + bytes.len)
     copyMem(addr dst[oldLen], unsafeAddr bytes[0], bytes.len)
 
-proc getU32(src: openArray[byte], pos: var int, val: var uint32): bool {.inline.} =
-  if pos < 0 or pos > src.len - 4:
-    return false
-  val =
-    uint32(src[pos]) or
+func storeU32(dst: var openArray[byte], pos: int, v: uint32) {.inline.} =
+  for i in 0 ..< 4:
+    dst[pos + i] = byte((v shr (i * 8)) and 0xFF'u32)
+
+func storeU64(dst: var openArray[byte], pos: int, v: uint64) {.inline.} =
+  for i in 0 ..< 8:
+    dst[pos + i] = byte((v shr (i * 8)) and 0xFF'u64)
+
+func loadU32(src: openArray[byte], pos: int): uint32 {.inline.} =
+  uint32(src[pos]) or
     (uint32(src[pos + 1]) shl 8) or
     (uint32(src[pos + 2]) shl 16) or
     (uint32(src[pos + 3]) shl 24)
+
+func loadU64(src: openArray[byte], pos: int): uint64 {.inline.} =
+  for i in 0 ..< 8:
+    result = result or (uint64(src[pos + i]) shl (i * 8))
+
+proc getU32(src: openArray[byte], pos: var int, val: var uint32): bool {.inline.} =
+  if pos < 0 or pos > src.len - 4:
+    return false
+  val = loadU32(src, pos)
   pos += 4
   true
-
-proc walFrameChecksum*(frame: openArray[byte]): uint32 {.inline.} =
-  ## Read the checksum from an encoded or already verified frame.
-  var pos = WalHeaderSize - 4
-  discard getU32(frame, pos, result)
 
 proc getU64(src: openArray[byte], pos: var int, val: var uint64): bool {.inline.} =
   if pos < 0 or pos > src.len - 8:
     return false
-  var acc = 0'u64
-  for i in 0 ..< 8:
-    acc = acc or (uint64(src[pos + i]) shl (i * 8))
+  val = loadU64(src, pos)
   pos += 8
-  val = acc
   true
+
+# --- WAL frame header --------------------------------------------------------
+
+func hasWalMagicAt(raw: openArray[byte], pos: int): bool {.inline.} =
+  pos >= 0 and pos + 4 <= raw.len and
+    raw[pos] == WalMagic[0] and raw[pos + 1] == WalMagic[1] and
+    raw[pos + 2] == WalMagic[2] and raw[pos + 3] == WalMagic[3]
+
+proc checkWalHeader*(hdr: openArray[byte], outHdr: var WalHeader): WalHeaderCheck =
+  ## Checks a WAL frame header in this order: magic, header CRC, version and
+  ## flags, sequence number. The version and the flags are read only after the
+  ## header CRC is correct.
+  if hdr.len < WalHeaderSize or not hasWalMagicAt(hdr, 0):
+    return whcBad
+  if crc32(hdr.toOpenArray(0, WalHdrCrcSpan - 1)) != loadU32(hdr, WalHdrCrcSpan):
+    return whcBad
+  outHdr = WalHeader(
+    version: loadU32(hdr, 4),
+    flags: loadU32(hdr, 8),
+    lineageId: loadU64(hdr, 12),
+    seqNo: loadU64(hdr, 20),
+    payloadLen: loadU32(hdr, 28),
+    frameCrc: loadU32(hdr, WalFrameCrcPos),
+  )
+  if outHdr.version != FormatVersion or outHdr.flags != 0'u32:
+    return whcUnsupported
+  if outHdr.seqNo == 0'u64 or outHdr.seqNo == high(uint64):
+    return whcBad
+  whcValid
+
+proc walFrameChecksum*(frame: openArray[byte]): uint32 {.inline.} =
+  ## Read the checksum from an encoded or already verified frame.
+  if frame.len >= WalHeaderSize:
+    result = loadU32(frame, WalFrameCrcPos)
+
+proc walFrameLineage*(frame: openArray[byte]): uint64 {.inline.} =
+  ## Read the lineage ID from an encoded or already verified frame.
+  if frame.len >= WalHeaderSize:
+    result = loadU64(frame, 12)
 
 func length*(entry: WalFrameIndexEntry): int {.inline.} =
   WalHeaderSize + int(entry.payloadLen)
 
 proc matchesWalHeader*(header: openArray[byte], entry: WalFrameIndexEntry): bool =
   ## Verify the previous frame's identity without rescanning its payload.
-  if header.len < WalHeaderSize:
-    return false
-  for i in 0 ..< WalMagic.len:
-    if header[i] != WalMagic[i]:
-      return false
-  var pos = 4
-  var ver, payloadLen, hdrCrc, frameCrc: uint32
-  var seqNo: uint64
-  getU32(header, pos, ver) and ver == FormatVersion and
-    getU64(header, pos, seqNo) and seqNo == entry.seqNo and
-    getU32(header, pos, payloadLen) and payloadLen == entry.payloadLen and
-    getU32(header, pos, hdrCrc) and hdrCrc == crc32(header.toOpenArray(0, 19)) and
-    getU32(header, pos, frameCrc) and frameCrc == entry.frameCrc
+  var h: WalHeader
+  checkWalHeader(header, h) == whcValid and h.seqNo == entry.seqNo and
+    h.payloadLen == entry.payloadLen and h.frameCrc == entry.frameCrc
 
 func u32Fits(v: uint32, avail: int, outLen: var int): bool {.inline.} =
   ## 32-bit-safe bounds check converting `uint32` to `int` only when `<= avail`.
@@ -192,8 +279,27 @@ func opEncodedSize*(op: WalOp): Result[uint64, CowError] =
     sz += 4'u64 + 4'u64 + uint64(op.data.len)
   ok(sz)
 
+proc writeWalHeader(
+    frame: var openArray[byte], seqNo, lineageId: uint64, payloadLen: uint32
+) {.inline.} =
+  for i in 0 ..< 4:
+    frame[i] = WalMagic[i]
+  storeU32(frame, 4, FormatVersion)
+  storeU32(frame, 8, 0'u32)
+  storeU64(frame, 12, lineageId)
+  storeU64(frame, 20, seqNo)
+  storeU32(frame, 28, payloadLen)
+  storeU32(frame, WalHdrCrcSpan, crc32(frame.toOpenArray(0, WalHdrCrcSpan - 1)))
+
+proc sealWalFrameCrc(frame: var openArray[byte], totalLen: int) {.inline.} =
+  var crc = crc32Update(0xFFFFFFFF'u32, frame.toOpenArray(0, WalFrameCrcPos - 1))
+  if totalLen > WalHeaderSize:
+    crc = crc32Update(crc, frame.toOpenArray(WalHeaderSize, totalLen - 1))
+  storeU32(frame, WalFrameCrcPos, not crc)
+
 proc buildWalFrameFromRawOps*(
     seqNo: uint64,
+    lineageId: uint64,
     opCount: int,
     part1: ptr UncheckedArray[byte],
     part1Len: int,
@@ -211,38 +317,17 @@ proc buildWalFrameFromRawOps*(
   let payloadLen = int(payloadLen64)
   let totalLen = WalHeaderSize + payloadLen
   var frame = newSeq[byte](totalLen)
-  # Header [0..19]: magic(4) + version(4) + seqNo(8) + payloadLen(4)
-  for i in 0 ..< 4:
-    frame[i] = WalMagic[i]
-  for i in 0 ..< 4:
-    frame[4 + i] = byte((FormatVersion shr (i * 8)) and 0xFF'u32)
-  for i in 0 ..< 8:
-    frame[8 + i] = byte((seqNo shr (i * 8)) and 0xFF'u64)
-  let plU32 = uint32(payloadLen64)
-  for i in 0 ..< 4:
-    frame[16 + i] = byte((plU32 shr (i * 8)) and 0xFF'u32)
-  # Header CRC [20..23] over header[0..19]
-  let hdrCrc = crc32(frame.toOpenArray(0, 19))
-  for i in 0 ..< 4:
-    frame[20 + i] = byte((hdrCrc shr (i * 8)) and 0xFF'u32)
-  # Payload starts at WalHeaderSize (28): opCount(4) + part1 + part2
-  let ocU32 = uint32(opCount)
-  for i in 0 ..< 4:
-    frame[WalHeaderSize + i] = byte((ocU32 shr (i * 8)) and 0xFF'u32)
+  writeWalHeader(frame, seqNo, lineageId, uint32(payloadLen64))
+  storeU32(frame, WalHeaderSize, uint32(opCount))
   if part1Len > 0:
     copyMem(addr frame[WalHeaderSize + 4], part1, part1Len)
   if part2.len > 0:
     copyMem(addr frame[WalHeaderSize + 4 + part1Len], unsafeAddr part2[0], part2.len)
-  # Frame CRC [24..27] over header[0..23] + payload[28 ..< totalLen]
-  var crc = crc32Update(0xFFFFFFFF'u32, frame.toOpenArray(0, 23))
-  crc = crc32Update(crc, frame.toOpenArray(WalHeaderSize, totalLen - 1))
-  let finalCrc = not crc
-  for i in 0 ..< 4:
-    frame[24 + i] = byte((finalCrc shr (i * 8)) and 0xFF'u32)
+  sealWalFrameCrc(frame, totalLen)
   ok(frame)
 
 proc encodeWalFrame*(
-    seqNo: uint64, ops: openArray[WalOp]
+    seqNo: uint64, ops: openArray[WalOp], lineageId = 0'u64
 ): Result[seq[byte], CowError] =
   ## Encodes an atomic batch of `ops` into a CRC32-protected binary WAL frame.
   ## Returns `cowFull` if the frame payload would exceed the 4 GiB wire limit.
@@ -259,67 +344,59 @@ proc encodeWalFrame*(
       return err(cowErr(cowFull, "WAL frame payload exceeds maximum 4GB limit"))
     totalPayload += osz.value
 
-  var payload = newSeqOfCap[byte](int(totalPayload))
-  payload.putU32(uint32(ops.len))
+  var res = newSeqOfCap[byte](WalHeaderSize + int(totalPayload))
+  res.setLen(WalHeaderSize)
+  res.putU32(uint32(ops.len))
   for op in ops:
-    payload.add(byte(ord(op.kind)))
-    payload.putU32(uint32(op.key.len))
-    payload.putRaw(op.key)
+    res.add(byte(ord(op.kind)))
+    res.putU32(uint32(op.key.len))
+    res.putRaw(op.key)
     case op.kind
     of CowOpKind.Put, CowOpKind.Clone:
-      payload.putU32(uint32(op.data.len))
-      payload.putRaw(op.data)
+      res.putU32(uint32(op.data.len))
+      res.putRaw(op.data)
     of CowOpKind.Patch:
-      payload.putU32(uint32(op.offset))
-      payload.putU32(uint32(op.data.len))
-      payload.putRaw(op.data)
+      res.putU32(uint32(op.offset))
+      res.putU32(uint32(op.data.len))
+      res.putRaw(op.data)
     of CowOpKind.Del:
       discard
     of CowOpKind.DelRange:
-      payload.putU32(if op.offset != 0'i64: 1'u32 else: 0'u32)
-      payload.putU32(uint32(op.data.len))
-      payload.putRaw(op.data)
-
-  var res = newSeqOfCap[byte](WalHeaderSize + payload.len)
-  res.putRaw(WalMagic)
-  res.putU32(FormatVersion)
-  res.putU64(seqNo)
-  res.putU32(uint32(payload.len))
-  let hdrCrc = crc32(res.toOpenArray(0, 19))
-  res.putU32(hdrCrc)
-  # Frame CRC covers header[0..23] + payload.
-  var crc = crc32Update(0xFFFFFFFF'u32, res)
-  crc = crc32Update(crc, payload)
-  res.putU32(not crc)
-  res.putRaw(payload)
+      res.putU32(if op.offset != 0'i64: 1'u32 else: 0'u32)
+      res.putU32(uint32(op.data.len))
+      res.putRaw(op.data)
+  writeWalHeader(res, seqNo, lineageId, uint32(totalPayload))
+  sealWalFrameCrc(res, res.len)
   ok(res)
 
-proc validateOpsPayload*(raw: openArray[byte], payloadStart, frameEnd: int): bool =
+# --- WAL frame payload --------------------------------------------------------
+
+proc validateOpsPayload*(raw: openArray[byte], payloadStart, frameEnd: int): WalOpsCheck =
   ## Validates structural syntax of ops inside a CRC-verified WAL payload
   ## without allocating (used during O(N) mid-WAL corruption detection).
   var pPos = payloadStart
   var opCount: uint32
   if not getU32(raw, pPos, opCount):
-    return false
+    return wocMalformed
   let maxOps = (frameEnd - pPos) div 5
   if uint64(opCount) > uint64(maxOps):
-    return false
+    return wocMalformed
   for _ in 0'u32 ..< opCount:
     if pPos >= frameEnd:
-      return false
+      return wocMalformed
     let tag = raw[pPos]
     inc pPos
     var keyLenU: uint32
     var keyLen: int
     if not getU32(raw, pPos, keyLenU) or not u32Fits(keyLenU, frameEnd - pPos, keyLen):
-      return false
+      return wocMalformed
     pPos += keyLen
     case tag
     of 1'u8, 5'u8: # Put, Clone
       var dLenU: uint32
       var dLen: int
       if not getU32(raw, pPos, dLenU) or not u32Fits(dLenU, frameEnd - pPos, dLen):
-        return false
+        return wocMalformed
       pPos += dLen
     of 2'u8: # Del
       discard
@@ -328,87 +405,50 @@ proc validateOpsPayload*(raw: openArray[byte], payloadStart, frameEnd: int): boo
       var dLen: int
       if not getU32(raw, pPos, offU) or not getU32(raw, pPos, dLenU) or
           not u32Fits(dLenU, frameEnd - pPos, dLen):
-        return false
+        return wocMalformed
       pPos += dLen
     of 4'u8: # DelRange
       var hasStopFlag, sLenU: uint32
       var sLen: int
       if not getU32(raw, pPos, hasStopFlag) or hasStopFlag > 1'u32 or
           not getU32(raw, pPos, sLenU) or not u32Fits(sLenU, frameEnd - pPos, sLen):
-        return false
+        return wocMalformed
       pPos += sLen
     else:
-      return false
-  pPos == frameEnd
-
-proc peekWalFrameHeaderMeta*(
-    hdr: openArray[byte],
-    outSeqNo: var uint64,
-    outPayLen: var uint32,
-): bool {.inline.} =
-  ## Fast pre-CRC check for WAL header magic, format version, and sequence bounds.
-  if hdr.len < WalHeaderSize:
-    return false
-  if hdr[0] != WalMagic[0] or hdr[1] != WalMagic[1] or
-      hdr[2] != WalMagic[2] or hdr[3] != WalMagic[3]:
-    return false
-  var pos = 4
-  var ver: uint32
-  getU32(hdr, pos, ver) and ver == FormatVersion and
-    getU64(hdr, pos, outSeqNo) and outSeqNo > 0'u64 and outSeqNo < high(uint64) and
-    getU32(hdr, pos, outPayLen)
-
-proc parseWalFrameHeader*(
-    hdr: openArray[byte],
-    outSeqNo: var uint64,
-    outPayLen: var uint32,
-    outFrameCrc: var uint32,
-): bool =
-  ## Validates a 28-byte WAL frame header (magic, version, non-zero non-max
-  ## `seqNo`, and header CRC32 over bytes `0..19`).
-  if hdr.len < WalHeaderSize:
-    return false
-  if hdr[0] != WalMagic[0] or hdr[1] != WalMagic[1] or
-      hdr[2] != WalMagic[2] or hdr[3] != WalMagic[3]:
-    return false
-  var pos = 4
-  var ver, hdrCrc: uint32
-  if not getU32(hdr, pos, ver) or ver != FormatVersion or
-      not getU64(hdr, pos, outSeqNo) or outSeqNo == 0'u64 or outSeqNo == high(uint64) or
-      not getU32(hdr, pos, outPayLen) or
-      not getU32(hdr, pos, hdrCrc) or
-      not getU32(hdr, pos, outFrameCrc):
-    return false
-  crc32(hdr.toOpenArray(0, 19)) == hdrCrc
+      # The frame CRC is correct, so a newer writer made this op.
+      return wocUnsupported
+  if pPos == frameEnd: wocValid else: wocMalformed
 
 proc decodeWalFrameOps*(
     raw: openArray[byte],
     payloadStart, frameEnd: int,
     outOps: var seq[WalOp],
-): bool =
+): WalOpsCheck =
   ## Decodes all operations from a CRC32-verified WAL frame payload slice
   ## `raw[payloadStart ..< frameEnd]`, bounding `opCount` before allocating.
   var pPos = payloadStart
   var opCountU: uint32
   if not getU32(raw, pPos, opCountU):
-    return false
+    return wocMalformed
   let maxPossibleOps = (frameEnd - pPos) div 5
   var opCount: int
   if not u32Fits(opCountU, maxPossibleOps, opCount):
-    return false
+    return wocMalformed
   outOps = newSeqOfCap[WalOp](opCount)
   for _ in 0 ..< opCount:
     if pPos >= frameEnd:
-      return false
+      return wocMalformed
     let tag = raw[pPos]
     inc pPos
+    if tag < 1'u8 or tag > 5'u8:
+      return wocUnsupported
     var keyLenU: uint32
     var keyLen: int
     var key: string
     if not getU32(raw, pPos, keyLenU) or
         not u32Fits(keyLenU, frameEnd - pPos, keyLen) or
         not getString(raw, pPos, keyLen, key):
-      return false
+      return wocMalformed
     case tag
     of 1'u8: # Put
       var valLenU: uint32
@@ -417,7 +457,7 @@ proc decodeWalFrameOps*(
       if not getU32(raw, pPos, valLenU) or
           not u32Fits(valLenU, frameEnd - pPos, valLen) or
           not getBytes(raw, pPos, valLen, data):
-        return false
+        return wocMalformed
       outOps.add(WalOp(kind: CowOpKind.Put, key: key, data: data))
     of 2'u8: # Del
       outOps.add(WalOp(kind: CowOpKind.Del, key: key))
@@ -428,7 +468,7 @@ proc decodeWalFrameOps*(
       if not getU32(raw, pPos, offU) or not getU32(raw, pPos, dLenU) or
           not u32Fits(dLenU, frameEnd - pPos, dLen) or
           not getBytes(raw, pPos, dLen, data):
-        return false
+        return wocMalformed
       outOps.add(WalOp(kind: CowOpKind.Patch, key: key, offset: int64(offU), data: data))
     of 4'u8: # DelRange
       var hasStopFlag, sLenU: uint32
@@ -438,49 +478,49 @@ proc decodeWalFrameOps*(
           not getU32(raw, pPos, sLenU) or
           not u32Fits(sLenU, frameEnd - pPos, sLen) or
           not getBytes(raw, pPos, sLen, stopData):
-        return false
+        return wocMalformed
       outOps.add(WalOp(kind: CowOpKind.DelRange, key: key, offset: int64(hasStopFlag), data: stopData))
-    of 5'u8: # Clone
+    else: # Clone
       var dLenU: uint32
       var dLen: int
       var dstData: seq[byte]
       if not getU32(raw, pPos, dLenU) or
           not u32Fits(dLenU, frameEnd - pPos, dLen) or
           not getBytes(raw, pPos, dLen, dstData):
-        return false
+        return wocMalformed
       outOps.add(WalOp(kind: CowOpKind.Clone, key: key, data: dstData))
-    else:
-      return false
-  pPos == frameEnd
+  if pPos == frameEnd: wocValid else: wocMalformed
+
+proc frameCrcMatches(raw: openArray[byte], pos, payloadStart, frameEnd: int, expected: uint32): bool {.inline.} =
+  var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(pos, pos + WalFrameCrcPos - 1))
+  if frameEnd > payloadStart:
+    c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
+  (not c) == expected
 
 proc isValidWalFrameAt(
     raw: openArray[byte], pos: int, minSeq: uint64
 ): bool =
+  ## Returns `true` if `raw[pos ..]` holds an intact frame with `seqNo >= minSeq`,
+  ## or a frame from a newer format whose header CRC is correct.
   if pos < 0 or pos + WalHeaderSize > raw.len:
     return false
-  if raw[pos] != WalMagic[0] or raw[pos + 1] != WalMagic[1] or
-      raw[pos + 2] != WalMagic[2] or raw[pos + 3] != WalMagic[3]:
+  var h: WalHeader
+  case checkWalHeader(raw.toOpenArray(pos, pos + WalHeaderSize - 1), h)
+  of whcBad:
     return false
-  var p = pos + 4
-  var ver, payLenU, hdrCrc, frameCrc: uint32
-  var seqNo: uint64
+  of whcUnsupported:
+    return true
+  of whcValid:
+    discard
+  if h.seqNo < minSeq:
+    return false
+  let payloadStart = pos + WalHeaderSize
   var payLen: int
-  if not getU32(raw, p, ver) or ver != FormatVersion or
-      not getU64(raw, p, seqNo) or seqNo == 0'u64 or seqNo == high(uint64) or seqNo < minSeq or
-      not getU32(raw, p, payLenU) or
-      not getU32(raw, p, hdrCrc) or
-      not getU32(raw, p, frameCrc):
-    return false
-  if crc32(raw.toOpenArray(pos, pos + 19)) != hdrCrc:
-    return false
-  let payloadStart = p
-  if not u32Fits(payLenU, raw.len - payloadStart, payLen):
+  if not u32Fits(h.payloadLen, raw.len - payloadStart, payLen):
     return false
   let frameEnd = payloadStart + payLen
-  var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(pos, pos + 23))
-  if payLen > 0:
-    c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
-  (not c) == frameCrc and validateOpsPayload(raw, payloadStart, frameEnd)
+  frameCrcMatches(raw, pos, payloadStart, frameEnd, h.frameCrc) and
+    validateOpsPayload(raw, payloadStart, frameEnd) != wocMalformed
 
 proc hasValidFrameAfter(
     raw: openArray[byte], startPos: int, lastValidSeq: uint64, sinceSeq: uint64 = 0'u64
@@ -489,7 +529,8 @@ proc hasValidFrameAfter(
   ## subsequent intact, header-CRC & frame-CRC verified WAL frame whose sequence
   ## strictly follows a skipped/corrupted frame (`seqNo >= lastValidSeq + 2`) AND
   ## exceeds `sinceSeq` (frames `<= sinceSeq` are already superseded by an intact
-  ## snapshot and cannot mask live data loss).
+  ## snapshot and cannot mask live data loss). A frame from a newer format with
+  ## a correct header CRC also counts.
   ## Conservatively returns `true` if the CRC scan budget is exhausted so
   ## crafted payloads can never mask mid-WAL corruption as a torn tail.
   var i = startPos
@@ -506,33 +547,28 @@ proc hasValidFrameAfter(
       high(uint64)
   let minNextSeq = max(seqAfterLast, seqAfterSnap)
   while i + WalHeaderSize <= raw.len:
-    if raw[i] == WalMagic[0] and raw[i + 1] == WalMagic[1] and
-        raw[i + 2] == WalMagic[2] and raw[i + 3] == WalMagic[3]:
-      var p = i + 4
-      var ver, payLenU, hdrCrc, frameCrc: uint32
-      var seqNo: uint64
-      var payLen: int
-      if getU32(raw, p, ver) and ver == FormatVersion and
-          getU64(raw, p, seqNo) and seqNo > 0'u64 and seqNo < high(uint64) and seqNo >= minNextSeq and
-          getU32(raw, p, payLenU) and
-          getU32(raw, p, hdrCrc) and
-          getU32(raw, p, frameCrc):
-        let payloadStart = p
-        if u32Fits(payLenU, raw.len - payloadStart, payLen):
-          let frameEnd = payloadStart + payLen
-          if 20'i64 > crcBudget:
+    if hasWalMagicAt(raw, i):
+      # A header check costs at most 32 CRC bytes, and the magic cannot overlap
+      # itself, so all header checks together stay below 8 bytes of CRC work per
+      # input byte. The budget bounds the payload CRC work only.
+      var h: WalHeader
+      case checkWalHeader(raw.toOpenArray(i, i + WalHeaderSize - 1), h)
+      of whcUnsupported:
+        return true
+      of whcBad:
+        discard
+      of whcValid:
+        let payloadStart = i + WalHeaderSize
+        var payLen: int
+        if h.seqNo >= minNextSeq and u32Fits(h.payloadLen, raw.len - payloadStart, payLen):
+          let work = int64(WalFrameCrcPos + payLen)
+          if work > crcBudget:
             return true # Budget exhausted -> conservatively refuse silent truncation!
-          crcBudget -= 20'i64
-          if crc32(raw.toOpenArray(i, i + 19)) == hdrCrc:
-            let work = int64(24 + payLen)
-            if work > crcBudget:
-              return true # Budget exhausted -> conservatively refuse silent truncation!
-            crcBudget -= work
-            var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(i, i + 23))
-            if payLen > 0:
-              c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
-            if (not c) == frameCrc and validateOpsPayload(raw, payloadStart, frameEnd):
-              return true
+          crcBudget -= work
+          let frameEnd = payloadStart + payLen
+          if frameCrcMatches(raw, i, payloadStart, frameEnd, h.frameCrc) and
+              validateOpsPayload(raw, payloadStart, frameEnd) != wocMalformed:
+            return true
     inc i
   false
 
@@ -545,7 +581,9 @@ proc decodeWalFrames*(
   ## truncated/corrupted frame, using the per-frame `headerCrc` to distinguish
   ## a genuine torn tail (`truncatedTail = true`, `corruptMiddle = false`) from
   ## mid-WAL corruption (`corruptMiddle = true`) without scanning payload bytes
-  ## of genuinely truncated tail frames.
+  ## of genuinely truncated tail frames. A frame from a newer format, or a frame
+  ## of a different lineage, stops the decode with `unsupported = true` or
+  ## `mixedLineage = true`. These flags never set `truncatedTail`.
   var pos = 0
   var lastSeenSeq = 0'u64
   while pos < raw.len:
@@ -553,38 +591,25 @@ proc decodeWalFrames*(
     if pos + WalHeaderSize > raw.len:
       result.truncatedTail = true
       break
-    let magicOk =
-      raw[pos] == WalMagic[0] and raw[pos + 1] == WalMagic[1] and
-      raw[pos + 2] == WalMagic[2] and raw[pos + 3] == WalMagic[3]
-    pos += 4
-    var ver, payLenU, hdrCrc, frameCrc: uint32
-    var seqNo: uint64
-    let fieldsOk =
-      magicOk and
-      getU32(raw, pos, ver) and ver == FormatVersion and
-      getU64(raw, pos, seqNo) and seqNo > 0'u64 and seqNo < high(uint64) and
-      getU32(raw, pos, payLenU) and
-      getU32(raw, pos, hdrCrc) and
-      getU32(raw, pos, frameCrc)
-    let headerOk = fieldsOk and crc32(raw.toOpenArray(frameStart, frameStart + 19)) == hdrCrc
-    if not headerOk:
+    var h: WalHeader
+    let hc = checkWalHeader(raw.toOpenArray(frameStart, frameStart + WalHeaderSize - 1), h)
+    if hc == whcUnsupported:
+      result.unsupported = true
+      break
+    if hc == whcBad:
       result.truncatedTail = true
       result.corruptMiddle = hasValidFrameAfter(raw, frameStart + 1, lastSeenSeq, sinceSeq)
       break
-    let payloadStart = pos
+    let payloadStart = frameStart + WalHeaderSize
     var payLen: int
-    if not u32Fits(payLenU, raw.len - payloadStart, payLen):
+    if not u32Fits(h.payloadLen, raw.len - payloadStart, payLen):
       # Header CRC passed -> payloadLen is intact and file genuinely ended
       # mid-payload (proven torn tail; never scan inside torn value bytes!).
       result.truncatedTail = true
       result.corruptMiddle = false
       break
     let frameEnd = payloadStart + payLen
-    # Verify IEEE CRC32 over header[0..23] + payload.
-    var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(frameStart, frameStart + 23))
-    if payLen > 0:
-      c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
-    if (not c) != frameCrc:
+    if not frameCrcMatches(raw, frameStart, payloadStart, frameEnd, h.frameCrc):
       result.truncatedTail = true
       if frameEnd < raw.len:
         let seqAfterLast =
@@ -601,23 +626,36 @@ proc decodeWalFrames*(
 
     # Decode ops inside the verified payload (bound opCount BEFORE allocating!).
     var ops: seq[WalOp]
-    if not decodeWalFrameOps(raw, payloadStart, frameEnd, ops):
+    case decodeWalFrameOps(raw, payloadStart, frameEnd, ops)
+    of wocUnsupported:
+      result.unsupported = true
+      break
+    of wocMalformed:
       result.truncatedTail = true
       if frameEnd < raw.len:
         result.corruptMiddle = hasValidFrameAfter(raw, frameEnd, lastSeenSeq, sinceSeq)
       break
+    of wocValid:
+      discard
 
+    if h.lineageId != 0'u64:
+      if result.lineageId == 0'u64:
+        result.lineageId = h.lineageId
+      elif h.lineageId != result.lineageId:
+        result.mixedLineage = true
+        break
     pos = frameEnd
     result.validBytes = pos
     if result.firstSeq == 0'u64:
-      result.firstSeq = seqNo
-    result.lastSeq = seqNo
-    if seqNo > lastSeenSeq:
-      lastSeenSeq = seqNo
-    if seqNo > sinceSeq and seqNo <= stopAtSeq:
+      result.firstSeq = h.seqNo
+    result.lastSeq = h.seqNo
+    if h.seqNo > lastSeenSeq:
+      lastSeenSeq = h.seqNo
+    if h.seqNo > sinceSeq and h.seqNo <= stopAtSeq:
       result.frames.add(
         WalFrame(
-          seqNo: seqNo,
+          seqNo: h.seqNo,
+          lineageId: h.lineageId,
           ops: ops,
           fileOffset: int64(frameStart),
           frameLen: frameEnd - frameStart,
@@ -625,38 +663,32 @@ proc decodeWalFrames*(
       )
 
 proc sliceWalFramesAfter*(
-    raw: openArray[byte], sinceSeq: uint64, index: openArray[WalFrameIndexEntry] = []
-): tuple[bytes: seq[byte], firstSeq: uint64, lastSeq: uint64, slicedFirstSeq: uint64] =
-  ## Extracts raw encoded WAL bytes for all intact frames with `seqNo > sinceSeq`
-  ## (for replication streaming with zero re-encoding), also reporting the first
-  ## and last intact sequence numbers present in `raw` and the first exported seq.
+    raw: openArray[byte],
+    sinceSeq: uint64,
+    index: openArray[WalFrameIndexEntry] = [],
+    stopAtSeq = high(uint64),
+    maxBytes = 0'i64,
+): tuple[bytes: seq[byte], firstSeq: uint64, lastSeq: uint64, slicedFirstSeq: uint64, budgetCut: bool] =
+  ## Extracts raw encoded WAL bytes for all intact frames with
+  ## `sinceSeq < seqNo <= stopAtSeq` (for replication streaming with zero
+  ## re-encoding), also reporting the first and last intact sequence numbers
+  ## read from `raw` and the first exported seq. With `maxBytes > 0`, stops
+  ## before a frame that would make the output larger than `maxBytes`, but
+  ## always exports at least one frame (`budgetCut = true` when it stops so).
   var pos = 0
   while pos + WalHeaderSize <= raw.len:
     let frameStart = pos
-    if raw[pos] != WalMagic[0] or raw[pos + 1] != WalMagic[1] or
-        raw[pos + 2] != WalMagic[2] or raw[pos + 3] != WalMagic[3]:
+    var h: WalHeader
+    if checkWalHeader(raw.toOpenArray(frameStart, frameStart + WalHeaderSize - 1), h) != whcValid:
       break
-    pos += 4
-    var ver, payLenU, hdrCrc, frameCrc: uint32
-    var seqNo: uint64
-    if not getU32(raw, pos, ver) or ver != FormatVersion or
-        not getU64(raw, pos, seqNo) or seqNo == 0'u64 or seqNo == high(uint64) or
-        not getU32(raw, pos, payLenU) or
-        not getU32(raw, pos, hdrCrc) or
-        not getU32(raw, pos, frameCrc):
-      break
-    if crc32(raw.toOpenArray(frameStart, frameStart + 19)) != hdrCrc:
-      break
-    let payloadStart = pos
+    let payloadStart = frameStart + WalHeaderSize
     var payLen: int
-    if not u32Fits(payLenU, raw.len - payloadStart, payLen):
+    if not u32Fits(h.payloadLen, raw.len - payloadStart, payLen):
       break
     let frameEnd = payloadStart + payLen
-    var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(frameStart, frameStart + 23))
-    if payLen > 0:
-      c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
-    if (not c) != frameCrc:
+    if not frameCrcMatches(raw, frameStart, payloadStart, frameEnd, h.frameCrc):
       break
+    let seqNo = h.seqNo
     # A stale prefix may precede the requested range after compaction. Once
     # the range starts, every frame must be the immediate successor.
     if result.slicedFirstSeq != 0'u64 and seqNo != result.lastSeq + 1'u64:
@@ -668,7 +700,14 @@ proc sliceWalFramesAfter*(
         break
       let entry = index[int(seqNo - index[0].seqNo)]
       if entry.seqNo != seqNo or entry.length != frameEnd - frameStart or
-          entry.frameCrc != frameCrc:
+          entry.frameCrc != h.frameCrc:
+        break
+    if seqNo > sinceSeq:
+      if seqNo > stopAtSeq:
+        break
+      if maxBytes > 0'i64 and result.bytes.len > 0 and
+          int64(result.bytes.len) + int64(frameEnd - frameStart) > maxBytes:
+        result.budgetCut = true
         break
     if result.firstSeq == 0'u64:
       result.firstSeq = seqNo
@@ -679,10 +718,51 @@ proc sliceWalFramesAfter*(
       result.bytes.putRaw(raw.toOpenArray(frameStart, frameEnd - 1))
     pos = frameEnd
 
+# --- Snapshot ----------------------------------------------------------------
+
+proc encodeSnapshotHeader*(lineageId, lastFrameSeq: uint64): array[SnapHeaderSize, byte] =
+  ## Encodes the 32-byte snapshot header, including its header CRC.
+  for i in 0 ..< 4:
+    result[i] = SnapMagic[i]
+  storeU32(result, 4, FormatVersion)
+  storeU32(result, 8, 0'u32)
+  storeU64(result, 12, lineageId)
+  storeU64(result, 20, lastFrameSeq)
+  storeU32(result, SnapHdrCrcSpan, crc32(result.toOpenArray(0, SnapHdrCrcSpan - 1)))
+
+proc checkSnapshotHeader*(
+    hdr: openArray[byte], outHdr: var SnapshotHeader
+): Result[void, CowError] =
+  ## Checks a snapshot header in this order: magic, header CRC, version and
+  ## flags, sequence number. Returns `cowUnsupportedFormat` for an unknown
+  ## version or unknown flags behind a correct header CRC.
+  if hdr.len < SnapHeaderSize:
+    return err(cowErr(cowCorrupt, "snapshot truncated"))
+  if hdr[0] != SnapMagic[0] or hdr[1] != SnapMagic[1] or
+      hdr[2] != SnapMagic[2] or hdr[3] != SnapMagic[3]:
+    return err(cowErr(cowCorrupt, "invalid snapshot magic"))
+  if crc32(hdr.toOpenArray(0, SnapHdrCrcSpan - 1)) != loadU32(hdr, SnapHdrCrcSpan):
+    return err(cowErr(cowBitRot, "snapshot header checksum mismatch"))
+  let ver = loadU32(hdr, 4)
+  let flags = loadU32(hdr, 8)
+  if ver != FormatVersion or flags != 0'u32:
+    return err(
+      cowErr(
+        cowUnsupportedFormat,
+        "unsupported snapshot format (version " & $ver & ", flags " & $flags & ")",
+      )
+    )
+  let lastSeq = loadU64(hdr, 20)
+  if lastSeq == high(uint64):
+    return err(cowErr(cowCorrupt, "corrupted snapshot header"))
+  outHdr = SnapshotHeader(lineageId: loadU64(hdr, 12), lastFrameSeq: lastSeq)
+  ok()
+
 proc encodeSnapshot*(
     lastFrameSeq: uint64,
     blocks: openArray[seq[byte]],
     entries: openArray[SnapEntry],
+    lineageId = 0'u64,
 ): Result[seq[byte], CowError] =
   ## Encodes a deduplicated point-in-time snapshot with a trailing whole-file
   ## IEEE CRC32. Cloned keys share one physical block index on disk.
@@ -690,7 +770,7 @@ proc encodeSnapshot*(
     return err(cowErr(cowInvalidArg, "snapshot sequence number out of valid range"))
   if uint64(blocks.len) > uint64(high(uint32)) or uint64(entries.len) > uint64(high(uint32)):
     return err(cowErr(cowFull, "snapshot exceeds uint32 count limit"))
-  var estBytes = 28'u64
+  var estBytes = uint64(SnapMinSize)
   for b in blocks:
     if uint64(b.len) > uint64(high(uint32)):
       return err(cowErr(cowFull, "snapshot block exceeds 4GB limit"))
@@ -705,9 +785,7 @@ proc encodeSnapshot*(
     return err(cowErr(cowFull, "snapshot exceeds addressable memory"))
 
   var res = newSeqOfCap[byte](int(estBytes))
-  res.putRaw(SnapMagic)
-  res.putU32(FormatVersion)
-  res.putU64(lastFrameSeq)
+  res.putRaw(encodeSnapshotHeader(lineageId, lastFrameSeq))
   res.putU32(uint32(blocks.len))
   for b in blocks:
     res.putU32(uint32(b.len))
@@ -724,12 +802,22 @@ proc encodeSnapshot*(
 
 proc storedSnapshotCrc*(raw: openArray[byte]): uint32 {.inline.} =
   ## Read the checksum of an encoded or already verified snapshot.
-  var pos = raw.len - 4
-  discard getU32(raw, pos, result)
+  if raw.len >= 4:
+    result = loadU32(raw, raw.len - 4)
+
+proc snapshotLineage*(raw: openArray[byte]): uint64 {.inline.} =
+  ## Read the lineage ID of an encoded or already verified snapshot.
+  if raw.len >= SnapHeaderSize:
+    result = loadU64(raw, 12)
 
 proc verifySnapshotCrc*(raw: openArray[byte]): Result[uint32, CowError] =
-  ## Check the image without allocating a decoded copy of all its blocks.
-  if raw.len < 28:
+  ## Check the header and the whole image without allocating a decoded copy
+  ## of its blocks.
+  var hdr: SnapshotHeader
+  let hc = checkSnapshotHeader(raw, hdr)
+  if hc.isErr:
+    return err(hc.error)
+  if raw.len < SnapMinSize:
     return err(cowErr(cowCorrupt, "snapshot truncated"))
   let actualCrc = crc32(raw.toOpenArray(0, raw.len - 5))
   if actualCrc != storedSnapshotCrc(raw):
@@ -737,21 +825,18 @@ proc verifySnapshotCrc*(raw: openArray[byte]): Result[uint32, CowError] =
   ok(actualCrc)
 
 proc decodeSnapshot*(raw: openArray[byte]): Result[DecodedSnapshot, CowError] =
-  ## Verifies whole-file CRC32 and decodes a deduplicated binary snapshot image.
-  ## Bounds all counts against remaining bytes before allocating.
+  ## Verifies the header, the whole-file CRC32, and decodes a deduplicated
+  ## binary snapshot image. Bounds all counts against remaining bytes before
+  ## allocating.
   let checked = verifySnapshotCrc(raw)
   if checked.isErr:
     return err(checked.error)
+  var hdr: SnapshotHeader
+  discard checkSnapshotHeader(raw, hdr)
   let bodyLen = raw.len - 4
-  if raw[0] != SnapMagic[0] or raw[1] != SnapMagic[1] or
-      raw[2] != SnapMagic[2] or raw[3] != SnapMagic[3]:
-    return err(cowErr(cowCorrupt, "invalid snapshot magic"))
-  var pos = 4
-  var ver, blockCountU: uint32
-  var lastSeq: uint64
-  if not getU32(raw, pos, ver) or ver != FormatVersion or
-      not getU64(raw, pos, lastSeq) or lastSeq == high(uint64) or
-      not getU32(raw, pos, blockCountU):
+  var pos = SnapHeaderSize
+  var blockCountU: uint32
+  if not getU32(raw, pos, blockCountU):
     return err(cowErr(cowCorrupt, "corrupted snapshot header"))
 
   let maxBlocks = (bodyLen - pos) div 4
@@ -799,4 +884,11 @@ proc decodeSnapshot*(raw: openArray[byte]): Result[DecodedSnapshot, CowError] =
 
   if pos != bodyLen:
     return err(cowErr(cowCorrupt, "snapshot trailing bytes"))
-  ok(DecodedSnapshot(lastFrameSeq: lastSeq, blocks: blocks, entries: entries))
+  ok(
+    DecodedSnapshot(
+      lineageId: hdr.lineageId,
+      lastFrameSeq: hdr.lastFrameSeq,
+      blocks: blocks,
+      entries: entries,
+    )
+  )

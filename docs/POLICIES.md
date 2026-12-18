@@ -153,19 +153,19 @@ See `makeBgFlusher` in [tests/test_cow_hooks.nim](../tests/test_cow_hooks.nim) f
 ### Pattern B — Single-Leader WAL Log Shipping
 
 1. Mount at `priority = -10`, hooking both `onFlush` and `onSave`, and serialize outbound shipping under a small lock.
-2. On `onFlush(ctx, v, ev)`: skip if `not ev.synced` or `ev.seqNo <= lastShippedSeq`; call `v.exportFramesEx(sinceSeq = lastShippedSeq)` (uses an in-memory per-frame WAL offset index for O(newBytes) `pread` and captures `(bytes, lastSeq)` atomically under `vol.lock`). Advance `lastShippedSeq = exp.value.lastSeq` only after the standby applies `exp.value.bytes`.
-3. On `onSave(ctx, v, ev)` (when `ev.seqNo > lastShippedSeq`) or `cowSeqGap`: ship `exportSnapshot()` -> `follower.applySnapshot(snap)` -> advance `lastShippedSeq = snapSeq`, then immediately call `exportFramesEx(sinceSeq = snapSeq)` to ship any frames written concurrently during `save()`.
+2. On `onFlush(ctx, v, ev)`: skip if `not ev.synced` or `ev.seqNo <= lastShippedSeq`; call `v.exportFramesEx(sinceSeq = lastShippedSeq, maxBytes = ...)` (uses an in-memory per-frame WAL offset index for O(newBytes) `pread` and captures `(bytes, lastSeq)` atomically under `vol.lock`). By default it exports only frames that `fsync` made durable, so a standby never holds a frame that a leader power loss can erase. Advance `lastShippedSeq = exp.value.lastSeq` only after the standby applies `exp.value.bytes`.
+3. On `onSave(ctx, v, ev)` (when `ev.seqNo > lastShippedSeq`) or `cowSeqGap` (a compacted WAL, or a standby of another history): ship `let snap = v.exportSnapshotEx()` -> `follower.applySnapshot(snap.bytes)` -> advance `lastShippedSeq = snap.snapSeq`, then immediately call `exportFramesEx(sinceSeq = snap.snapSeq)` to ship any frames written concurrently during `save()`. `exportSnapshotEx` returns the image and its sequence atomically under `writeLock` (or `cowNotFound` before the first `save()`).
 4. Copy exported bytes onto an async queue inside the hook so network RTT never stalls local writers.
 
-### Pattern C — Durability Waiters (`VolumeWriteEvent.durableFrameSeq`)
+### Pattern C — Durability Waiters (`VolumeWriteEvent.writtenFrameSeq` / `durableFrameSeq`)
 
 ```nim
 let targetSeq =
-  if ev.pendingOps == 0: ev.durableFrameSeq       # already durable (syncOnWrite / flushNow)
-  else: ev.durableFrameSeq + 1'u64                # buffered; next flush commits it
+  if ev.pendingOps == 0: ev.writtenFrameSeq       # already in a frame (syncOnWrite / flushNow)
+  else: ev.writtenFrameSeq + 1'u64                # buffered; next flush writes it
 ```
 
-Wake waiters with `targetSeq <= ev.seqNo` in `onFlush` when `ev.synced == true`; fail remaining waiters on `onCrash` (`targetSeq > recoveredSeq`) or `onClose`.
+`ev.durableFrameSeq` is the last frame that `fsync` made durable, so the write is durable once `durableFrameSeq >= targetSeq`. Wake waiters with `targetSeq <= ev.seqNo` in `onFlush` when `ev.synced == true` (or when `v.stats().durableFrameSeq >= targetSeq`); fail remaining waiters on `onCrash` (`targetSeq > recoveredSeq`) or `onClose`.
 
 ### Hard Rules for Custom Hooks
 

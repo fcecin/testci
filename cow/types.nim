@@ -7,10 +7,13 @@
 
 {.push raises: [].}
 
-import std/typetraits
+import std/[atomics, locks, macros, rlocks, typetraits]
 import results
 
 export results
+
+const CowVersion* = "0.1.0"
+  ## Version of the `nim-cow` package and of its on-disk format family.
 
 when not (defined(gcArc) or defined(gcOrc) or defined(gcAtomicArc)):
   {.error: "nim-cow requires --mm:orc, --mm:arc, or --mm:atomicArc (--mm:refc is unsupported)".}
@@ -31,6 +34,8 @@ type
     cowCodec           ## Binary key/value codec encode or decode failure.
     cowIo              ## Underlying OS filesystem I/O error.
     cowSchemaMismatch  ## Collection declared indexes do not match the stored index catalog.
+    cowUnsupportedFormat ## A file or frame has a correct magic and header checksum, but a newer version or unknown flags. Nothing is changed on disk.
+    cowReadOnly        ## The store or its filesystem refuses writes (for example `EROFS`).
 
   CowError* = object
     ## Structured error returned by all fallible `nim-cow` operations.
@@ -77,12 +82,14 @@ type
     pinnedScratch*: int
     pendingOps*: int
     pendingBytes*: int64
-    durableFrameSeq*: uint64
+    writtenFrameSeq*: uint64 ## Last WAL frame written to `wal.cow` (synced or not).
+    durableFrameSeq*: uint64 ## Last WAL frame that `fsync` made durable.
     walBaseSeq*: uint64
     walBytes*: int64
     snapshotBytes*: int64
     walSynced*: bool
     walPoisoned*: bool
+    lineageId*: uint64 ## Non-zero ID of the database history (`0` only on a nil volume).
     cowCopies*: uint64
     inPlacePatches*: uint64
     reclaimedBlocks*: uint64
@@ -186,10 +193,6 @@ func cowKey*(x: uint32): string {.inline.} =
   for i in 0 ..< 4:
     result[i] = char((x shr ((3 - i) * 8)) and 0xFF'u32)
 
-func cowKey*(x: int): string {.inline.} =
-  ## Fixed 8-byte order-preserving signed binary key from platform `int`.
-  cowKey(int64(x))
-
 func cowKey*[N: static int](a: array[N, byte]): string {.inline.} =
   ## Fixed N-byte binary key (e.g. SHA-256 / BLAKE3 hash / fixed identifier).
   result = newString(N)
@@ -210,6 +213,93 @@ func cowString*(bytes: openArray[byte]): string {.inline.} =
   if bytes.len > 0:
     copyMem(addr result[0], unsafeAddr bytes[0], bytes.len)
 
+# --- Compile-time POD validation ---------------------------------------------
+
+proc podTypeError[T](): string {.compileTime.}
+
+proc podArrayError[I, E](_: typedesc[array[I, E]]): string {.compileTime.} =
+  podTypeError[E]()
+
+func firstPodError(errs: openArray[string]): string {.compileTime.} =
+  for e in errs:
+    if e.len > 0:
+      return e
+  ""
+
+macro podFieldsError(T: typedesc): string =
+  ## Collects the type of each field (declared, inherited, tuple or variant)
+  ## of `T` and returns the first field error.
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2:
+    impl = getTypeImpl(impl[1])
+  while impl.kind in {nnkSym, nnkDistinctTy}:
+    impl = getTypeImpl(impl)
+  proc collect(n: NimNode, outTypes: var seq[NimNode]) =
+    if n.isNil:
+      return
+    case n.kind
+    of nnkIdentDefs:
+      if n.len >= 2:
+        for i in 0 ..< n.len - 2:
+          outTypes.add(n[^2])
+    of nnkTupleConstr:
+      for ch in n:
+        outTypes.add(ch)
+    of nnkOfInherit:
+      if n.len >= 1:
+        var bImpl = getTypeImpl(n[0])
+        while bImpl.kind in {nnkSym, nnkDistinctTy}:
+          bImpl = getTypeImpl(bImpl)
+        collect(bImpl, outTypes)
+    else:
+      for ch in n:
+        collect(ch, outTypes)
+  var types: seq[NimNode]
+  collect(impl, types)
+  var arr = nnkBracket.newTree()
+  for t in types:
+    arr.add(newCall(nnkBracketExpr.newTree(bindSym"podTypeError", t)))
+  if arr.len == 0:
+    return newLit("")
+  newCall(bindSym"firstPodError", arr)
+
+proc podTypeError[T](): string {.compileTime.} =
+  when T is distinct:
+    podTypeError[distinctBase(T)]()
+  elif T is cstring:
+    "`" & $T & "` is a C string pointer"
+  elif T is pointer or T is ptr:
+    "`" & $T & "` is a raw pointer"
+  elif T is (proc):
+    "`" & $T & "` is a procedure"
+  elif T is ref or T is string or T is seq:
+    "`" & $T & "` uses the Nim heap"
+  elif T is Lock or T is RLock or T is Cond or T is Atomic or T is AtomicFlag:
+    "`" & $T & "` is a synchronization object"
+  elif T is array:
+    podArrayError(T)
+  elif T is object or T is tuple:
+    podFieldsError(T)
+  else:
+    ""
+
+proc validatePodType*[T](): string {.compileTime.} =
+  ## Returns `""` if the bytes of `T` can be stored and loaded with `putVal` and
+  ## `readVal`, or the reason why not. The check is recursive. It refuses
+  ## pointers, `cstring`, procedures, `ref`, `string`, `seq`, `File`, locks,
+  ## condition variables and atomics at any depth, in addition to types where
+  ## `supportsCopyMem(T)` is `false`.
+  when not supportsCopyMem(T):
+    "`" & $T & "` is not a POD type (`supportsCopyMem` is false)"
+  else:
+    podTypeError[T]()
+
+template requirePodType*(T: typedesc) =
+  ## Stops compilation with the `validatePodType` reason if `T` is not a POD type.
+  const podErr = validatePodType[T]()
+  when podErr.len > 0:
+    {.error: "nim-cow putVal/readVal requires a POD type: " & podErr.}
+
 # --- Atomic WriteBatch builder -----------------------------------------------
 
 proc put*(b: var WriteBatch, key: string, data: openArray[byte]) =
@@ -220,6 +310,10 @@ proc put*(b: var WriteBatch, key: uint64, data: openArray[byte]) =
   ## Stages a `Put` operation under big-endian binary key `cowKey(key)`.
   b.put(cowKey(key), data)
 
+proc put*(b: var WriteBatch, key: int64, data: openArray[byte]) =
+  ## Stages a `Put` operation under signed order-preserving key `cowKey(key)`.
+  b.put(cowKey(key), data)
+
 proc put*(b: var WriteBatch, key: string, text: string) =
   ## Stages a `Put` operation with raw string bytes.
   b.ops.add(WalOp(kind: CowOpKind.Put, key: key, data: cowBytes(text)))
@@ -227,6 +321,29 @@ proc put*(b: var WriteBatch, key: string, text: string) =
 proc put*(b: var WriteBatch, key: uint64, text: string) =
   ## Stages a `Put` operation with raw string bytes under big-endian `uint64` key.
   b.ops.add(WalOp(kind: CowOpKind.Put, key: cowKey(key), data: cowBytes(text)))
+
+proc put*(b: var WriteBatch, key: int64, text: string) =
+  ## Stages a `Put` operation with raw string bytes under signed `int64` key.
+  b.ops.add(WalOp(kind: CowOpKind.Put, key: cowKey(key), data: cowBytes(text)))
+
+proc putVal*[T](b: var WriteBatch, key: string, val: T) =
+  ## Stages a `Put` of the raw bytes of POD value `val` (see `validatePodType`).
+  requirePodType(T)
+  when sizeof(T) == 0:
+    var empty: array[0, byte]
+    b.put(key, empty)
+  else:
+    var buf: array[sizeof(T), byte]
+    copyMem(addr buf[0], unsafeAddr val, sizeof(T))
+    b.put(key, buf)
+
+proc putVal*[T](b: var WriteBatch, key: uint64, val: T) =
+  ## Stages a POD `Put` under big-endian `uint64` key `cowKey(key)`.
+  b.putVal(cowKey(key), val)
+
+proc putVal*[T](b: var WriteBatch, key: int64, val: T) =
+  ## Stages a POD `Put` under signed `int64` key `cowKey(key)`.
+  b.putVal(cowKey(key), val)
 
 proc patch*(b: var WriteBatch, key: string, offset: int, delta: openArray[byte]) =
   ## Stages a `Patch` operation at byte `offset` (validated atomically by `commit`).
@@ -236,6 +353,10 @@ proc patch*(b: var WriteBatch, key: string, offset: int, delta: openArray[byte])
 
 proc patch*(b: var WriteBatch, key: uint64, offset: int, delta: openArray[byte]) =
   ## Stages a `Patch` operation under big-endian binary key `cowKey(key)`.
+  b.patch(cowKey(key), offset, delta)
+
+proc patch*(b: var WriteBatch, key: int64, offset: int, delta: openArray[byte]) =
+  ## Stages a `Patch` operation under signed `int64` key `cowKey(key)`.
   b.patch(cowKey(key), offset, delta)
 
 proc patch*(b: var WriteBatch, key: string, offset: int, delta: string) =
@@ -248,6 +369,10 @@ proc patch*(b: var WriteBatch, key: uint64, offset: int, delta: string) =
   ## String convenience overload for staging a `uint64`-keyed `Patch` operation.
   b.patch(cowKey(key), offset, cowBytes(delta))
 
+proc patch*(b: var WriteBatch, key: int64, offset: int, delta: string) =
+  ## String convenience overload for staging an `int64`-keyed `Patch` operation.
+  b.patch(cowKey(key), offset, cowBytes(delta))
+
 proc clone*(b: var WriteBatch, srcKey, dstKey: string) =
   ## Stages an O(1) Copy-on-Write `reflink` clone from `srcKey` to `dstKey`.
   b.ops.add(WalOp(kind: CowOpKind.Clone, key: srcKey, data: cowBytes(dstKey)))
@@ -256,12 +381,20 @@ proc clone*(b: var WriteBatch, srcKey, dstKey: uint64) =
   ## Stages an O(1) `reflink` clone between big-endian `uint64` keys.
   b.clone(cowKey(srcKey), cowKey(dstKey))
 
+proc clone*(b: var WriteBatch, srcKey, dstKey: int64) =
+  ## Stages an O(1) `reflink` clone between signed `int64` keys.
+  b.clone(cowKey(srcKey), cowKey(dstKey))
+
 proc del*(b: var WriteBatch, key: string) =
   ## Stages a `Del` operation inside `b`.
   b.ops.add(WalOp(kind: CowOpKind.Del, key: key))
 
 proc del*(b: var WriteBatch, key: uint64) =
   ## Stages a `Del` operation under big-endian binary key `cowKey(key)`.
+  b.del(cowKey(key))
+
+proc del*(b: var WriteBatch, key: int64) =
+  ## Stages a `Del` operation under signed `int64` key `cowKey(key)`.
   b.del(cowKey(key))
 
 proc delRange*(b: var WriteBatch, startKey, stopKey: string, hasStop = true) =

@@ -158,7 +158,6 @@ proc main() =
       let ts = int64(segId) * 1000 + int64(j) * 10
       let topic = fmt"/app/1/room-{segId}/proto"
       let loc = segs.append(segId, cowBytes(fmt"{ts}|{topic}|hello")).get()
-      zm.observeRecord()
       zm.observeLoc(loc)
       zm.observeInt(ts)
       zm.observeField("topic", topic)

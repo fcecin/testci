@@ -1508,7 +1508,6 @@ suite "Built-in Policy Profiles & Hardening Regressions":
       for segId in 0'u64 .. 7'u64:
         var zm = initZoneMap(segId)
         let loc = s.append(segId, payload, sync = false).get()
-        zm.observeRecord()
         zm.observeLoc(loc)
         zm.observeInt(int64(segId))
         zmaps.add(zm)

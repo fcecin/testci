@@ -216,12 +216,15 @@ proc addBloomField*(zm: var SegmentZoneMap, field: string, filter: BloomFilter) 
   zm.blooms.add(FieldBloom(field: field, filter: filter))
 
 proc observeRecord*(zm: var SegmentZoneMap) {.inline.} =
-  ## Increments `zm.recordCount` by 1.
+  ## Increments `zm.recordCount` by 1. Use it only for records that are not
+  ## passed to `observeLoc`, which counts them itself.
   inc zm.recordCount
 
 proc observeLoc*(zm: var SegmentZoneMap, loc: SegmentLoc) {.inline.} =
   ## Observe each record in append order, starting at the segment header.
+  ## Counts the record in `recordCount` (do not also call `observeRecord`).
   ## A gap or a change of segment makes the map stale until it is rebuilt.
+  inc zm.recordCount
   let next = if zm.segByteLen == 0: uint64(SegHeaderSize) else: zm.segByteLen
   if loc.segId != zm.segId or loc.incarnation == 0 or uint64(loc.offset) != next or
       zm.segFingerprint != mixSegmentFingerprint(loc.incarnation, zm.segByteLen):
@@ -489,8 +492,11 @@ proc encodeZoneMaps*(maps: openArray[SegmentZoneMap]): seq[byte] =
 
 proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowError] =
   ## Decodes and strictly validates a zone map payload produced by `encodeZoneMaps`,
-  ## rejecting hostile counts, unknown flags, inverted ranges, invalid Bloom
-  ## dimensions, duplicate `segId`s, duplicate Bloom field names, and trailing bytes.
+  ## rejecting hostile counts, inverted ranges, invalid Bloom dimensions,
+  ## duplicate `segId`s, duplicate Bloom field names, and trailing bytes
+  ## (`cowCorrupt`). A correct magic with an unknown version or unknown flag
+  ## bits gives `cowUnsupportedFormat`. `loadZoneMaps` reads the payload from a
+  ## CRC32-checked `CMET` frame, so a bit flip there gives `cowBitRot` first.
   if data.len < 12:
     return err(cowErr(cowCorrupt, "zone map payload too short"))
   for i in 0 ..< 4:
@@ -501,7 +507,7 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
   if verRes.isErr:
     return err(verRes.error)
   if verRes.value != ZoneMapVersion:
-    return err(cowErr(cowCorrupt, "unsupported zone map version: " & $verRes.value))
+    return err(cowErr(cowUnsupportedFormat, "unsupported zone map version: " & $verRes.value))
   let countRes = readU32LE(data, pos)
   if countRes.isErr:
     return err(countRes.error)
@@ -526,7 +532,7 @@ proc decodeZoneMaps*(data: openArray[byte]): Result[seq[SegmentZoneMap], CowErro
     let flagsRes = readU8(data, pos)
     if flagsRes.isErr: return err(flagsRes.error)
     if (flagsRes.value and (not 3'u8)) != 0'u8:
-      return err(cowErr(cowCorrupt, "unknown flag bits in zone map"))
+      return err(cowErr(cowUnsupportedFormat, "unknown flag bits in zone map"))
     var zm = SegmentZoneMap(
       segId: segIdRes.value,
       segByteLen: segLenRes.value and not StaleLengthBit,

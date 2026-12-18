@@ -180,7 +180,6 @@ proc runSegmentChild(dir, readyPath, ackPath: string, seed: uint64) =
     for j in 0 ..< 4:
       let rData = cowBytes("rot-" & $rotSeg & "-" & $j & "-" & repeat('x', 64))
       let rLoc = s.append(rotSeg, rData, sync = false).get()
-      zm.observeRecord()
       zm.observeLoc(rLoc)
       zm.observeInt(int64(rotSeg * 100'u64 + uint64(j)))
       zm.observeField("tag", "t" & $j)

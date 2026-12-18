@@ -146,7 +146,22 @@ proc initArena*(volId: uint32, maxBytes: uint64 = 0'u64, genBase: uint64 = 1'u64
   let base = if genBase == 0'u64: 1'u64 else: genBase
   BlockArena(volId: volId, maxBytes: maxBytes, genBase: base, maxGen: base)
 
+when defined(cowFaultHooks):
+  type ArenaAllocFaultHook* = proc(cap: uint64): bool {.gcsafe, raises: [].}
+    ## Test hook. Return `true` to make the block allocation of `cap` bytes
+    ## fail as if libc `malloc` returned `nil`.
+
+  var gArenaAllocFaultHook: ArenaAllocFaultHook
+
+  proc setArenaAllocFaultHook*(h: ArenaAllocFaultHook) {.gcsafe.} =
+    {.cast(gcsafe).}:
+      gArenaAllocFaultHook = h
+
 proc tryAllocHeader(cap: uint32, zeroPayload = false): ptr BlockHeader {.gcsafe.} =
+  when defined(cowFaultHooks):
+    {.cast(gcsafe).}:
+      if not gArenaAllocFaultHook.isNil and gArenaAllocFaultHook(uint64(cap)):
+        return nil
   let total64 = uint64(sizeof(BlockHeader)) + uint64(cap)
   if total64 > uint64(high(int)):
     return nil
@@ -175,41 +190,75 @@ proc assignSlotLocked(arena: var BlockArena, hdr: ptr BlockHeader): uint32 {.inl
       arena.maxGen = initG
     arena.slots.add(BlockSlot(gen: initG, retired: false, countedRetired: false, hdr: hdr))
 
+type ReservedBlock* = ptr BlockHeader
+  ## Block memory that a caller allocates before a commit. It is not in any
+  ## arena yet. A later `allocBlock`, `allocZeroPaddedBlock` or `patchBlock`
+  ## call can use it, and then that call cannot fail because `malloc` fails.
+
+proc reserveBlock*(cap: uint64): Result[ReservedBlock, CowError] {.gcsafe.} =
+  ## Allocates block memory with capacity `cap`. Returns `cowFull` if the
+  ## size is too large or if the memory is not available.
+  if cap > uint64(high(uint32)) or cap + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+    return err(cowErr(cowFull, "block exceeds maximum 4GB size"))
+  let hdr = tryAllocHeader(uint32(cap))
+  if hdr.isNil:
+    return err(cowErr(cowFull, "cannot allocate block (" & $cap & " bytes)"))
+  ok(ReservedBlock(hdr))
+
+proc freeReserved*(r: var ReservedBlock) {.inline, gcsafe.} =
+  ## Frees reserved block memory that no operation used.
+  if not r.isNil:
+    cFree(r)
+    r = nil
+
+proc takeReserved(reserved: ptr ReservedBlock, need: uint64): ptr BlockHeader {.inline.} =
+  if reserved.isNil or reserved[].isNil or uint64(reserved[].cap) < need:
+    return nil
+  result = reserved[]
+  reserved[] = nil
+
+proc installBlockLocked(
+    arena: var BlockArena, hdr: ptr BlockHeader, need: uint64
+): BlockRef {.inline, gcsafe.} =
+  let slotIdx = arena.assignSlotLocked(hdr)
+  inc arena.liveBlocks
+  arena.liveBytes += need
+  BlockRef(
+    volId: arena.volId,
+    slot: slotIdx,
+    gen: arena.slots[int(slotIdx)].gen,
+    offset: 0'u32,
+    len: hdr.len,
+  )
+
 proc allocBlock*(
-    arena: var BlockArena, data: openArray[byte]
+    arena: var BlockArena, data: openArray[byte], reserved: ptr ReservedBlock = nil
 ): Result[BlockRef, CowError] {.gcsafe.} =
   ## Allocates a new immutable libc-backed block with `logicalRefs = 1`.
+  ## If `reserved` holds enough memory, the block uses it and skips the quota
+  ## check. The batch validation already counted this block.
   let need = uint64(data.len)
   if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
     return err(cowErr(cowFull, "block exceeds maximum 4GB size"))
-  let used = arena.activeBytes()
-  if arena.maxBytes > 0'u64 and (need > arena.maxBytes or used > arena.maxBytes - need):
-    return err(cowErr(cowFull, "volume full (ENOSPC)"))
-  let hdr = tryAllocHeader(uint32(data.len))
+  var hdr = takeReserved(reserved, need)
   if hdr.isNil:
-    return err(cowErr(cowFull, "cannot allocate block (" & $need & " bytes)"))
+    let used = arena.activeBytes()
+    if arena.maxBytes > 0'u64 and (need > arena.maxBytes or used > arena.maxBytes - need):
+      return err(cowErr(cowFull, "volume full (ENOSPC)"))
+    hdr = tryAllocHeader(uint32(data.len))
+    if hdr.isNil:
+      return err(cowErr(cowFull, "cannot allocate block (" & $need & " bytes)"))
   hdr.len = uint32(data.len)
   hdr.logicalRefs = 1
   hdr.readerRefs = 0
   if data.len > 0:
     copyMem(dataPtr(hdr), unsafeAddr data[0], data.len)
   hdr.crc = crc32(data)
-
-  let slotIdx = arena.assignSlotLocked(hdr)
-  inc arena.liveBlocks
-  arena.liveBytes += need
-  ok(
-    BlockRef(
-      volId: arena.volId,
-      slot: slotIdx,
-      gen: arena.slots[int(slotIdx)].gen,
-      offset: 0'u32,
-      len: uint32(data.len),
-    )
-  )
+  ok(arena.installBlockLocked(hdr, need))
 
 proc allocZeroPaddedBlock*(
-    arena: var BlockArena, offset: int64, delta: openArray[byte]
+    arena: var BlockArena, offset: int64, delta: openArray[byte],
+    reserved: ptr ReservedBlock = nil,
 ): Result[BlockRef, CowError] {.gcsafe.} =
   ## Allocates a zero-padded block of size `offset + delta.len` with `delta`
   ## copied at `offset`, validating bounds and `maxBytes` BEFORE allocating.
@@ -220,13 +269,15 @@ proc allocZeroPaddedBlock*(
   let endPos64 = uint64(offset) + uint64(delta.len)
   if endPos64 > uint64(high(uint32)) or endPos64 + uint64(sizeof(BlockHeader)) > uint64(high(int)):
     return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
-  let used = arena.activeBytes()
-  if arena.maxBytes > 0'u64 and (endPos64 > arena.maxBytes or used > arena.maxBytes - endPos64):
-    return err(cowErr(cowFull, "volume full (ENOSPC)"))
   let totalLen = uint32(endPos64)
-  let hdr = tryAllocHeader(totalLen, zeroPayload = false)
+  var hdr = takeReserved(reserved, endPos64)
   if hdr.isNil:
-    return err(cowErr(cowFull, "cannot allocate patched block (" & $endPos64 & " bytes)"))
+    let used = arena.activeBytes()
+    if arena.maxBytes > 0'u64 and (endPos64 > arena.maxBytes or used > arena.maxBytes - endPos64):
+      return err(cowErr(cowFull, "volume full (ENOSPC)"))
+    hdr = tryAllocHeader(totalLen, zeroPayload = false)
+    if hdr.isNil:
+      return err(cowErr(cowFull, "cannot allocate patched block (" & $endPos64 & " bytes)"))
   hdr.len = totalLen
   hdr.logicalRefs = 1
   hdr.readerRefs = 0
@@ -236,19 +287,7 @@ proc allocZeroPaddedBlock*(
   if delta.len > 0:
     copyMem(addr dp[int(offset)], unsafeAddr delta[0], delta.len)
   hdr.crc = crc32(dp, int(totalLen))
-
-  let slotIdx = arena.assignSlotLocked(hdr)
-  inc arena.liveBlocks
-  arena.liveBytes += endPos64
-  ok(
-    BlockRef(
-      volId: arena.volId,
-      slot: slotIdx,
-      gen: arena.slots[int(slotIdx)].gen,
-      offset: 0'u32,
-      len: totalLen,
-    )
-  )
+  ok(arena.installBlockLocked(hdr, endPos64))
 
 proc retainSlot*(arena: var BlockArena, slotIdx: uint32) {.inline, gcsafe.} =
   let idx = int(slotIdx)
@@ -317,6 +356,7 @@ proc patchBlock*(
     oldSlot: uint32,
     offset: int64,
     delta: openArray[byte],
+    reserved: ptr ReservedBlock = nil,
 ): Result[tuple[handle: BlockRef, mutatedInPlace: bool], CowError] {.gcsafe.} =
   ## Copy-on-Write patch of `oldSlot` at `offset` with `delta`:
   ## * If `logicalRefs == 1`, `readerRefs == 0`, and `newLen <= cap`: mutates in
@@ -367,12 +407,17 @@ proc patchBlock*(
     )
 
   # Copy-on-Write path: allocate fresh block without touching `oldHdr`.
-  let used = arena.activeBytes()
-  if arena.maxBytes > 0'u64 and (newLen64 > arena.maxBytes or used > arena.maxBytes - newLen64):
-    return err(cowErr(cowFull, "volume full (ENOSPC)"))
-  let newHdr = tryAllocHeader(uint32(newLen64), zeroPayload = (newLen64 > oldLen64))
+  var newHdr = takeReserved(reserved, newLen64)
   if newHdr.isNil:
-    return err(cowErr(cowFull, "cannot allocate CoW patched block (" & $newLen64 & " bytes)"))
+    let used = arena.activeBytes()
+    if arena.maxBytes > 0'u64 and (newLen64 > arena.maxBytes or used > arena.maxBytes - newLen64):
+      return err(cowErr(cowFull, "volume full (ENOSPC)"))
+    newHdr = tryAllocHeader(uint32(newLen64), zeroPayload = (newLen64 > oldLen64))
+    if newHdr.isNil:
+      return err(cowErr(cowFull, "cannot allocate CoW patched block (" & $newLen64 & " bytes)"))
+  elif newLen64 > oldLen64:
+    # Reserved memory is not zeroed. Clear the bytes after the old value.
+    zeroMem(addr dataPtr(newHdr)[oldLen], newLen - oldLen)
   newHdr.len = uint32(newLen64)
   newHdr.logicalRefs = 1
   newHdr.readerRefs = 0
@@ -384,17 +429,8 @@ proc patchBlock*(
     copyMem(addr dst[int(offset)], unsafeAddr delta[0], delta.len)
   newHdr.crc = crc32(dst, newLen)
 
-  let slotIdx = arena.assignSlotLocked(newHdr)
-  inc arena.liveBlocks
-  arena.liveBytes += newLen64
   inc arena.cowCopies
-  let newRef = BlockRef(
-    volId: arena.volId,
-    slot: slotIdx,
-    gen: arena.slots[int(slotIdx)].gen,
-    offset: 0'u32,
-    len: newHdr.len,
-  )
+  let newRef = arena.installBlockLocked(newHdr, newLen64)
   # Drop the writer's logical ref on `oldSlot` (snapshots/clones keep it alive).
   arena.releaseSlot(oldSlot)
   ok((newRef, false))
