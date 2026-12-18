@@ -129,8 +129,7 @@ basket:5 = honey</code></pre>
         when <code>coalescedFlush</code> drained the remaining writes to disk before releasing the lock. Because
         none of these policies starts a background thread, <code>coalescedFlush</code> has no wall-clock timer:
         writes below the threshold wait until another write crosses it, you call <code>vol.sync()</code>, or the
-        block closes. They act only when the volume is in use, and the rest of the time they lie still, like a
-        good dog on a warm step. (See
+        block closes. (See
         <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a> for the full
         policy comparison.)
       </p>

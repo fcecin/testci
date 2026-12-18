@@ -49,9 +49,7 @@
 
       <p>
         When hot paths cannot afford extra string copies or exceptions, you can drop straight down to
-        <code>nim-cow</code>'s non-raising, zero-copy binary core on the exact same <code>Volume</code>. Almost
-        nobody needs a zero-copy staging allocator, right up until the afternoon they do, and on that afternoon
-        they need it very much.
+        <code>nim-cow</code>'s non-raising, zero-copy binary core on the exact same <code>Volume</code>.
       </p>
 
       <h2 id="explicit-result-error-handling">Explicit Result error handling</h2>
@@ -106,7 +104,7 @@ else:
       <h2 id="binary-values-and-zero-copy-reads">Binary values and zero-copy reads</h2>
 
       <p>
-        Values do not have to be text. Plain fixed-size Nim objects with no heap strings or sequences (such as
+        Plain fixed-size Nim objects with no heap strings or sequences (such as
         <code>Tally</code> below) can be stored as raw object bytes with zero serialization overhead via
         <code>vol.putVal</code> and read back with <code>readVal[Tally](vol, 1'u64)</code> (written in call syntax
         because of Nim's generic type parameter).
@@ -257,11 +255,6 @@ live keys: 1</code></pre>
           </label>
         </div>
       </figure>
-
-      <p>
-        The old cast-iron scale is still on the workbench, between the oscilloscope and the cow's charging cradle.
-        Nobody uses it. Nobody would dream of moving it.
-      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">

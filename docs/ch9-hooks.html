@@ -78,9 +78,7 @@ live keys: 2</code></pre>
         In Chapter 2, <code>chainVolumeHooks</code> combined built-in policies in fixed order. When you want
         explicit priorities, fault isolation for observers, or live enable, disable, and detach controls while the
         volume stays open, mount your hooks inside a <code>VolumeMux</code> via <code>newVolumeMux()</code> (or a
-        <code>SegmentMux</code> via <code>newSegmentMux()</code> for cold segment stores). Almost nobody needs a
-        live hook multiplexer, right up until the afternoon a production service needs telemetry, flushing,
-        compaction, and log shipping to compose cleanly without taking each other down.
+        <code>SegmentMux</code> via <code>newSegmentMux()</code> for cold segment stores).
       </p>
 
       <p>
@@ -174,10 +172,6 @@ echo "writes observed: ", writes.load(moAcquire)</code></pre>
         <code>stat</code> and header syscalls on hot-path flushes, appends, and cold reads). For the full
         failure-mode matrix and recovery runbook, see
         <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a>.
-      </p>
-
-      <p>
-        Every dial sits in the green. The next chapter turns the weather loose on them.
       </p>
       </div>
 

@@ -43,7 +43,7 @@
       </p>
 
       <p>
-        For historical data that does not fit on the kitchen table, <code>nim-cow</code> provides
+        For historical data that outgrows RAM, <code>nim-cow</code> provides
         <code>SegmentStore</code>: numbered, append-only CRC32-framed segment files on disk named with 16-digit
         lowercase hex IDs (so segment <code>2022</code> is <code>seg_00000000000007e6.dat</code>, segment
         <code>2023</code> is <code>seg_00000000000007e7.dat</code>, and so on). Reads use the operating system's
@@ -64,7 +64,7 @@
       </p>
 
       <p>
-        An essential operational rule lives here: on startup, <code>openSegmentStore</code> linearly CRC-verifies
+        On startup, <code>openSegmentStore</code> linearly CRC-verifies
         every <em>unsealed</em> <code>.dat</code> file to repair any torn crash tail. Always call
         <code>sealIndex</code> on rotated segments (even with empty index bytes) so reopening stays
         <code>O(active segment)</code> instead of rescanning decades of cold history. Four companion operations

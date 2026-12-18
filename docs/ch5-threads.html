@@ -45,7 +45,7 @@
         Once a program runs work across multiple operating system threads, sharing state usually means locking a
         mutable table or copying values across thread heaps. A <code>Volume</code> lets worker threads share one
         live store directly, whether backed by disk or kept purely in RAM — and exposes the exact locking and
-        durability guarantees sitting underneath the floorboards.
+        durability guarantees underneath.
       </p>
 
       <h2 id="sharing-a-volume-across-os-threads">Sharing a volume across OS threads</h2>
@@ -121,11 +121,10 @@ main sees: 12</code></pre>
       <h2 id="strict-durability-and-group-commit">Strict durability and group commit</h2>
 
       <p>
-        Now return to Mateo's full-disk surprise from the top of the chapter. In Chapter 2,
-        <code>writeThrough()</code> synced <code>wal.cow</code> from a hook callback running <em>after</em> live
-        RAM was updated. If that sync fails with <code>ENOSPC</code>, the writer gets an error while the
-        unpersisted value stays visible in RAM to another thread (Clara reading <code>"12"</code>) even though it
-        never reached disk.
+        In Chapter 2, <code>writeThrough()</code> synced <code>wal.cow</code> from a hook callback running
+        <em>after</em> live RAM was updated. If that sync fails with <code>ENOSPC</code>, the writer gets an error
+        while the unpersisted value stays visible in RAM to another thread (Clara reading <code>"12"</code>) even
+        though it never reached disk.
       </p>
 
       <p>
@@ -183,8 +182,8 @@ station 2: 24</code></pre>
       <h2 id="ephemeral-shared-memory">Ephemeral shared memory</h2>
 
       <p>
-        Sometimes you do not want persistence on disk at all. You only want fast, off-GC Copy-on-Write shared
-        memory in RAM that multiple OS threads can read through snapshots, handles, and sorted cursors.
+        For purely in-RAM workloads, you can use off-GC Copy-on-Write shared memory that multiple OS threads can
+        read through snapshots, handles, and sorted cursors.
       </p>
 
       <p>
@@ -217,11 +216,6 @@ withEphemeralVolume(vol):
       <pre class="output"><code>live tick: 10000
 tracks WAL: false
 pending WAL ops: 0</code></pre>
-
-      <p>
-        This morning twelve stations wrote to the ledger at once, and the disk was troubled only once. The busbars
-        hum a low B-flat; the hens have adjusted.
-      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">

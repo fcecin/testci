@@ -44,8 +44,7 @@
       <p>
         Under the barn floor there is a trapdoor, and under the trapdoor a staircase that goes down rather further
         than a barn requires. On the first landing someone has installed a brass punch-card tabulator that nobody
-        remembers ordering, and Clara has started carrying calipers. Most programs never need to come down here.
-        The stairs are lit regardless.
+        remembers ordering, and Clara has started carrying calipers.
       </p>
 
       <h2 id="freezing-a-snapshot">Freezing a snapshot</h2>
@@ -217,7 +216,8 @@ final eggs: 14</code></pre>
         retries the block on a fresh snapshot up to <code>maxRetries</code> times (default <code>16</code>, after
         which it raises <code>CowException</code> with <code>cowVersionMismatch</code>). Keep two boundaries in
         mind: <code>withTx</code> validates point reads on raw <code>Volume</code> keys (not range-scan
-        predicates), and the body of a transaction may run more than once — ring the dispatch bell after it commits.
+        predicates), and the body of a transaction may run more than once, so keep external side effects outside
+        the block until it commits.
       </p>
 
       <pre><code>import std/strutils
@@ -244,10 +244,6 @@ withVolume(vol, "crates_tx", deleteData = true):
 
       <pre class="output"><code>barn: 7
 order: 9</code></pre>
-
-      <p>
-        The eggs are still counted every evening. The count is now reproducible.
-      </p>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
