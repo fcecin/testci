@@ -2,9 +2,9 @@
 
 All notable changes to `nim-cow` are documented in this file.
 
-## Unreleased (`0.1.0`)
+## 0.1.0 — 2026-12-18
 
-Initial `0.1.0` architecture and hardening release:
+Initial `0.1.0` public release:
 
 - **Persistent Copy-on-Write `Volume` & off-GC shared memory (`cow/btree`, `cow/volume`, `cow/private/*`):**
   - Path-copying CoW B-tree with O(1) `snapshot()`, O(1) `reflink` `clone()`, CoW in-place-or-clone `patch()`, and lock-free `VolumeCursor` / `BTreeCursor` iteration.

@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Version history · nim-cow</title>
+    <link rel="stylesheet" href="assets/book.css?v=2dfcd409" />
+    <link rel="prev" href="contents.html" />
+    <link rel="next" href="index.html" />
+  </head>
+  <body>
+    <main>
+      <nav class="top-nav" aria-label="Book navigation">
+        <div class="top-nav-left">
+          <a class="top-nav-brand" href="index.html">nim-cow</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <span>Version history</span>
+        </div>
+        <div class="top-nav-right">
+          <a href="contents.html">Contents</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Policies</a>
+          <span class="top-nav-sep" aria-hidden="true">·</span>
+          <a href="https://github.com/fcecin/nim-cow">GitHub</a>
+        </div>
+      </nav>
+
+      <div class="page-start">
+      <div class="part-break" id="version-history">
+        <p class="chapter-num">Version history</p>
+        <h1 class="part-title">Version history</h1>
+        <p class="part-summary">Release history for <code>nim-cow</code> and this guide.</p>
+      </div>
+
+      <h2 id="v0-1-0">0.1.0</h2>
+      <p class="ver-meta">2026-12-18 · Initial release</p>
+
+      <p>
+        First public release of <code>nim-cow</code>: a pure-Nim embedded Copy-on-Write persistent memory library
+        and append-only cold segment archive requiring Nim 2.2+ and <code>results</code>, with no async runtime.
+      </p>
+
+      <ul>
+        <li>
+          <strong>Hot working store (<code>Volume</code>, <code>cow/btree</code>, <code>cow/volume</code>):</strong>
+          off-GC libc-backed persistent path-copying B-tree, O(1) MVCC snapshots (<code>SnapId</code>), 24-byte
+          POD <code>BlockRef(slot, gen)</code> handles, O(1) <code>clone()</code>, in-place-or-CoW
+          <code>patch()</code>, staged zero-copy <code>alloc</code>/<code>link</code>/<code>release</code>,
+          optimistic multi-key transactions (<code>VolumeTx</code> / <code>withTx</code>), memory and key quotas
+          (<code>maxBytes</code>, <code>maxKeys</code>), and <code>withEphemeralVolume</code> zero-WAL shared RAM.
+        </li>
+        <li>
+          <strong>Durability, concurrency, and replication:</strong>
+          checked raw-FD persistence across Linux, macOS (<code>F_FULLFSYNC</code>), and Windows; sequential
+          CRC32 WAL framing (<code>wal.cow</code>) with streaming non-blocking CoW compaction
+          (<code>snapshot.cow</code>); strict WAL-before-RAM <code>syncOnWrite = true</code> with leader-follower
+          multi-writer group commit; two-tier <code>writeLock -&gt; stateLock</code> non-blocking readers; Linux
+          <code>fsyncgate</code> writer poisoning and live <code>save()</code> healing; opt-in
+          <code>verifyExternalChanges = true</code>; and single-leader WAL/snapshot log shipping
+          (<code>exportFramesEx</code> / <code>applyFrames</code> / <code>exportSnapshot</code> /
+          <code>applySnapshot</code>) with point-in-time recovery (<code>stopAtSeq</code>).
+        </li>
+        <li>
+          <strong>Typed collections &amp; self-describing codec (<code>cow/index</code>, <code>cow/codec</code>, <code>cow/keyenc</code>):</strong>
+          order-preserving binary tuple keys, portable named-field binary object encoding with schema evolution
+          and offline <code>cowInspectObject</code> inspection, atomic secondary-indexed
+          <code>Collection[T]</code> with <code>putBatch</code>/<code>delBatch</code>, versioned index catalogs
+          with crash-atomic shadow-generation <code>autoSyncIndexes</code>, <code>verifyCollection</code>, and
+          O(min &middot; log max) ZigZag <code>intersect</code>.
+        </li>
+        <li>
+          <strong>Cold archives bigger than RAM (<code>SegmentStore</code>, <code>cow/segments</code>, <code>cow/zonemap</code>):</strong>
+          append-only CRC32-framed <code>.dat</code> segments with symmetric two-tier locking, unlocked concurrent
+          <code>pread()</code> over a bounded refcounted read-FD LRU, sealed <code>.idx</code> sidecars keeping
+          startup <code>O(active segment)</code> (<code>sealIndex</code> / <code>readIndex</code> /
+          <code>preadIndexBody</code>), crash-atomic <code>dropSegment()</code> with Windows NTFS tombstone
+          handling, atomic <code>meta_*.meta</code> manifests, and min/max + Bloom <code>SegmentZoneMap</code>
+          pruning.
+        </li>
+        <li>
+          <strong>Composable zero-thread policies &amp; sugar (<code>cow/hooks</code>, <code>cow/sugar</code>):</strong>
+          off-GC priority-ordered <code>VolumeMux</code> and <code>SegmentMux</code> with LIFO teardown and
+          <code>critical = false</code> fault isolation, built-in policies (<code>manualFlush</code>,
+          <code>writeThrough</code>, <code>coalescedFlush</code>, <code>walCompactor</code>,
+          <code>syncOnRotate</code>, <code>retentionBudget</code>), and scoped RAII macros
+          (<code>withVolume</code>, <code>withSegmentStore</code>, <code>withSnapshot</code>,
+          <code>withCursor</code>, <code>withBatch</code>, <code>withTx</code>).
+        </li>
+        <li>
+          <strong>Verification suite &amp; documentation:</strong>
+          compile-time <code>-d:cowFaultHooks</code> crash-model verification, deterministic seeded VOPR
+          power-loss oracle, real OS <code>SIGKILL</code> / <code>TerminateProcess</code> torture tests,
+          <code>/dev/shm</code> concurrency and deadlock fuzzer, five coverage-guided LLVM <code>libFuzzer</code>
+          parser targets (<code>tools/fuzz/</code>), multi-core RAM soak runner (<code>tools/soak.sh</code>),
+          reproducible benchmarks (<code>nimble bench</code>), the
+          <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">Operational &amp; Policies Guide</a>,
+          and this illustrated 9-chapter book.
+        </li>
+      </ul>
+
+      <p>
+        For commit-level engineering detail, see
+        <a href="https://github.com/fcecin/nim-cow/blob/main/CHANGELOG.md"><code>CHANGELOG.md</code></a> in the
+        repository.
+      </p>
+      </div>
+
+      <nav class="chapter-nav" aria-label="Chapter navigation">
+        <div class="chapter-nav-prev"><span class="nav-label">← Contents</span><a href="contents.html">Contents</a></div>
+        <div class="chapter-nav-center"><a href="index.html">Introduction</a></div>
+        <div class="chapter-nav-next"><span class="nav-label">Chapter 1 →</span><a href="ch1-getting-started.html">Getting started</a></div>
+      </nav>
+      <div class="chapter-trail" aria-label="Jump to chapter">
+        <a href="index.html" title="Introduction">Intro</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch1-getting-started.html" title="Chapter 1: Getting started">1</a> <a href="ch2-syncing.html" title="Chapter 2: Automatic syncing and compaction">2</a> <a href="ch3-scans.html" title="Chapter 3: Ordered scans">3</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="ch8-binary.html" title="Chapter 8: Binary data, quotas, and strict errors">8</a> <a href="ch9-storms.html" title="Chapter 9: Storms, chaos engines, and replication">9</a>
+        <span class="trail-sep" aria-hidden="true">·</span>
+        <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
+      </div>
+    </main>
+    <script src="assets/book.js?v=07fe6243"></script>
+  </body>
+</html>
