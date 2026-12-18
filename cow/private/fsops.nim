@@ -207,9 +207,14 @@ when defined(cowFaultHooks):
       op: FsFaultOp, path: string, data: openArray[byte], extra: string, arg: int64
     ) {.gcsafe, raises: [].}
 
+    FsPartialWriteHook* = proc(
+      path: string, totalLen: int
+    ): int {.gcsafe, raises: [].}
+
   var
     gFsFaultHook: FsFaultHook
     gFsTraceHook: FsTraceHook
+    gFsPartialWriteHook: FsPartialWriteHook
 
   proc setFsFaultHook*(h: FsFaultHook) {.gcsafe.} =
     {.cast(gcsafe).}:
@@ -218,6 +223,16 @@ when defined(cowFaultHooks):
   proc setFsTraceHook*(h: FsTraceHook) {.gcsafe.} =
     {.cast(gcsafe).}:
       gFsTraceHook = h
+
+  proc setFsPartialWriteHook*(h: FsPartialWriteHook) {.gcsafe.} =
+    {.cast(gcsafe).}:
+      gFsPartialWriteHook = h
+
+  proc checkFsPartialWrite(path: string, totalLen: int): int {.inline, gcsafe.} =
+    {.cast(gcsafe).}:
+      if not gFsPartialWriteHook.isNil:
+        return gFsPartialWriteHook(path, totalLen)
+    0
 
   proc checkFsFault(op: FsFaultOp, path: string, extra = "", arg = 0'i64): Result[void, CowError] {.inline, gcsafe.} =
     {.cast(gcsafe).}:
@@ -268,6 +283,11 @@ when defined(windows):
 
 proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
   ## Opens a raw OS file descriptor (`O_CLOEXEC` on POSIX, shared read/write on Windows).
+  when defined(cowFaultHooks):
+    if mode in {omReadWriteCreate, omAppendCreate, omWriteTruncCreate}:
+      let fh = checkFsFault(ffCreate, path, arg = ord(mode).int64)
+      if fh.isErr:
+        return err(fh.error)
   when defined(posix):
     let flags =
       case mode
@@ -397,10 +417,25 @@ proc osWriteAll*(f: OsFile, data: openArray[byte]): Result[void, CowError] =
     let fh = checkFsFault(ffWrite, f.osFilePath(), arg = int64(data.len))
     if fh.isErr:
       return fh
+    var partialLimit = data.len
+    var hasPartialErr = false
+    var partialErrKind = cowFull
+    if data.len > 1:
+      let pReq = checkFsPartialWrite(f.osFilePath(), data.len)
+      if pReq > 0 and pReq < data.len:
+        partialLimit = pReq
+        hasPartialErr = true
+        partialErrKind = cowFull
+      elif pReq < 0 and (-pReq) < data.len:
+        partialLimit = -pReq
+        hasPartialErr = true
+        partialErrKind = cowIo
+  else:
+    let partialLimit = data.len
   when defined(posix):
     var written = 0
-    while written < data.len:
-      let n = posix.write(f.fd, unsafeAddr data[written], data.len - written)
+    while written < partialLimit:
+      let n = posix.write(f.fd, unsafeAddr data[written], partialLimit - written)
       if n > 0:
         written += int(n)
       elif n < 0:
@@ -411,12 +446,14 @@ proc osWriteAll*(f: OsFile, data: openArray[byte]): Result[void, CowError] =
       else:
         return err(cowErr(cowIo, "short write returned 0 bytes"))
     when defined(cowFaultHooks):
-      emitFsTrace(ffWrite, f.osFilePath(), data, arg = int64(data.len))
+      emitFsTrace(ffWrite, f.osFilePath(), data.toOpenArray(0, partialLimit - 1), arg = int64(partialLimit))
+      if hasPartialErr:
+        return err(cowErr(partialErrKind, "injected partial write failure after " & $partialLimit & "/" & $data.len & " bytes"))
     ok()
   elif defined(windows):
     var written = 0
-    while written < data.len:
-      let chunk = uint32(min(data.len - written, 0x4000_0000))
+    while written < partialLimit:
+      let chunk = uint32(min(partialLimit - written, 0x4000_0000))
       var didWrite = 0'u32
       if winWriteFile(f.handle, unsafeAddr data[written], chunk, addr didWrite, nil) == 0:
         let e = winGetLastError()
@@ -425,7 +462,9 @@ proc osWriteAll*(f: OsFile, data: openArray[byte]): Result[void, CowError] =
         return err(cowErr(cowIo, "WriteFile wrote 0 bytes"))
       written += int(didWrite)
     when defined(cowFaultHooks):
-      emitFsTrace(ffWrite, f.osFilePath(), data, arg = int64(data.len))
+      emitFsTrace(ffWrite, f.osFilePath(), data.toOpenArray(0, partialLimit - 1), arg = int64(partialLimit))
+      if hasPartialErr:
+        return err(cowErr(partialErrKind, "injected partial write failure after " & $partialLimit & "/" & $data.len & " bytes"))
     ok()
   else:
     err(cowErr(cowIo, "unsupported platform"))
@@ -462,7 +501,7 @@ proc osPwriteAll*(
       else:
         return err(cowErr(cowIo, "short pwrite returned 0 bytes"))
     when defined(cowFaultHooks):
-      emitFsTrace(ffWrite, f.osFilePath(), data, arg = int64(data.len))
+      emitFsTrace(ffWrite, f.osFilePath(), data, extra = "pwrite", arg = offset)
     ok()
   elif defined(windows):
     var written = 0
@@ -481,7 +520,7 @@ proc osPwriteAll*(
         return err(cowErr(cowIo, "WriteFile(pwrite) wrote 0 bytes"))
       written += int(didWrite)
     when defined(cowFaultHooks):
-      emitFsTrace(ffWrite, f.osFilePath(), data, arg = int64(data.len))
+      emitFsTrace(ffWrite, f.osFilePath(), data, extra = "pwrite", arg = offset)
     ok()
   else:
     err(cowErr(cowIo, "unsupported platform"))
@@ -883,6 +922,8 @@ proc unlinkFileSafe*(path: string, syncDir = false): Result[void, CowError] =
       if winDeleteFileW(wPath) != 0:
         when defined(cowFaultHooks):
           emitFsTraceEmpty(ffUnlink, path)
+        if syncDir:
+          return fsyncDir(parentDir(path))
         return ok()
       lastErr = winGetLastError()
       if lastErr == ErrFileNotFound or lastErr == ErrPathNotFound:

@@ -1094,6 +1094,11 @@ proc del*[T](
     let existing = col.vol.readKeyBytes(pKey)
     if existing.isErr:
       if existing.error.kind == cowNotFound:
+        if flushNow:
+          var emptyBatch: WriteBatch
+          let cr = col.vol.commit(emptyBatch, flushNow = true, sync = sync)
+          if cr.isErr:
+            return err(cr.error)
         return ok(false)
       return err(existing.error)
     let oldRec = col.decodeRecord(existing.value)
@@ -1205,7 +1210,7 @@ proc forceDelete*[T](
           if valRes.isOk and dec.readRemaining() == pk:
             batch.del(fullKey)
       discard cur.next()
-    if batch.ops.len == 0:
+    if batch.ops.len == 0 and not flushNow:
       return ok(false)
     let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:

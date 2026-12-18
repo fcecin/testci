@@ -2421,3 +2421,168 @@ suite "SegmentStore fsyncgate poisoned recovery re-dirty verification":
       let loc2 = s.append(2'u64, "fresh-after-heal", sync = true).get()
       check s.readString(loc2).get() == "fresh-after-heal"
     runFailedTruncateRecoveryTest()
+
+suite "VOPR-discovered power-loss durability regressions":
+  test "sealIndex(sync=false) still syncs .dat and dir strictly before renaming .idx":
+    proc runSealOrderingTest() =
+      let dir = getTempDir() / ("nim_cow_vopr_seal_ord_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      # Brand-new un-fsynced segment: neither .dat nor its dir entry is durable yet.
+      discard s.append(1'u64, "unsynced-rec", sync = false).get()
+
+      gTargetDir = dir
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      s.sealIndex(1'u64, cowBytes("idx-body"), sync = false).get()
+      setFsTraceHook(nil)
+
+      var datSyncIdx = -1
+      var dirSyncIdx = -1
+      var idxRenameIdx = -1
+      for i, ev in gTrace:
+        if ev.op == ffSync and ev.relPath.endsWith(".dat") and datSyncIdx < 0:
+          datSyncIdx = i
+        elif ev.op == ffFsyncDir and dirSyncIdx < 0:
+          dirSyncIdx = i
+        elif ev.op == ffRename and ev.relExtra.endsWith(".idx") and idxRenameIdx < 0:
+          idxRenameIdx = i
+      check datSyncIdx >= 0
+      check dirSyncIdx >= 0
+      check idxRenameIdx > datSyncIdx
+      check idxRenameIdx > dirSyncIdx
+    runSealOrderingTest()
+
+  test "dropSegment enforces fsyncDir barriers around .drop creation, unlink, and rollback":
+    proc runDropBarrierTest() =
+      let dir = getTempDir() / ("nim_cow_vopr_drop_ord_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      discard s.append(1'u64, "payload-1", sync = true).get()
+      s.sealIndex(1'u64, cowBytes("idx-1"), sync = true).get()
+
+      # 1. Clean dropSegment(syncDir=false) MUST STILL fsyncDir after create(.drop)
+      #    and fsyncDir after unlinking .idx/.dat strictly BEFORE unlinking .drop!
+      gTargetDir = dir
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      s.dropSegment(1'u64, syncDir = false).get()
+      setFsTraceHook(nil)
+
+      var createDropIdx = -1
+      var unlinkDropIdx = -1
+      var lastDataDropOpIdx = -1
+      var fsyncDirs: seq[int]
+      for i, ev in gTrace:
+        if ev.op == ffCreate and ev.relPath.endsWith(".drop"):
+          createDropIdx = i
+        elif ev.op == ffUnlink and ev.relPath.endsWith(".drop"):
+          unlinkDropIdx = i
+        elif ev.op == ffFsyncDir:
+          fsyncDirs.add(i)
+        elif (ev.op == ffUnlink and (ev.relPath.endsWith(".idx") or ev.relPath.endsWith(".dat"))) or
+             (ev.op == ffRename and (ev.relPath.endsWith(".idx") or ev.relPath.endsWith(".dat"))):
+          lastDataDropOpIdx = i
+      check createDropIdx >= 0
+      check lastDataDropOpIdx > createDropIdx
+      check unlinkDropIdx > lastDataDropOpIdx
+      # Must have at least one fsyncDir between create(.drop) and data drop,
+      # AND one fsyncDir between data drop and unlink(.drop)!
+      var hasPreBarrier = false
+      var hasPostBarrier = false
+      for idx in fsyncDirs:
+        if idx > createDropIdx and idx < lastDataDropOpIdx:
+          hasPreBarrier = true
+        if idx > lastDataDropOpIdx and idx < unlinkDropIdx:
+          hasPostBarrier = true
+      check hasPreBarrier
+      check hasPostBarrier
+
+      # 2. If Step A fsyncDir fails on a live segment, rollback MUST fsyncDir the
+      #    unlinked .drop (otherwise failing rollback keeps segment pending drop).
+      let loc2 = s.append(2'u64, "live-seg-2", sync = true).get()
+      armFault(dir, ffFsyncDir, after = 1, kind = cowIo)
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      let failDrop = s.dropSegment(2'u64, syncDir = false)
+      let tr = gTrace
+      resetHooks()
+      check failDrop.isErr and failDrop.error.kind == cowIo
+      var rbUnlink = -1
+      var rbDirSync = -1
+      for i, ev in tr:
+        if ev.op == ffUnlink and ev.relPath.endsWith(".drop"):
+          rbUnlink = i
+        elif ev.op == ffFsyncDir and rbUnlink >= 0 and rbDirSync < 0:
+          rbDirSync = i
+      check rbUnlink >= 0 and rbDirSync > rbUnlink
+      check s.readString(loc2).get() == "live-seg-2"
+    runDropBarrierTest()
+
+  test "Collection.del and forceDelete honor flushNow=true on missing keys and reject poisoned WAL":
+    proc runColFlushTest() =
+      let dir = getTempDir() / ("nim_cow_vopr_col_del_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+      type Rec = object
+        tag: string
+      let v = openVolume(dir, deleteData = true).get()
+      defer: v.close()
+      let col = openCollection[Rec](v, "recs", indexes = @[
+        indexDef[Rec]("by_tag", func(r: Rec): seq[string] = @[r.tag])
+      ]).get()
+      discard v.flush(sync = true).get()
+
+      # Buffered write + missing-key del(flushNow=true, sync=true) MUST flush & sync!
+      discard v.put("buffered", "val").get()
+      check v.stats().pendingOps == 1
+      check not col.del("missing", flushNow = true, sync = true).get()
+      check v.stats().pendingOps == 0 and v.stats().walSynced
+
+      discard v.put("buffered2", "val2").get()
+      check not col.forceDelete("missing", flushNow = true, sync = true).get()
+      check v.stats().pendingOps == 0 and v.stats().walSynced
+
+      # Poison WAL via ffSync EIO: missing-key del/forceDelete with flushNow=true MUST fail!
+      discard v.put("p", "1").get()
+      discard v.flush(sync = false).get()
+      armFault(dir, ffSync, after = 1, kind = cowIo, suffix = "wal.cow")
+      check v.flush(sync = true).isErr
+      resetHooks()
+      check v.stats().walPoisoned
+      check col.del("missing", flushNow = true, sync = true).isErr
+      check col.forceDelete("missing", flushNow = true, sync = true).isErr
+    runColFlushTest()
+
+  test "all-zero unsealed .dat recovers cleanly on openSegmentStore while bit-flipped header fails":
+    proc runAllZeroDatTest() =
+      let dir = getTempDir() / ("nim_cow_vopr_allzero_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      createDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      # Unsealed 128-byte all-zero file (ext4 data=writeback unwritten Sector 0):
+      writeFile(dir / "seg_0000000000000001.dat", newString(128))
+      block:
+        let s = openSegmentStore(dir).get()
+        defer: s.close()
+        check s.listSegments().len == 0
+        let loc = s.append(1'u64, "fresh-after-zero", sync = true).get()
+        check s.readString(loc).get() == "fresh-after-zero"
+      # Non-zero corrupted header MUST still fail loudly with cowCorrupt!
+      var bad = readFile(dir / "seg_0000000000000001.dat")
+      bad[0] = 'X'
+      writeFile(dir / "seg_0000000000000001.dat", bad)
+      let failOpen = openSegmentStore(dir)
+      check failOpen.isErr and failOpen.error.kind == cowCorrupt
+    runAllZeroDatTest()

@@ -750,13 +750,26 @@ proc checkWalFileIo(
       return base
   let path = walPath(dirStr)
   if not walFile.open:
-    let canCreate = forAppend and walSize == 0
-    let fRes = openOsFile(path, if canCreate: omAppendCreate else: omAppendExisting)
-    if fRes.isErr:
-      return err(fRes.error)
-    walFile = fRes.value
-    if canCreate:
-      walDirSynced = false
+    if forAppend and walSize == 0 and walDirSynced:
+      let fRes = openOsFile(path, omAppendExisting)
+      if fRes.isOk:
+        walFile = fRes.value
+      elif fRes.error.kind == cowNotFound:
+        let cRes = openOsFile(path, omAppendCreate)
+        if cRes.isErr:
+          return err(cRes.error)
+        walFile = cRes.value
+        walDirSynced = false
+      else:
+        return err(fRes.error)
+    else:
+      let canCreate = forAppend and walSize == 0
+      let fRes = openOsFile(path, if canCreate: omAppendCreate else: omAppendExisting)
+      if fRes.isErr:
+        return err(fRes.error)
+      walFile = fRes.value
+      if canCreate:
+        walDirSynced = false
 
   if not verifyExternal:
     return ok()
@@ -836,6 +849,16 @@ proc appendWalFrameDiskUnderWriteLock(
         closeWalHandleLocked(st)
     return checked
 
+  if sync and not dirSynced:
+    # Sync directory entry BEFORE writing frame bytes so an `fsyncDir` error
+    # (e.g. EROFS/EIO) leaves zero frame bytes written and needs zero rollback.
+    let dr = fsyncDir(dirStr)
+    if dr.isErr:
+      withLock st.lock:
+        st.walDirSynced = false
+      return err(cowErr(dr.error.kind, "WAL dir fsync failed: " & $dr.error))
+    dirSynced = true
+
   let wRes = osWriteAll(st.walFile, frame)
   if wRes.isErr:
     var poisoned = false
@@ -861,18 +884,6 @@ proc appendWalFrameDiskUnderWriteLock(
         st.walPoisoned = true
         st.walSynced = false
       return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
-    if not dirSynced:
-      let dr = fsyncDir(dirStr)
-      if dr.isErr:
-        var poisoned = false
-        rollbackWalDiskIo(st.walFile, path, walSize, poisoned)
-        withLock st.lock:
-          st.walDirSynced = false
-          if poisoned:
-            st.walPoisoned = true
-            st.walSynced = false
-        return err(cowErr(dr.error.kind, "WAL dir fsync failed: " & $dr.error))
-      dirSynced = true
 
   withLock st.lock:
     st.walDirSynced = dirSynced

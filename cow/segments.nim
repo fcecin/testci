@@ -62,6 +62,7 @@ type
     truncGen: uint64
     syncedBytes: uint64
     synced: bool
+    dirSynced: bool
 
   RamSegEntry = object
     segId: uint64
@@ -135,6 +136,7 @@ type
     writeSize: uint64
     writeIncarnation: uint64
     writeDirSynced: bool
+    hasUnsyncedDropUnlink: bool
     inFlightAppendSegId: uint64
     inFlightAppendTargetSize: uint64
     poisonedSegs: CVec[uint64]
@@ -518,9 +520,11 @@ proc setSizeEntryLocked(
         if vec[lo].incarnation != incarnation:
           vec[lo].truncGen = 0'u64
           vec[lo].syncedBytes = 0'u64
+          vec[lo].dirSynced = synced
         vec[lo].incarnation = incarnation
       if synced:
         vec[lo].syncedBytes = newSize
+        vec[lo].dirSynced = true
       elif vec[lo].syncedBytes > newSize:
         vec[lo].syncedBytes = newSize
     else:
@@ -533,8 +537,13 @@ proc setSizeEntryLocked(
         incarnation: incarnation,
         syncedBytes: if synced: newSize else: 0'u64,
         synced: synced,
+        dirSynced: synced,
       )
       inc vec.len
+
+proc markAllDatDirSyncedLocked(st: ptr SegmentStoreState) {.inline, gcsafe.} =
+  for i in 0 ..< st.datSizes.len:
+    st.datSizes[i].dirSynced = true
 
 proc restoreSizeEntryLocked(
     vec: var CVec[SegSizeEntry], trackedBytes: var uint64, entry: SegSizeEntry
@@ -735,6 +744,7 @@ proc refreshSizesFromDiskLocked(
       setDatSizeLocked(st, item.id, sz, incVal)
   for i in 0 ..< st.datSizes.len:
     st.datSizes[i].truncGen = refreshGen
+    st.datSizes[i].dirSynced = true
 
   for item in idxFiles:
     if not outAllIdxIds.isNil:
@@ -1263,7 +1273,35 @@ proc recoverUnsealedSegmentDiskLocked(
     return err(hr.error)
   let hdrRes = parseDataHeader(hdr, "`" & path & "`")
   if hdrRes.isErr:
+    # An unsealed `.dat` consisting entirely of 0x00 bytes can result from a
+    # power cut on `ext4 data=writeback` / NTFS before Sector 0 of a newly
+    # created un-fsynced segment reached disk; truncate cleanly to 0 bytes.
+    var allZero = true
+    for b in hdr:
+      if b != 0'u8:
+        allZero = false
+        break
+    if allZero and fileLen > int64(SegHeaderSize):
+      var zbuf: array[4096, byte]
+      var zpos = int64(SegHeaderSize)
+      while zpos < fileLen and allZero:
+        let chunk = int(min(int64(zbuf.len), fileLen - zpos))
+        let pr = osPreadExact(f, addr zbuf[0], chunk, zpos)
+        if pr.isErr:
+          allZero = false
+          break
+        for i in 0 ..< chunk:
+          if zbuf[i] != 0'u8:
+            allZero = false
+            break
+        zpos += int64(chunk)
     closeOsFile(f)
+    if allZero:
+      let tr = truncateFileInPlace(path, 0'i64, sync = true)
+      if tr.isErr:
+        return err(tr.error)
+      setDatSizeLocked(st, segId, 0'u64)
+      return ok()
     return err(hdrRes.error)
   let segInc = hdrRes.value
 
@@ -1404,26 +1442,38 @@ proc openSegmentStore*(
             pendingDrops.add(dropId)
           elif isCowTempFile(name):
             discard unlinkFileSafe(path, syncDir = false)
-      # Complete any interrupted dropSegment cleanly — NEVER remove `.drop`
-      # unless `.idx`, `.idx.tmp`, and `.dat` have all been unlinked!
+      # Complete any interrupted dropSegment cleanly — NEVER unlink `.drop`
+      # until AFTER `.idx`, `.idx.tmp`, and `.dat` unlinks are durably synced
+      # via `fsyncDir(dir)` so a power cut mid-recovery can never resurrect old
+      # `.idx`/`.dat` without `.drop`!
       if not deleteData and pendingDrops.len > 0:
         for dropId in pendingDrops:
           for target in [
             idxPath(dir, dropId),
             idxTmpPath(dir, dropId),
             datPath(dir, dropId),
-            dropMarkerPath(dir, dropId),
           ]:
             let ur = unlinkFileSafe(target, syncDir = false)
             if ur.isErr:
               releaseDirLock(dirLock)
               destroySegmentHooks(ownedHooks)
               return err(ur.error)
-        let drDrop = fsyncDir(dir)
-        if drDrop.isErr:
+        let drDrop1 = fsyncDir(dir)
+        if drDrop1.isErr:
           releaseDirLock(dirLock)
           destroySegmentHooks(ownedHooks)
-          return err(drDrop.error)
+          return err(drDrop1.error)
+        for dropId in pendingDrops:
+          let ur = unlinkFileSafe(dropMarkerPath(dir, dropId), syncDir = false)
+          if ur.isErr:
+            releaseDirLock(dirLock)
+            destroySegmentHooks(ownedHooks)
+            return err(ur.error)
+        let drDrop2 = fsyncDir(dir)
+        if drDrop2.isErr:
+          releaseDirLock(dirLock)
+          destroySegmentHooks(ownedHooks)
+          return err(drDrop2.error)
       if deleteData:
         let dr = fsyncDir(dir)
         if dr.isErr:
@@ -1667,6 +1717,15 @@ proc ensureWriteOpenUnderWriteLock(
   if st.writeFile.open and st.writeSegId == segId:
     return ok()
   closeWriteLocked(st)
+  if not hasTracked and st.hasUnsyncedDropUnlink:
+    # Flush any prior un-fsynced `unlink(.drop)` before creating a fresh
+    # segment file so a resurrected `.drop` can never wipe a new incarnation.
+    let drPrev = fsyncDir(dirStr)
+    if drPrev.isErr:
+      return err(drPrev.error)
+    st.hasUnsyncedDropUnlink = false
+    withLock st.lock:
+      markAllDatDirSyncedLocked(st)
   let path = datPath(dirStr, segId)
   let fRes = openOsFile(path, if hasTracked: omAppendExisting else: omAppendCreate)
   if fRes.isErr:
@@ -1842,6 +1901,18 @@ proc append*(
       )
       if oRes.isErr:
         return err(oRes.error)
+      if sync and not s.raw.writeDirSynced:
+        # Sync the segment file's directory entry BEFORE writing any bytes so
+        # an `fsyncDir` error leaves zero uncommitted bytes and needs zero rollback.
+        let dr = fsyncDir(dirStr)
+        if dr.isErr:
+          if isNewFile:
+            closeWriteLocked(s.raw)
+          return err(dr.error)
+        s.raw.writeDirSynced = true
+        s.raw.hasUnsyncedDropUnlink = false
+        withLock s.raw.lock:
+          markAllDatDirSyncedLocked(s.raw)
       var preSize: uint64
       var off: uint32
       var nextWriteSize: uint64
@@ -1926,20 +1997,14 @@ proc append*(
             if sIdx >= 0:
               s.raw.datSizes[sIdx].synced = false
           return err(cowErr(sr.error.kind, "segment append sync failed: " & $sr.error))
-        if not s.raw.writeDirSynced:
-          let dr = fsyncDir(dirStr)
-          if dr.isErr:
-            rollbackSegAppendUnderWriteLock(s.raw, dirStr, segId, preSize)
-            if isNewFile:
-              closeWriteLocked(s.raw)
-            return err(dr.error)
-          s.raw.writeDirSynced = true
       s.raw.writeSize = nextWriteSize
       let segInc = s.raw.writeIncarnation
       withLock s.raw.lock:
         s.raw.inFlightAppendTargetSize = 0'u64
         inFlightSet = false
         setDatSizeLocked(s.raw, segId, s.raw.writeSize, segInc, synced = sync)
+        if sync:
+          markAllDatDirSyncedLocked(s.raw)
         outLoc = SegmentLoc(segId: segId, offset: off, len: payloadLen, incarnation: segInc)
         if not s.raw.hooks.onAppend.isNil and reserveSegHookLocked(s.raw, allowDuringClosing = false):
           reservedAppendHook = true
@@ -2016,9 +2081,11 @@ proc syncSegment*(s: SegmentStore, segId: uint64): Result[void, CowError] =
       let dr = fsyncDir(dirStr)
       if dr.isErr:
         return err(dr.error)
+      s.raw.hasUnsyncedDropUnlink = false
       if s.raw.writeFile.open and s.raw.writeSegId == segId:
         s.raw.writeDirSynced = true
       withLock s.raw.lock:
+        markAllDatDirSyncedLocked(s.raw)
         let i = findSizeIdx(s.raw.datSizes, segId)
         if i >= 0:
           s.raw.datSizes[i].synced = true
@@ -2398,11 +2465,28 @@ proc sealIndex*(
             "segment " & $segId & " has a pending drop marker; retry dropSegment",
           )
         )
+      # CRITICAL: Once `.idx` appears on disk, `seg_<id>.dat` is permanently
+      # sealed and refuses torn-tail repair on reopen. Therefore `.dat` bytes
+      # AND `.dat`'s directory entry MUST be durable on platter BEFORE `.idx`
+      # is atomically renamed into place — even when `sealIndex(..., sync=false)`.
+      let needDatSync = sync or not expected.synced
       let checked = checkSegmentDiskUnderWriteLock(
-        s.raw, datPath(dirStr, segId), expected, sync = sync, verifyExternal = true
+        s.raw, datPath(dirStr, segId), expected, sync = needDatSync, verifyExternal = true
       )
       if checked.isErr:
         return checked
+      if not expected.dirSynced:
+        let drDat = fsyncDir(dirStr)
+        if drDat.isErr:
+          return drDat
+        s.raw.hasUnsyncedDropUnlink = false
+        withLock s.raw.lock:
+          markAllDatDirSyncedLocked(s.raw)
+      if needDatSync:
+        withLock s.raw.lock:
+          let dIdx = findSizeIdx(s.raw.datSizes, segId)
+          if dIdx >= 0:
+            s.raw.datSizes[dIdx].syncedBytes = s.raw.datSizes[dIdx].size
       if s.raw.writeFile.open and s.raw.writeSegId == segId:
         closeWriteLocked(s.raw)
       let tmpIdx = idxTmpPath(dirStr, segId)
@@ -2442,13 +2526,16 @@ proc sealIndex*(
         let dr = fsyncDir(dirStr)
         if dr.isErr:
           sealRes = dr
+        else:
+          s.raw.hasUnsyncedDropUnlink = false
       withLock s.raw.lock:
+        if sync and sealRes.isOk:
+          markAllDatDirSyncedLocked(s.raw)
         let dataIdx = findSizeIdx(s.raw.datSizes, segId)
         if dataIdx >= 0:
           let didSync = sync and sealRes.isOk
           s.raw.datSizes[dataIdx].synced = didSync
-          if didSync:
-            s.raw.datSizes[dataIdx].syncedBytes = s.raw.datSizes[dataIdx].size
+          s.raw.datSizes[dataIdx].syncedBytes = s.raw.datSizes[dataIdx].size
         if not s.raw.hooks.onSealIndex.isNil:
           reservedSealHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
   if reservedSealHook:
@@ -3241,14 +3328,21 @@ proc dropSegment*(
         return mw
       withLock s.raw.lock:
         markSegPendingDropLocked(s.raw, segId)
-      if syncDir:
-        let dr0 = fsyncDir(dirStr)
-        if dr0.isErr:
-          # Nothing unlinked yet: clean up marker before returning error!
-          if unlinkFileSafe(mp, syncDir = false).isOk:
-            withLock s.raw.lock:
-              clearSegPendingDropLocked(s.raw, segId)
-          return dr0
+      # Always sync the `.drop` marker to the directory before unlinking `.idx`
+      # or `.dat` so a power cut can never leave an orphan `.idx` without `.dat`.
+      let dr0 = fsyncDir(dirStr)
+      if dr0.isErr:
+        # Even if `fsyncDir` failed, `create(.drop)` may still be in the dir
+        # journal: MUST sync the rollback unlink before clearing `pendingDrops`,
+        # otherwise power loss between create and unlink resurrects `.drop` and
+        # wipes the live segment!
+        if unlinkFileSafe(mp, syncDir = true).isOk:
+          withLock s.raw.lock:
+            clearSegPendingDropLocked(s.raw, segId)
+        return dr0
+      s.raw.hasUnsyncedDropUnlink = false
+      withLock s.raw.lock:
+        markAllDatDirSyncedLocked(s.raw)
     # Step B1 (brief `lock`, plus Windows NTFS tombstone rename under pure-reader
     # drain): close write handle, detach read FDs, and untrack `idxSizes`/`datSizes`.
     # On Windows, renaming `.idx`/`.dat` to unique `.tomb.<seq>` names frees the
@@ -3274,7 +3368,10 @@ proc dropSegment*(
         let mi = winRenameToTombstone(ip, tombIp)
         if mi.isErr:
           if not hadMarker:
-            if unlinkFileSafe(mp, syncDir = false).isOk:
+            # `.drop` was already `fsyncDir`d durable in Step A: sync its unlink
+            # before clearing `pendingDrops`, otherwise `.drop` could resurrect
+            # on power cut and wipe the live segment!
+            if unlinkFileSafe(mp, syncDir = true).isOk:
               clearSegPendingDropLocked(s.raw, segId)
           stepB1Err = mi.error
           hasStepB1Err = true
@@ -3304,12 +3401,19 @@ proc dropSegment*(
       if r2.isErr:
         dropRes = r2
       elif hasFiles or hadMarker:
-        let r4 = unlinkFileSafe(mp, syncDir = false)
-        if r4.isErr:
-          dropRes = r4
+        let drBarrier = fsyncDir(dirStr)
+        if drBarrier.isErr:
+          dropRes = drBarrier
         else:
+          s.raw.hasUnsyncedDropUnlink = false
           withLock s.raw.lock:
-            clearSegPendingDropLocked(s.raw, segId)
+            markAllDatDirSyncedLocked(s.raw)
+          let r4 = unlinkFileSafe(mp, syncDir = false)
+          if r4.isErr:
+            dropRes = r4
+          else:
+            withLock s.raw.lock:
+              clearSegPendingDropLocked(s.raw, segId)
     else:
       var savedHasDat = false
       var savedDat: SegSizeEntry
@@ -3339,7 +3443,10 @@ proc dropSegment*(
       if r1.isErr:
         var clearedMarker = false
         if not hadMarker:
-          clearedMarker = unlinkFileSafe(mp, syncDir = false).isOk
+          # `.drop` was already `fsyncDir`d durable in Step A: MUST `fsyncDir`
+          # its unlink before clearing `pendingDrops` and restoring the live
+          # segment, otherwise power loss resurrects `.drop` and wipes live data!
+          clearedMarker = unlinkFileSafe(mp, syncDir = true).isOk
         withLock s.raw.lock:
           if clearedMarker:
             clearSegPendingDropLocked(s.raw, segId)
@@ -3367,15 +3474,34 @@ proc dropSegment*(
             markSegPoisonedLocked(s.raw, segId)
         return r3
       if hasFiles or hadMarker:
-        let r4 = unlinkFileSafe(mp, syncDir = false)
-        if r4.isErr:
-          dropRes = r4
+        # Barrier: ensure `.idx`/`.dat` unlinks are durably synced BEFORE
+        # unlinking `.drop`, so a power cut (or segment-ID reuse) can never
+        # commit `unlink(.drop)` while old `.idx`/`.dat` still exist on disk!
+        let drBarrier = fsyncDir(dirStr)
+        if drBarrier.isErr:
+          dropRes = drBarrier
         else:
+          s.raw.hasUnsyncedDropUnlink = false
           withLock s.raw.lock:
-            clearSegPendingDropLocked(s.raw, segId)
+            markAllDatDirSyncedLocked(s.raw)
+          let r4 = unlinkFileSafe(mp, syncDir = false)
+          if r4.isErr:
+            dropRes = r4
+          else:
+            withLock s.raw.lock:
+              clearSegPendingDropLocked(s.raw, segId)
     # Step C (`writeLock` only; `lock` unlocked): optional final `fsyncDir`.
-    if dropRes.isOk and syncDir:
-      dropRes = fsyncDir(dirStr)
+    if dropRes.isOk and (hasFiles or hadMarker):
+      if syncDir:
+        dropRes = fsyncDir(dirStr)
+        if dropRes.isOk:
+          s.raw.hasUnsyncedDropUnlink = false
+          withLock s.raw.lock:
+            markAllDatDirSyncedLocked(s.raw)
+        else:
+          s.raw.hasUnsyncedDropUnlink = true
+      else:
+        s.raw.hasUnsyncedDropUnlink = true
     if didDrop and not s.raw.hooks.onDrop.isNil:
       withLock s.raw.lock:
         reservedDropHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
