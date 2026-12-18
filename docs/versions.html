@@ -44,7 +44,7 @@
         <li>
           <strong>Hot working store (<code>Volume</code>, <code>cow/btree</code>, <code>cow/volume</code>):</strong>
           off-GC libc-backed persistent path-copying B-tree, O(1) MVCC snapshots (<code>SnapId</code>), 24-byte
-          POD <code>BlockRef(slot, gen)</code> handles, O(1) <code>clone()</code>, in-place-or-CoW
+          generational POD <code>BlockRef</code> handles, O(1) <code>clone()</code>, in-place-or-CoW
           <code>patch()</code>, staged zero-copy <code>alloc</code>/<code>link</code>/<code>release</code>,
           optimistic multi-key transactions (<code>VolumeTx</code> / <code>withTx</code>), memory and key quotas
           (<code>maxBytes</code>, <code>maxKeys</code>), and <code>withEphemeralVolume</code> zero-WAL shared RAM.
@@ -122,6 +122,6 @@
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=d8f3a66c"></script>
+    <script src="assets/book.js?v=63a09730"></script>
   </body>
 </html>

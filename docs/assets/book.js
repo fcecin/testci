@@ -1116,7 +1116,7 @@
           svg.append(
             svgEl("rect", { x: 18, y: 146, width: 228, height: 50, rx: 3, fill: "#eef4fb", stroke: "#a8c4e4", "stroke-width": 1.2 }),
             svgEl("text", { x: 30, y: 166, class: "svg-mono", "font-size": 11, "font-weight": 600, fill: "#1f4e8c" }, "h2 = BlockRef(slot=1, gen=1)"),
-            svgEl("text", { x: 30, y: 184, class: "svg-mono", "font-size": 9.5, fill: b === 3 ? "#216e49" : "#5a5a5a" }, b === 3 ? 'readString(h2) → "09" ✓' : "pinned to Slot #1"),
+            svgEl("text", { x: 30, y: 184, class: "svg-mono", "font-size": 9.5, fill: b === 3 ? "#216e49" : "#5a5a5a" }, b === 3 ? 'readString(h2) → "09" ✓' : "24-byte bookmark (unpinned)"),
           );
           svg.append(svgEl("line", { x1: 246, y1: 170, x2: 310, y2: 100, stroke: "#1f4e8c", "stroke-width": 1.2 }));
         }

@@ -170,8 +170,9 @@ echo "writes observed: ", writes.load(moAcquire)</code></pre>
       <p>
         In hostile directories where external processes might replace or unlink files beneath <code>.lock</code>,
         pass <code>verifyExternalChanges = true</code> to <code>openVolume</code> or <code>openSegmentStore</code>
-        to enable live per-operation file identity checks (default <code>false</code> keeps hot-path reads and
-        appends single-syscall). For the full failure-mode matrix and recovery runbook, see
+        to enable live per-operation file identity checks (default <code>false</code> avoids extra
+        <code>stat</code> and header syscalls on hot-path flushes, appends, and cold reads). For the full
+        failure-mode matrix and recovery runbook, see
         <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a>.
       </p>
 
@@ -197,6 +198,6 @@ echo "writes observed: ", writes.load(moAcquire)</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=d8f3a66c"></script>
+    <script src="assets/book.js?v=63a09730"></script>
   </body>
 </html>

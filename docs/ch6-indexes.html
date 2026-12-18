@@ -266,8 +266,8 @@ total jobs: 2</code></pre>
         version-bumped indexes in shadow generations, then atomically swaps the catalog and drops removed indexes
         (such as <code>"by_crop"</code> below) in one batch — no manual <code>dropIndex</code> call is needed
         (reserve <code>dropIndex</code> only for orphaned undeclared prefixes). Calling
-        <code>verifyCollection().get()</code> checks that every primary record and secondary index entry match
-        1:1 and returns the verified record count.
+        <code>verifyCollection().get()</code> checks that every primary record's derived keys and stored secondary
+        index entries match 1:1 and returns the verified record count.
       </p>
 
       <pre><code>import cow
@@ -350,6 +350,6 @@ exact north: 2</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=d8f3a66c"></script>
+    <script src="assets/book.js?v=63a09730"></script>
   </body>
 </html>

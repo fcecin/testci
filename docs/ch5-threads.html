@@ -124,8 +124,8 @@ main sees: 12</code></pre>
         Now return to Mateo's full-disk surprise from the top of the chapter. In Chapter 2,
         <code>writeThrough()</code> synced <code>wal.cow</code> from a hook callback running <em>after</em> live
         RAM was updated. If that sync fails with <code>ENOSPC</code>, the writer gets an error while the
-        unpersisted value stays visible in RAM to another thread (Clara reading <code>"12"</code>) until disk
-        space frees or the process restarts.
+        unpersisted value stays visible in RAM to another thread (Clara reading <code>"12"</code>) even though it
+        never reached disk.
       </p>
 
       <p>
@@ -140,8 +140,10 @@ main sees: 12</code></pre>
         <code>writeLock</code> serializing mutations, WAL appends, and <code>fsync</code>, and an inner
         <code>stateLock</code> guarding brief in-RAM pointer swaps. Pure readers (<code>lookup</code>,
         <code>readString</code>, <code>snapshot</code>, cursors, and scans) acquire only <code>stateLock</code>
-        briefly — and run CRC32 verification and B-tree walks completely unlocked — so readers never stall on
-        writer <code>fsync()</code> or streaming compaction.
+        briefly — running CRC32 verification and cursor/scan B-tree walks completely unlocked — so readers stay
+        unblocked during writer <code>fsync()</code> (except under tight <code>maxBytes</code> headroom; see
+        <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a>) and streaming
+        compaction.
       </p>
 
       <p>
@@ -239,6 +241,6 @@ pending WAL ops: 0</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=d8f3a66c"></script>
+    <script src="assets/book.js?v=63a09730"></script>
   </body>
 </html>

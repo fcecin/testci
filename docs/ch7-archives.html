@@ -58,9 +58,9 @@
         exclusive <code>.lock</code> file just like <code>withVolume</code>. Calling
         <code>segs.append(segId, payload).get()</code> appends a CRC32-framed record to segment
         <code>segId</code> and returns a 24-byte <code>SegmentLoc</code> bookmark holding the segment ID, exact
-        byte offset, and payload length; indexing with <code>segs[loc]</code> reads that record back straight off
-        disk via <code>pread</code>. Call <code>segs.syncSegment(segId).get()</code> to <code>fsync</code> an
-        active segment explicitly.
+        byte offset, payload length, and segment incarnation; indexing with <code>segs[loc]</code> reads that
+        record back straight off disk via <code>pread</code>. Call <code>segs.syncSegment(segId).get()</code> to
+        <code>fsync</code> an active segment explicitly.
       </p>
 
       <p>
@@ -74,10 +74,10 @@
 
       <ul>
         <li>
-          <code>segs.sealIndex(2024'u64, idxBytes)</code> fsyncs segment <code>2024</code>, marks it read-only,
-          and writes an atomic checksummed sidecar index file (<code>seg_00000000000007e8.idx</code>) reloaded
-          with <code>segs.readIndex(2024'u64)</code> (or sliced directly off disk with
-          <code>segs.preadIndexBody</code> for large sidecars).
+          <code>segs.sealIndex(2024'u64, idxBytes)</code> fsyncs segment <code>2024</code>, seals it against
+          further appends, and writes an atomic checksummed sidecar index file
+          (<code>seg_00000000000007e8.idx</code>) reloaded with <code>segs.readIndex(2024'u64)</code> (or sliced
+          directly off disk with <code>segs.preadIndexBody</code> for large sidecars).
         </li>
         <li>
           <code>segs.writeMeta("catalog", bytes)</code> and <code>segs.readMeta("catalog")</code> store small
@@ -99,8 +99,9 @@
         Just like volume policies, <code>chainSegmentHooks</code> combines two built-in zero-thread segment
         policies at open time: <code>syncOnRotate()</code> fsyncs each completed segment as writes advance to a
         new segment ID (and syncs trailing data on clean close), while
-        <code>retentionBudget(maxBytes, syncDir = true)</code> automatically drops the oldest non-active segments
-        once disk usage passes your soft cap.
+        <code>retentionBudget(maxBytes, syncDir = true)</code> (passing <code>syncDir = true</code> over the
+        <code>false</code> default for strict power-cut directory ordering) automatically drops the oldest
+        non-active segments once disk usage passes your soft cap.
       </p>
 
       <pre><code>import cow
@@ -342,6 +343,6 @@ withSegmentStore(segs, "shelves_mt", deleteData = true):
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=d8f3a66c"></script>
+    <script src="assets/book.js?v=63a09730"></script>
   </body>
 </html>

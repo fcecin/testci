@@ -217,7 +217,7 @@ final eggs: 14</code></pre>
         retries the block on a fresh snapshot up to <code>maxRetries</code> times (default <code>16</code>, after
         which it raises <code>CowException</code> with <code>cowVersionMismatch</code>). Keep two boundaries in
         mind: <code>withTx</code> validates point reads on raw <code>Volume</code> keys (not range-scan
-        predicates), and the body of a transaction may run twice — ring the dispatch bell after it commits.
+        predicates), and the body of a transaction may run more than once — ring the dispatch bell after it commits.
       </p>
 
       <pre><code>import std/strutils
@@ -267,6 +267,6 @@ order: 9</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=d8f3a66c"></script>
+    <script src="assets/book.js?v=63a09730"></script>
   </body>
 </html>

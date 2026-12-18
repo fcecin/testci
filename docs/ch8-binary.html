@@ -157,11 +157,11 @@ zero-copy bytes: 10</code></pre>
       <p>
         <code>putVal</code> and <code>readVal</code> work on fixed-size plain objects with no heap fields. When
         you want to store an ordinary Nim object containing strings, sequences, or nested fields under a single
-        key without opening a full <code>Collection[T]</code>, call <code>cowEncode(note)</code> (or non-raising
-        <code>cowEncodeResult(note)</code> when enforcing a byte budget) to serialize <code>note</code> into
-        portable named-field binary bytes, <code>cowInspectObject(raw)</code> to list its stored field names
-        offline without the original Nim type definition, and <code>cowDecode[HarvestNote](raw).get()</code> to
-        decode it back.
+        key without opening a full <code>Collection[T]</code>, call <code>cowEncode(note)</code> (or fallible
+        <code>cowEncodeResult(note)</code> to enforce a byte budget and return <code>Result</code> errors instead
+        of asserting on pathological inputs) to serialize <code>note</code> into portable named-field binary
+        bytes, <code>cowInspectObject(raw)</code> to list its stored field names offline without the original Nim
+        type definition, and <code>cowDecode[HarvestNote](raw).get()</code> to decode it back.
       </p>
 
       <pre><code>import cow
@@ -281,6 +281,6 @@ live keys: 1</code></pre>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=d8f3a66c"></script>
+    <script src="assets/book.js?v=63a09730"></script>
   </body>
 </html>
