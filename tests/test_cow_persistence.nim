@@ -7,6 +7,14 @@ import ../cow
 proc countSync(ctx: pointer, v: Volume, ev: VolumeFlushEvent) {.nimcall, gcsafe, raises: [].} =
   if ev.synced: inc cast[ptr int](ctx)[]
 
+proc liveFileSize(path: string): int64 =
+  ## Queries the live file size via an open handle. On Windows NTFS,
+  ## `std/os.getFileSize(path)` uses `FindFirstFileW` (parent directory index),
+  ## which can report a stale `0` for a newly created, open, un-fsynced file.
+  let f = open(path, fmRead)
+  defer: f.close()
+  f.getFileSize()
+
 suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay":
   test "directory persistence survives close/reopen, drops unflushed writes, and compacts on save()":
     let dir = getTempDir() / ("nim_cow_test_persist_" & $getCurrentProcessId())
@@ -348,7 +356,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
         check v.flush().isErr
         check v.stats().durableFrameSeq == before.durableFrameSeq
         check v.stats().pendingOps == int(action != "sync")
-        check getFileSize(wal) == before.walBytes
+        check liveFileSize(wal) == before.walBytes
         if change == "missing snapshot": check not fileExists(path)
         writeFile(path, good)
         if action == "sync":
@@ -387,7 +395,7 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       check v.stats().pendingOps == before.pendingOps
       check cowBytes(readFile(path)) == image
       if action == "first": check not fileExists(wal)
-      else: check getFileSize(wal) == before.walBytes
+      else: check liveFileSize(wal) == before.walBytes
       removeFile(path)
       if action == "sync": discard v.flush().get()
       else: discard v.save().get()
