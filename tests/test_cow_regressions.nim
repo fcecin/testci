@@ -16,7 +16,7 @@
 import std/[atomics, deques, hashes, heapqueue, locks, math, options, os, rlocks, sets, strutils, tables, times, unittest]
 import ../cow
 import ../cow/btree
-from ../cow/segments import SegHeaderSize, mixSegmentFingerprint
+from ../cow/segments import SegHeaderSize, SegIdxHeaderSize, mixSegmentFingerprint
 import ../cow/private/wal
 import ./priv_rtti_helper
 
@@ -407,7 +407,7 @@ suite "nim-cow adversarial regression suite":
     let hc = crc32(badWal.toOpenArray(0, WalHdrCrcSpan - 1))
     for i in 0 ..< 4: badWal[WalHdrCrcSpan + i] = byte((hc shr (i * 8)) and 0xFF'u32)
     for i in WalHeaderSize ..< WalHeaderSize + 4: badWal[i] = 0xFF'u8 # opCount = 0xFFFFFFFF
-    var c = crc32Update(0xFFFFFFFF'u32, badWal.toOpenArray(0, WalFrameCrcPos - 1))
+    var c = walFrameCrcSeed(badWal)
     c = crc32Update(c, badWal.toOpenArray(WalHeaderSize, WalHeaderSize + 3))
     let fc = not c
     for i in 0 ..< 4: badWal[WalFrameCrcPos + i] = byte((fc shr (i * 8)) and 0xFF'u32)
@@ -419,7 +419,7 @@ suite "nim-cow adversarial regression suite":
     let sh = encodeSnapshotHeader(0'u64, 1'u64)
     for i in 0 ..< SnapHeaderSize: badSnap[i] = sh[i]
     for i in SnapHeaderSize ..< SnapHeaderSize + 4: badSnap[i] = 0xFF'u8
-    let sc = crc32(badSnap.toOpenArray(0, badSnap.len - 5))
+    let sc = snapshotBodyCrc(badSnap)
     for i in 0 ..< 4: badSnap[badSnap.len - 4 + i] = byte((sc shr (i * 8)) and 0xFF'u32)
     let decS = decodeSnapshot(badSnap)
     check decS.isErr and decS.error.kind == cowCorrupt
@@ -795,7 +795,7 @@ suite "nim-cow adversarial regression suite":
     let segPath = dir / "seg_0000000000000001.dat"
     let origSize = getFileSize(segPath)
     var raw = readFile(segPath)
-    # Record 0 starts at SegHeaderSize (20), size = 16 + 256 = 272 -> record 1 starts at 292
+    # Record 0 starts at SegHeaderSize, size = SegRecordHeaderSize + 256 -> the length of record 1 is 4 bytes into its header
     let rec1LenOff = SegHeaderSize + SegRecordHeaderSize + 256 + 4
     raw[rec1LenOff] = char(uint8(raw[rec1LenOff]) xor 0x01'u8)
     writeFile(segPath, raw)
@@ -1125,10 +1125,12 @@ suite "nim-cow adversarial regression suite":
       check s.saveZoneMaps(@[badRangeZm]).error.kind == cowInvalidArg
       s.close()
 
-    # Flip 1 bit in the .dat header incarnation field (byte 10) -> MUST be refused by headerCrc!
+    # Flip 1 bit in the incarnation field of both .dat header slots (bytes 10
+    # and 34) -> MUST be refused by the header CRCs!
     let datP = tmpSeg / "seg_0000000000000007.dat"
     var datRaw = readFile(datP)
     datRaw[10] = char(uint8(datRaw[10]) xor 0x01'u8)
+    datRaw[34] = char(uint8(datRaw[34]) xor 0x01'u8)
     writeFile(datP, datRaw)
     check openSegmentStore(dir = tmpSeg).error.kind == cowCorrupt
 
@@ -1768,14 +1770,14 @@ proc m1ResealWalHeader(b: var seq[byte], off: int) =
 proc m1ResealWalFrame(b: var seq[byte], off: int) =
   m1ResealWalHeader(b, off)
   let payLen = int(m1U32(b, off + 28))
-  var c = crc32Update(0xFFFFFFFF'u32, b.toOpenArray(off, off + WalFrameCrcPos - 1))
+  var c = walFrameCrcSeed(b.toOpenArray(off, off + WalHeaderSize - 1))
   if payLen > 0:
     c = crc32Update(c, b.toOpenArray(off + WalHeaderSize, off + WalHeaderSize + payLen - 1))
   m1PutU32(b, off + WalFrameCrcPos, not c)
 
 proc m1ResealSnapshot(b: var seq[byte]) =
   m1PutU32(b, SnapHdrCrcSpan, crc32(b.toOpenArray(0, SnapHdrCrcSpan - 1)))
-  m1PutU32(b, b.len - 4, crc32(b.toOpenArray(0, b.len - 5)))
+  m1PutU32(b, b.len - 4, snapshotBodyCrc(b))
 
 proc m1FrameOffsets(wal: openArray[byte]): seq[int] =
   var off = 0
@@ -2083,12 +2085,17 @@ suite "Milestone 1 (0.1.0) format, wire, key, POD, and replication contracts":
     let idx = m1Bin(idxP)
     let meta = m1Bin(metaP)
     check m1U32(dat, 4) == 1'u32 and m1U32(idx, 4) == 1'u32 and m1U32(meta, 4) == 1'u32
-    check idx.len == 24 + "idx-body".len + 4
+    check SegIdxHeaderSize == 28 and idx.len == SegIdxHeaderSize + "idx-body".len + 4
     check m1U64(idx, 8) == m1U64(dat, 8)
     check m1U64(idx, 16) == uint64(dat.len)
-    # `CSEG` header: [magic][version][incarnation][tailTruncCount][headerCrc of 0..19].
+    check m1U32(idx, 24) == m1U32(dat, 16)
+    # Each of the two `CSEG` header slots holds [magic][version][incarnation]
+    # [tailTruncCount][headerCrc of slot bytes 0..19]. A new file has the
+    # same identity in both.
+    check SegHeaderSize == 48
     check m1U32(dat, 16) == 0'u32
     check m1U32(dat, 20) == crc32(dat.toOpenArray(0, 19))
+    check dat[0 ..< 24] == dat[24 ..< 48]
     block:
       let s = openSegmentStore(dir).get()
       check cowString(s.readIndex(1'u64).get()) == "idx-body"
@@ -2484,7 +2491,9 @@ suite "Milestone 2 Volume: read-only mode, hot backup, streaming install, scrub,
       check v.dir() == normalizedPath(absolutePath(dir))
       check v.readString("a").get() == "1" and v.readString("b").get() == "2" and v.readString("c").get() == "3"
       let st = v.stats()
-      check st.writtenFrameSeq == 3'u64 and st.durableFrameSeq == 3'u64 and st.liveKeys == 3
+      # A read-only open syncs nothing, so only the snapshot is durable.
+      check st.writtenFrameSeq == 3'u64 and st.durableFrameSeq == 1'u64 and st.liveKeys == 3
+      check not st.walSynced
       check st.lineageId == lin and st.pendingOps == 0
       let ha = v.lookup("a").get()
       check v.put("x", "y").error.kind == cowReadOnly
@@ -2527,7 +2536,8 @@ suite "Milestone 2 Volume: read-only mode, hot backup, streaming install, scrub,
       cur.close()
       let rep = v.verify().get()
       check rep.snapshotVerified and rep.walFramesVerified == 2 and rep.ramBlocksChecked == 3
-      let exp = v.exportFramesEx(sinceSeq = 1'u64).get()
+      check v.exportFramesEx(sinceSeq = 1'u64).get().lastSeq == 1'u64
+      let exp = v.exportFramesEx(sinceSeq = 1'u64, includeUnsynced = true).get()
       check exp.lastSeq == 3'u64
       check v.exportSnapshotEx().get().snapSeq == 1'u64
       check v.backupTo(bk).get() == 3'u64
@@ -2960,3 +2970,1009 @@ suite "Milestone 2 Volume: read-only mode, hot backup, streaming install, scrub,
     check v.isClosed()
     var nilVol: Volume
     check nilVol.isClosed() and nilVol.dir() == "" and not nilVol.isReadOnly()
+
+# --- Cold audit regressions (formats, segments, backup, locks, collections) --
+
+from ../cow/segments import SegHeaderSlotSize
+
+proc caDir(tag: string): string =
+  getTempDir() / ("cow_ca_" & tag & "_" & $getCurrentProcessId())
+
+proc caPutU32(s: var string, off: int, v: uint32) =
+  for i in 0 ..< 4:
+    s[off + i] = char((v shr (8 * i)) and 0xFF'u32)
+
+proc caPutU64(s: var string, off: int, v: uint64) =
+  for i in 0 ..< 8:
+    s[off + i] = char((v shr (8 * i)) and 0xFF'u64)
+
+proc caU32(s: string, off: int): uint32 =
+  for i in 0 ..< 4:
+    result = result or (uint32(uint8(s[off + i])) shl (8 * i))
+
+proc caU64(s: string, off: int): uint64 =
+  for i in 0 ..< 8:
+    result = result or (uint64(uint8(s[off + i])) shl (8 * i))
+
+proc caSlot(inc: uint64, count: uint32, version = 1'u32): string =
+  ## One `.dat` header slot with a correct CRC.
+  result = newString(SegHeaderSlotSize)
+  result[0 .. 3] = "CSEG"
+  caPutU32(result, 4, version)
+  caPutU64(result, 8, inc)
+  caPutU32(result, 16, count)
+  caPutU32(result, 20, crc32(result.toOpenArrayByte(0, 19)))
+
+proc caRecord(payload: string, truncGen = 0'u32): string =
+  ## One `CREC` record with correct checksums.
+  result = newString(SegRecordHeaderSize)
+  result[0 .. 3] = "CREC"
+  caPutU32(result, 4, uint32(payload.len))
+  caPutU32(result, 8, truncGen)
+  caPutU32(result, 12, crc32(result.toOpenArrayByte(0, 11)))
+  var lenBuf = newString(4)
+  caPutU32(lenBuf, 0, uint32(payload.len))
+  caPutU32(result, 16, crc32(lenBuf & payload))
+  result.add(payload)
+
+proc caOpenRamStore(): SegmentStore =
+  openSegmentStore().get()
+
+proc caCursorOf(s: SegmentStore): SegmentCursor =
+  s.openSegmentCursor(1'u64).get()
+
+proc caScan(s: SegmentStore, segId: uint64): seq[SegmentLoc] =
+  var locs: seq[SegmentLoc]
+  discard s.iterRecords(segId,
+    proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        locs.add(loc)
+      true).get()
+  locs
+
+suite "Cold audit regressions: formats, segment identity, backup targets":
+  test "#5 the outer CRC skips the header CRC, so a valid header of another frame or snapshot fails":
+    let ops = [WalOp(kind: CowOpKind.Put, key: "k", data: cowBytes("same payload"))]
+    let fa = encodeWalFrame(1'u64, ops, lineageId = 0x1111'u64).get()
+    let fb = encodeWalFrame(7'u64, ops, lineageId = 0x2222'u64).get()
+    check fa.len == fb.len and fa[WalHeaderSize .. ^1] == fb[WalHeaderSize .. ^1]
+    # A block followed by its own CRC32 always gives the same CRC32 state, so
+    # a CRC over the header CRC cannot see the header fields.
+    check crc32(fa.toOpenArray(0, WalHdrCrcSpan + 3)) == crc32(fb.toOpenArray(0, WalHdrCrcSpan + 3))
+    var swapped = fa
+    for i in 0 ..< WalFrameCrcPos:
+      swapped[i] = fb[i]
+    var h: WalHeader
+    check checkWalHeader(swapped, h) == whcValid and h.lineageId == 0x2222'u64
+    let d = decodeWalFrames(swapped)
+    check d.frames.len == 0 and d.truncatedTail
+    let rv = openVolume().get()
+    defer: rv.close()
+    check rv.applyFrames(fa).get() == 1
+    let rv2 = openVolume().get()
+    defer: rv2.close()
+    check rv2.applyFrames(swapped).error.kind == cowCorrupt
+    check rv2.stats().writtenFrameSeq == 0'u64
+    # Two snapshots with equal bodies and other lineages and sequences.
+    let blocks = [@[1'u8, 2, 3]]
+    let entries = [SnapEntry(key: "a", version: 1'u64, blockIdx: 0'u32)]
+    let sa = encodeSnapshot(5'u64, blocks, entries, lineageId = 0xAAAA'u64).get()
+    let sb = encodeSnapshot(9'u64, blocks, entries, lineageId = 0xBBBB'u64).get()
+    var sw = sa
+    for i in 0 ..< SnapHeaderSize:
+      sw[i] = sb[i]
+    var sh: SnapshotHeader
+    check checkSnapshotHeader(sw, sh).isOk and sh.lineageId == 0xBBBB'u64
+    check decodeSnapshot(sw).error.kind == cowBitRot
+    check rv2.applySnapshot(sw).error.kind == cowBitRot
+    # A reopen refuses a snapshot.cow whose header was swapped.
+    let dir = caDir("crc")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    var lin = 0'u64
+    block:
+      let v = openVolume(dir).get()
+      discard v.put("a", "1").get()
+      discard v.save().get()
+      lin = v.stats().lineageId
+      v.close()
+    let good = readFile(dir / "snapshot.cow")
+    var bad = good
+    let other = cowString(encodeSnapshotHeader(lin xor 0x77'u64, 1'u64))
+    bad[0 ..< SnapHeaderSize] = other
+    writeFile(dir / "snapshot.cow", bad)
+    check openVolume(dir).error.kind == cowBitRot
+    # The live check of verifyExternalChanges also compares the header fields.
+    writeFile(dir / "snapshot.cow", good)
+    let v = openVolume(dir, verifyExternalChanges = true).get()
+    defer: v.close()
+    writeFile(dir / "snapshot.cow", bad)
+    discard v.put("b", "2").get()
+    let fr = v.flush(sync = true)
+    check fr.isErr and fr.error.kind == cowCorrupt
+    writeFile(dir / "snapshot.cow", good)
+    # `verify` compares the snapshot header identity and the WAL sequence.
+    let dir2 = caDir("crc_wal")
+    if dirExists(dir2): removeDir(dir2)
+    defer:
+      if dirExists(dir2): removeDir(dir2)
+    let w = openVolume(dir2).get()
+    defer: w.close()
+    for i in 1 .. 3:
+      discard w.put("k", "v" & $i).get()
+      discard w.flush(sync = true).get()
+    check w.verify().get().walFramesVerified == 3
+    let walRaw = readFile(dir2 / "wal.cow")
+    let offs = m1FrameOffsets(cowBytes(walRaw))
+    let frame2 = cowBytes(walRaw[offs[1] ..< offs[2]])
+    var h2: WalHeader
+    check checkWalHeader(frame2, h2) == whcValid
+    let ops2 = [WalOp(kind: CowOpKind.Put, key: "k", data: cowBytes("v2"))]
+    let moved = encodeWalFrame(7'u64, ops2, lineageId = h2.lineageId).get()
+    check moved.len == frame2.len
+    writeFile(dir2 / "wal.cow", walRaw[0 ..< offs[1]] & cowString(moved) & walRaw[offs[2] .. ^1])
+    check w.verify().error.kind == cowCorrupt
+    writeFile(dir2 / "wal.cow", walRaw)
+    check w.verify().isOk
+
+  test "#7 a locator of a cut record is stale even if the new record has the same payload CRC32":
+    let pa = @[0x41'u8, 0x8b, 0x9e, 0xd9, 0xd3]
+    let pb = @[0x42'u8, 0x31, 0xcf, 0xd0, 0x4a]
+    var lenBuf = @[5'u8, 0, 0, 0]
+    check crc32(lenBuf & pa) == crc32(lenBuf & pb)
+    let dir = caDir("collide")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    var keep, locA: SegmentLoc
+    block:
+      let s = openSegmentStore(dir).get()
+      keep = s.append(1'u64, "keep", sync = true).get()
+      locA = s.append(1'u64, pa, sync = true).get()
+      s.close()
+    # A power loss tears record A, and the reopen cuts it.
+    let datP = dir / "seg_0000000000000001.dat"
+    var raw = readFile(datP)
+    raw.setLen(int(locA.offset) + SegRecordHeaderSize + 2)
+    writeFile(datP, raw)
+    let s = openSegmentStore(dir).get()
+    defer: s.close()
+    let locB = s.append(1'u64, pb, sync = true).get()
+    check locB.offset == locA.offset and locB.len == locA.len
+    check locB.incarnation == locA.incarnation and locB.payloadCrc == locA.payloadCrc
+    check locB.tailTruncCount == locA.tailTruncCount + 1'u32
+    let stale = s.read(locA)
+    check stale.isErr and stale.error.kind == cowStaleHandle
+    check s.readString(keep).get() == "keep"
+    check s.read(locB).get() == pb
+    # Locators from a scan carry the segment count, so they read every record.
+    for loc in caScan(s, 1'u64):
+      check s.read(loc).isOk
+
+  test "#8 iterRecords with startOffset > 0 never cuts a segment":
+    let dir = caDir("startoff")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let s = openSegmentStore(dir).get()
+    defer: s.close()
+    # The payload of the outer record holds a complete inner record and then
+    # bytes that are not a record.
+    let outer = s.append(1'u64, caRecord("inner") & "not-a-record-tail", sync = true).get()
+    let after = s.append(1'u64, "after", sync = true).get()
+    let datP = dir / "seg_0000000000000001.dat"
+    let before = readFile(datP)
+    let inside = outer.offset + uint32(SegRecordHeaderSize)
+    var seen = 0
+    let r = s.iterRecords(1'u64,
+      proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+        inc seen
+        true,
+      allowTruncateCorruptMid = true, startOffset = inside)
+    check r.isErr and r.error.kind == cowCorrupt
+    check readFile(datP) == before
+    check s.readString(after).get() == "after"
+    # A torn tail after startOffset is an error too, and only a scan from 0
+    # repairs it.
+    s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+    let torn = readFile(datP)
+    check torn.len > before.len
+    let r2 = s.iterRecords(1'u64,
+      proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true,
+      startOffset = after.offset)
+    check r2.isErr and r2.error.kind == cowCorrupt
+    check readFile(datP) == torn
+    check s.append(1'u64, "x").isErr # still poisoned
+    let full = s.iterRecords(1'u64,
+      proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true).get()
+    check full.truncatedTail and full.count == 2
+    # The repair cut the torn tail only (and wrote the next count into one
+    # header slot).
+    let repaired = readFile(datP)
+    check repaired.len == before.len and repaired[SegHeaderSize .. ^1] == before[SegHeaderSize .. ^1]
+    # A cursor never changes the disk, also from an inner offset. It reads the
+    # inner record and then stops with an error at the bytes after it.
+    let c = s.openSegmentCursor(1'u64, startOffset = inside).get()
+    check c.dataString() == "inner"
+    check not c.next() and c.status().error.kind == cowCorrupt
+    c.close()
+    check readFile(datP) == repaired
+    let c2 = s.openSegmentCursor(1'u64, startOffset = after.offset).get()
+    check c2.dataString() == "after"
+    c2.close()
+
+  test "#9 two CSEG header slots: a torn slot is recovered and repaired, disagreement and new versions are refused":
+    let dir = caDir("slots")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    var l1: SegmentLoc
+    block:
+      let s = openSegmentStore(dir).get()
+      l1 = s.append(1'u64, "one", sync = true).get()
+      discard s.append(1'u64, "two", sync = true).get()
+      s.close()
+    let datP = dir / "seg_0000000000000001.dat"
+    let good = readFile(datP)
+    check good[0 ..< SegHeaderSlotSize] == good[SegHeaderSlotSize ..< SegHeaderSize]
+    let inc = caU64(good, 8)
+    for slot in 0 .. 1:
+      var torn = good
+      torn[slot * SegHeaderSlotSize + 9] = char(uint8(torn[slot * SegHeaderSlotSize + 9]) xor 0x40'u8)
+      writeFile(datP, torn)
+      # A read-only open recovers with the other slot and changes nothing.
+      block:
+        let ro = openSegmentStore(dir, readOnly = true).get()
+        check ro.readString(l1).get() == "one"
+        check ro.verify().error.kind == cowCorrupt
+        ro.close()
+        check readFile(datP) == torn
+      # A writable open repairs the bad slot.
+      let s = openSegmentStore(dir).get()
+      check s.readString(l1).get() == "one"
+      check s.verify().isOk
+      s.close()
+      check readFile(datP) == good
+    # A torn write of the repair slot during a tail repair. The reopen
+    # repairs the slot and then the tail.
+    var interrupted = good & caRecord("cut")[0 .. 9]
+    interrupted[SegHeaderSlotSize + 3] = 'X'
+    writeFile(datP, interrupted)
+    block:
+      let s = openSegmentStore(dir).get()
+      check s.readString(l1).get() == "one"
+      s.close()
+    let repaired = readFile(datP)
+    check repaired.len == good.len
+    check caU32(repaired, 16) == 0'u32 and caU32(repaired, SegHeaderSlotSize + 16) == 1'u32
+    # Two valid slots that disagree on the incarnation are refused.
+    var other = good
+    other[SegHeaderSlotSize ..< SegHeaderSize] = caSlot(inc xor 0x55'u64, 1'u32)
+    writeFile(datP, other)
+    check openSegmentStore(dir).error.kind == cowCorrupt
+    check readFile(datP) == other
+    # A new version in either slot gives cowUnsupportedFormat, and no change.
+    for slot in 0 .. 1:
+      var newer = good
+      newer[slot * SegHeaderSlotSize ..< (slot + 1) * SegHeaderSlotSize] = caSlot(inc, 0'u32, version = 2'u32)
+      writeFile(datP, newer)
+      check openSegmentStore(dir).error.kind == cowUnsupportedFormat
+      check readFile(datP) == newer
+    # A repair at the uint32 limit takes a new incarnation with count 0 in
+    # slot 0. That slot wins over the old slot with count high(uint32).
+    var wrapped = good
+    wrapped[0 ..< SegHeaderSlotSize] = caSlot(inc xor 0x99'u64, 0'u32)
+    wrapped[SegHeaderSlotSize ..< SegHeaderSize] = caSlot(inc, high(uint32))
+    writeFile(datP, wrapped)
+    block:
+      let s = openSegmentStore(dir, readOnly = true).get()
+      let locs = caScan(s, 1'u64)
+      check locs.len == 2 and locs[0].incarnation == (inc xor 0x99'u64)
+      check s.read(l1).error.kind == cowStaleHandle
+      s.close()
+    writeFile(datP, good)
+
+  test "#27 CIDX binds the tailTruncCount of the sealed .dat":
+    let dir = caDir("cidx")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let s = openSegmentStore(dir).get()
+      discard s.append(1'u64, "a", sync = true).get()
+      s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+      s.close()
+    block:
+      let s = openSegmentStore(dir).get() # the repair makes the count 1
+      s.sealIndex(1'u64, "body").get()
+      s.close()
+    let idxP = dir / "seg_0000000000000001.idx"
+    let idx = readFile(idxP)
+    check idx.len == SegIdxHeaderSize + 4 + 4
+    check caU32(idx, 24) == 1'u32
+    var bad = idx
+    caPutU32(bad, 24, 0'u32)
+    caPutU32(bad, bad.len - 4, crc32(bad.toOpenArrayByte(0, bad.len - 5)))
+    block:
+      let s = openSegmentStore(dir).get()
+      check s.verify().isOk
+      writeFile(idxP, bad)
+      check s.verify().error.kind == cowCorrupt
+      s.close()
+    check openSegmentStore(dir).error.kind == cowCorrupt
+    writeFile(idxP, idx)
+    let s = openSegmentStore(dir).get()
+    check s.verify().isOk
+    s.close()
+
+  test "#24 a read-only store does not read the .idx of a dropped segment":
+    let dir = caDir("rodrop")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let s = openSegmentStore(dir).get()
+      for id in [1'u64, 2'u64]:
+        discard s.append(id, "rec", sync = true).get()
+        s.sealIndex(id, "index-" & $id).get()
+      s.close()
+    # A crash during dropSegment(1) leaves its `.drop` marker.
+    writeFile(dir / "seg_0000000000000001.drop", "")
+    let ro = openSegmentStore(dir, readOnly = true).get()
+    defer: ro.close()
+    check not ro.hasIndex(1'u64)
+    check ro.readIndex(1'u64).error.kind == cowNotFound
+    check ro.readIndexString(1'u64).error.kind == cowNotFound
+    check ro.preadIndexBody(1'u64, 0'i64, 3).error.kind == cowNotFound
+    check ro.readIndexString(2'u64).get() == "index-2"
+    check fileExists(dir / "seg_0000000000000001.idx")
+
+  test "#25 a read-only store with verifyExternalChanges reads the records before a torn tail":
+    let dir = caDir("rotorn")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    var l1, l2: SegmentLoc
+    block:
+      let s = openSegmentStore(dir).get()
+      l1 = s.append(1'u64, "first", sync = true).get()
+      l2 = s.append(1'u64, "second", sync = true).get()
+      s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+      s.close()
+    let before = m2Files(dir)
+    let ro = openSegmentStore(dir, readOnly = true, verifyExternalChanges = true).get()
+    defer: ro.close()
+    check ro.readString(l1).get() == "first"
+    check ro.readString(l2).get() == "second"
+    check ro.verify().isOk
+    check m2Files(dir) == before
+
+  test "#28 verify reports a tracked metadata file that is missing":
+    for location in ["disk", "ram"]:
+      let dir = caDir("meta_" & location)
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      let s = openSegmentStore(if location == "disk": dir else: "").get()
+      defer: s.close()
+      s.writeMeta("m", "body").get()
+      check s.verify().get().metasChecked == 1
+      if location == "disk":
+        removeFile(dir / "meta_m.meta")
+        check s.verify().error.kind == cowCorrupt
+      # A delete through the store is not damage.
+      discard s.deleteMeta("m").get()
+      check s.verify().isOk
+
+  test "#38 a closed SegmentCursor keeps no store alive":
+    for closeCursor in [true, false]:
+      # Helpers keep the `Result` temporaries out of this scope.
+      var s = caOpenRamStore()
+      let id = s.id()
+      discard s.append(1'u64, "x").get()
+      let c = caCursorOf(s)
+      check c.valid()
+      if closeCursor:
+        c.close()
+      s = SegmentStore()
+      # An open cursor keeps the store. A closed one does not.
+      check segmentStoreById(id).isErr == closeCursor
+      if closeCursor:
+        check not c.valid() and not c.next()
+
+  test "#10 backupTo writes no fixed temp name and refuses aliases of volume files":
+    let base = caDir("backup")
+    if dirExists(base): removeDir(base)
+    createDir(base)
+    defer:
+      if dirExists(base): removeDir(base)
+    let dir = base / "vol"
+    let other = base / "other"
+    createDir(other)
+    let v = openVolume(dir).get()
+    defer: v.close()
+    discard v.put("a", "1").get()
+    check v.flush(sync = true).get() == 1'u64
+    let walBefore = readFile(dir / "wal.cow")
+    # A name in the volume directory in another letter case.
+    check v.backupTo(dir / "WAL.COW").error.kind == cowInvalidArg
+    check v.backupTo(dir / "Snapshot.cow").error.kind == cowInvalidArg
+    # The volume directory itself.
+    check v.backupTo(dir).error.kind == cowInvalidArg
+    when defined(posix):
+      # 1. A planted `<dest>.tmp` link to `wal.cow` is never opened.
+      createSymlink(dir / "wal.cow", other / "bk.cow.tmp")
+      check v.backupTo(other / "bk.cow").get() == 1'u64
+      check readFile(dir / "wal.cow") == walBefore
+      check symlinkExists(other / "bk.cow.tmp")
+      # 2. The volume directory through a symbolic link.
+      createSymlink(dir, base / "alias")
+      check v.backupTo(base / "alias" / "wal.cow").error.kind == cowInvalidArg
+      check v.backupTo(base / "alias" / "rollback.cow").error.kind == cowInvalidArg
+      # 3. A hard link to `wal.cow` in another directory.
+      createHardlink(dir / "wal.cow", other / "hl.cow")
+      check v.backupTo(other / "hl.cow").error.kind == cowInvalidArg
+      check readFile(dir / "wal.cow") == walBefore
+    else:
+      check v.backupTo(other / "bk.cow").get() == 1'u64
+    # Only the backup and the planted files remain. No temporary file stays.
+    for kind, p in walkDir(other):
+      check not extractFilename(p).contains(".tmp.")
+    let restored = openVolume().get()
+    defer: restored.close()
+    check restored.applySnapshotFromFile(other / "bk.cow").get() == 1'u64
+    check restored.readString("a").get() == "1"
+
+  when defined(windows):
+    test "#17 Windows store paths relative to a drive root resolve to a full path":
+      let name = "nim_cow_ca_root_" & $getCurrentProcessId()
+      let v = openVolume("\\" & name).get()
+      let d = v.dir()
+      v.close()
+      check d.len > 3 and d[1] == ':' and d[2] == '\\' and d.endsWith(name)
+      removeDir(d)
+
+type
+  CaRec = object
+    name: string
+    n: int64
+
+  CaBase = object of RootObj
+    value: int64
+
+  CaFinal {.final.} = object of CaBase
+
+  CaInheritable {.inheritable.} = object
+    value: int64
+
+  CaHolder = object
+    inner: array[2, CaBase]
+
+  CaNode = ref object
+    name: string
+    score: int64
+
+proc caNameIdx(): IndexDef[CaRec] =
+  indexDef[CaRec]("name", proc(r: CaRec): seq[string] {.gcsafe, raises: [].} = @[r.name])
+
+proc caEncodeNode(n: CaNode): seq[byte] {.gcsafe, raises: [].} =
+  cowBytes(n.name & "|" & $n.score)
+
+proc caDecodeNode(d: openArray[byte]): Result[CaNode, CowError] {.gcsafe, raises: [].} =
+  let s = cowString(d)
+  let i = s.find('|')
+  if i < 0:
+    return err(cowErr(cowCodec, "bad node"))
+  try:
+    ok(CaNode(name: s[0 ..< i], score: parseBiggestInt(s[i + 1 .. ^1])))
+  except ValueError:
+    err(cowErr(cowCodec, "bad node score"))
+
+when compileOption("threads"):
+  var gCaVolMux: VolumeMux
+  var gCaSegMux: SegmentMux
+  var gCaSlot: HookId
+  var gCaArrived: Atomic[int]
+  var gCaDetached: Atomic[int]
+  var gCaRefused: Atomic[int]
+
+  proc caMeetAndDetach(isVolume: bool) {.gcsafe.} =
+    ## Two callbacks of one slot wait for each other, then both detach the slot.
+    {.cast(gcsafe).}:
+      discard gCaArrived.fetchAdd(1)
+      var spins = 0
+      while gCaArrived.load() < 2 and spins < 5000:
+        sleep(1)
+        inc spins
+      let r = if isVolume: gCaVolMux.detach(gCaSlot) else: gCaSegMux.detach(gCaSlot)
+      if r.isOk:
+        if r.value:
+          discard gCaDetached.fetchAdd(1)
+        else:
+          discard gCaRefused.fetchAdd(1)
+
+  proc caVolOnWrite(
+      ctx: pointer, v: Volume, ev: VolumeWriteEvent
+  ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+    caMeetAndDetach(true)
+    ok()
+
+  proc caSegOnAppend(
+      ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+  ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+    caMeetAndDetach(false)
+    ok()
+
+  proc caVolWriter(args: tuple[volId: uint32, key: string]) {.thread.} =
+    let v = volumeById(args.volId).get()
+    discard v.put(args.key, "x")
+
+  proc caSegWriter(args: tuple[storeId: uint32, segId: uint64]) {.thread.} =
+    let s = segmentStoreById(args.storeId).get()
+    discard s.append(args.segId, "x")
+
+  # `syncOnRotate` race checks.
+  var gCaBlockSeg1: Atomic[bool]   ## Scenario A: `onAppend` of segment 1 waits.
+  var gCaInOnAppend: Atomic[bool]
+  var gCaRelease: Atomic[bool]
+  var gCaTriggered: Atomic[bool]   ## Scenario B: the hook of segment 2 runs a write to segment 1.
+  var gCaGo: Atomic[bool]
+  var gCaT1Done: Atomic[bool]
+
+  proc caSlowOnAppend(
+      ctx: pointer, s: SegmentStore, ev: SegmentAppendEvent
+  ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+    if ev.segId == 1'u64 and gCaBlockSeg1.load():
+      gCaInOnAppend.store(true)
+      var spins = 0
+      while not gCaRelease.load() and spins < 10000:
+        sleep(1)
+        inc spins
+    ok()
+
+  proc caTriggerBeforeAppend(
+      ctx: pointer, s: SegmentStore, segId: uint64
+  ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+    if segId == 2'u64 and not gCaTriggered.exchange(true):
+      gCaGo.store(true)
+      var spins = 0
+      while not gCaT1Done.load() and spins < 10000:
+        sleep(1)
+        inc spins
+    ok()
+
+  proc caAppendSeg1(args: tuple[storeId: uint32, waitGo: bool]) {.thread.} =
+    let s = segmentStoreById(args.storeId).get()
+    if args.waitGo:
+      var spins = 0
+      while not gCaGo.load() and spins < 10000:
+        sleep(1)
+        inc spins
+    discard s.append(1'u64, "seg-1", sync = false)
+    gCaT1Done.store(true)
+
+  # A drop and recreate under a running cursor or scrub.
+  var gCaStop: Atomic[bool]
+
+  proc caRecreateLoop(args: tuple[storeId: uint32, segId: uint64, seal: bool]) {.thread.} =
+    let s = segmentStoreById(args.storeId).get()
+    var gen = 0
+    while not gCaStop.load():
+      inc gen
+      discard s.dropSegment(args.segId)
+      for i in 0 ..< 4:
+        discard s.append(args.segId, "g" & $gen & ":" & $i)
+      if args.seal:
+        discard s.sealSegment(args.segId, sync = false)
+
+suite "Cold audit regressions: hooks, locks, replication and collections":
+  test "#11 syncAll reserves each onSync call alone, so a callback can close the store":
+    var calls = 0
+    proc onSyncClose(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
+      inc cast[ptr int](ctx)[]
+      if cast[ptr int](ctx)[] == 1:
+        discard s.closeChecked()
+    for location in ["ram", "disk"]:
+      calls = 0
+      let dir = caDir("syncall_" & location)
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      let s = openSegmentStore(if location == "disk": dir else: "",
+        hooks = SegmentHooks(ctx: addr calls, onSync: onSyncClose)).get()
+      for id in 1'u64 .. 3'u64:
+        discard s.append(id, "x").get()
+      check s.syncAll().get() == 3
+      check calls == 1 and s.isClosed()
+
+  when compileOption("threads"):
+    test "#12 two callbacks of one mux slot can detach it at the same time":
+      for kind in ["volume", "segments"]:
+        gCaArrived.store(0)
+        gCaDetached.store(0)
+        gCaRefused.store(0)
+        var threads: array[2, Thread[tuple[volId: uint32, key: string]]]
+        var segThreads: array[2, Thread[tuple[storeId: uint32, segId: uint64]]]
+        if kind == "volume":
+          gCaVolMux = newVolumeMux()
+          gCaSlot = gCaVolMux.add(VolumeHooks(onWrite: caVolOnWrite)).get()
+          let v = openVolume(hooks = gCaVolMux.toHooks()).get()
+          for i in 0 .. 1:
+            createThread(threads[i], caVolWriter, (v.id(), "k" & $i))
+          joinThreads(threads)
+          v.close()
+          gCaVolMux = VolumeMux()
+        else:
+          gCaSegMux = newSegmentMux()
+          gCaSlot = gCaSegMux.add(SegmentHooks(onAppend: caSegOnAppend)).get()
+          let s = openSegmentStore(hooks = gCaSegMux.toHooks()).get()
+          for i in 0 .. 1:
+            createThread(segThreads[i], caSegWriter, (s.id(), uint64(i + 1)))
+          joinThreads(segThreads)
+          s.close()
+          gCaSegMux = SegmentMux()
+        check gCaDetached.load() == 1 and gCaRefused.load() == 1
+
+    test "#13 syncOnRotate syncs a segment that another writer made dirty, also before its onAppend ran":
+      for scenario in ["pending onAppend", "write during the hook"]:
+        let dir = caDir("rotate_" & $scenario.len)
+        if dirExists(dir): removeDir(dir)
+        defer:
+          if dirExists(dir): removeDir(dir)
+        gCaBlockSeg1.store(scenario == "pending onAppend")
+        gCaInOnAppend.store(false)
+        gCaRelease.store(false)
+        gCaTriggered.store(false)
+        gCaGo.store(false)
+        gCaT1Done.store(false)
+        let hooks =
+          if scenario == "pending onAppend":
+            chainSegmentHooks(SegmentHooks(onAppend: caSlowOnAppend), syncOnRotate(syncOnClose = false))
+          else:
+            chainSegmentHooks(syncOnRotate(syncOnClose = false), SegmentHooks(onBeforeAppend: caTriggerBeforeAppend))
+        let s = openSegmentStore(dir, hooks = hooks).get()
+        var t: Thread[tuple[storeId: uint32, waitGo: bool]]
+        createThread(t, caAppendSeg1, (s.id(), scenario != "pending onAppend"))
+        if scenario == "pending onAppend":
+          var spins = 0
+          while not gCaInOnAppend.load() and spins < 10000:
+            sleep(1)
+            inc spins
+          check gCaInOnAppend.load()
+        discard s.append(2'u64, "seg-2", sync = false).get()
+        # The record of segment 2 follows a synced segment 1.
+        check s.stats().unsyncedSegments == 1
+        gCaRelease.store(true)
+        joinThread(t)
+        s.close()
+
+  test "#14 a Collection write inside Collection.update returns cowInvalidArg instead of a deadlock":
+    let vol = openVolume().get()
+    defer: vol.close()
+    let colA = openCollection[CaRec](vol, "a", [caNameIdx()]).get()
+    let colB = openCollection[CaRec](vol, "b", [caNameIdx()]).get()
+    colA.put("x", CaRec(name: "one")).get()
+    var innerSame, innerOther, innerOpen: CowErrorKind
+    let r = colA.update("x", proc(v: var CaRec) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        innerSame = colA.put("y", CaRec(name: "y")).error.kind
+        innerOther = colB.put("z", CaRec(name: "z")).error.kind
+        innerOpen = openCollection[CaRec](vol, "c", [caNameIdx()]).error.kind
+      v.name = "two")
+    check r.isOk and r.value.name == "two"
+    check innerSame == cowInvalidArg and innerOther == cowInvalidArg and innerOpen == cowInvalidArg
+    check not colA.exists("y") and not colB.exists("z")
+    # Writes work again after `update`.
+    colB.put("z", CaRec(name: "z")).get()
+    check colA.verifyCollection().isOk and colB.verifyCollection().isOk
+
+  test "#15 a crash inside Collection.update makes its commit fail instead of damaging the index":
+    # On disk, `flushNow = true` commits through the group commit leader.
+    for location in ["ram", "disk"]:
+      let dir = caDir("replace_" & location)
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+      let onDisk = location == "disk"
+      let vol = openVolume(if onDisk: dir else: "").get()
+      defer: vol.close()
+      let col = openCollection[CaRec](vol, "c", [caNameIdx()]).get()
+      col.put("p", CaRec(name: "alpha")).get()
+      discard vol.flush().get()
+      col.put("p", CaRec(name: "beta")).get() # not flushed: a crash drops it
+      let r = col.update("p", proc(v: var CaRec) {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          discard vol.crash()
+        v.name = "gamma", flushNow = onDisk)
+      check r.isErr and r.error.kind == cowVersionMismatch
+      check col.get("p").get().name == "alpha"
+      check col.queryExact("name", "alpha").get().len == 1
+      check col.queryExact("name", "gamma").get().len == 0
+      check col.verifyCollection().isOk
+      # A retry on the new state works.
+      check col.update("p", proc(v: var CaRec) {.gcsafe, raises: [].} = v.name = "gamma",
+        flushNow = onDisk).isOk
+      check col.verifyCollection().isOk
+
+  test "#16 putVal and readVal refuse inheritable objects at any depth":
+    let v = openVolume().get()
+    defer: v.close()
+    check not compiles(v.putVal("k", CaBase(value: 1)))
+    check not compiles(v.putVal("k", [CaBase(value: 1)]))
+    check not compiles(v.putVal("k", CaFinal(value: 1)))
+    check not compiles(v.putVal("k", CaInheritable(value: 1)))
+    check not compiles(v.putVal("k", CaHolder()))
+    check not compiles(v.putVal("k", (a: 1'i64, b: CaBase(value: 1))))
+    check not compiles(readVal[CaBase](v, "k"))
+    check validatePodType[CaBase]().len > 0 and validatePodType[CaHolder]().len > 0
+    check compiles(v.putVal("k", (a: 1'i64, b: 2'u32)))
+    check validatePodType[array[2, int64]]() == ""
+
+  test "#18 a follower with an empty seq-0 snapshot keeps its lineage":
+    let leader = openVolume().get()
+    defer: leader.close()
+    for i in 1 .. 3:
+      discard leader.put("k" & $i, $i).get()
+      discard leader.flush().get()
+    let stream = leader.exportFrames().get()
+    let dir = caDir("follower")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let f = openVolume(dir).get()
+      check f.save().get() == 0'u64 # an empty snapshot of the follower history
+      let lin = f.stats().lineageId
+      check lin != leader.stats().lineageId
+      check f.applyFrames(stream).error.kind == cowSeqGap
+      check f.stats().lineageId == lin and f.stats().writtenFrameSeq == 0'u64
+      f.close()
+    let re = openVolume(dir).get()
+    check re.applyFrames(stream).error.kind == cowSeqGap
+    re.close()
+    # A follower with no snapshot takes the lineage of the stream.
+    let fresh = openVolume().get()
+    defer: fresh.close()
+    check fresh.applyFrames(stream).get() == 3
+    check fresh.stats().lineageId == leader.stats().lineageId
+
+  test "#20 #21 read-only and volatile replays do not claim unsynced frames as durable":
+    let dir = caDir("rodurable")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir).get()
+      discard v.put("a", "1").get()
+      discard v.save().get()
+      for i in 1 .. 2:
+        discard v.put("b" & $i, $i).get()
+        discard v.flush(sync = false).get()
+      v.close()
+    let ro = openVolume(dir, readOnly = true).get()
+    defer: ro.close()
+    let st = ro.stats()
+    check st.writtenFrameSeq == 3'u64 and st.durableFrameSeq == 1'u64 and not st.walSynced
+    check ro.exportFramesEx(sinceSeq = 1'u64).get().lastSeq == 1'u64
+    check ro.exportFramesEx(sinceSeq = 1'u64, includeUnsynced = true).get().lastSeq == 3'u64
+    let leader = openVolume().get()
+    defer: leader.close()
+    for i in 1 .. 3:
+      discard leader.put("k" & $i, $i).get()
+      discard leader.flush().get()
+    let f = openVolume().get()
+    defer: f.close()
+    check f.applyFrames(leader.exportFrames().get(), stopAtSeq = 1'u64).get() == 1
+    check f.applyFrames(leader.exportFrames().get(), persist = false).get() == 2
+    check f.stats().writtenFrameSeq == 3'u64 and f.stats().durableFrameSeq == 1'u64
+    check f.save().get() == 3'u64
+    check f.stats().durableFrameSeq == 3'u64
+
+  test "#22 applyFrames checks the whole stream before stopAtSeq":
+    let leader = openVolume().get()
+    defer: leader.close()
+    for i in 1 .. 3:
+      discard leader.put("k" & $i, $i).get()
+      discard leader.flush().get()
+    let raw = leader.exportFrames().get()
+    let offs = m1FrameOffsets(raw)
+    check offs.len == 3
+    let f1 = raw[offs[0] ..< offs[1]]
+    let f2 = raw[offs[1] ..< offs[2]]
+    let f3 = raw[offs[2] ..< raw.len]
+    let f = openVolume().get()
+    defer: f.close()
+    check f.applyFrames(f1 & f3, stopAtSeq = 2'u64).error.kind == cowSeqGap
+    check f.applyFrames(f1 & f3 & f2, stopAtSeq = 1'u64).error.kind == cowSeqGap
+    check f.applyFrames(f1 & f2 & f1, stopAtSeq = 1'u64).error.kind == cowSeqGap
+    check f.stats().writtenFrameSeq == 0'u64 and not f.exists("k1")
+    check f.applyFrames(f1 & f2 & f3, stopAtSeq = 2'u64).get() == 2
+    check f.exists("k2") and not f.exists("k3")
+
+  test "#30 bindSeq makes putIfEntry and VolumeTx refuse a delete and re-clone of the same block":
+    let v = openVolume().get()
+    defer: v.close()
+    discard v.put("a", "old").get()
+    let m = v.stat("a").get()
+    discard v.clone("a", "b").get()
+    discard v.del("a").get()
+    discard v.clone("b", "a").get()
+    let m2 = v.stat("a").get()
+    # Every old field matches again, only `bindSeq` differs.
+    check m2.handle.slot == m.handle.slot and m2.handle.gen == m.handle.gen
+    check m2.version == m.version and m2.bindSeq != m.bindSeq
+    check v.putIfEntry("a", m, "new").error.kind == cowVersionMismatch
+    check v.putIfEntry("missing", m, "new").error.kind == cowNotFound
+    let h = v.putIfEntry("a", m2, "new").get()
+    check v.readString(h).get() == "new"
+    check v.putIfEntry("a", m2, "again").error.kind == cowVersionMismatch
+    # `putIfHandle` compares the block only, as documented.
+    let m3 = v.stat("a").get()
+    discard v.clone("a", "c").get()
+    discard v.del("a").get()
+    discard v.clone("c", "a").get()
+    check v.putIfHandle("a", m3.handle, "block-level").isOk
+    # A transaction that read `x` conflicts with the same sequence.
+    discard v.put("x", "1").get()
+    let tx = v.beginTx().get()
+    check tx.readString("x").get() == "1"
+    tx.put("y", "2")
+    discard v.clone("x", "x2").get()
+    discard v.del("x").get()
+    discard v.clone("x2", "x").get()
+    check tx.commit().error.kind == cowVersionMismatch
+    check not v.exists("y")
+    # bindSeq never repeats, also after a crash reload.
+    let before = v.stat("x").get().bindSeq
+    discard v.flush().get()
+    discard v.crash().get()
+    check v.stat("x").get().bindSeq > before
+
+  test "#31 keyset pagination can start after the empty primary key and the empty index value":
+    let vol = openVolume().get()
+    defer: vol.close()
+    let col = openCollection[CaRec](vol, "p", [caNameIdx()]).get()
+    for pk in ["", "a", "b"]:
+      col.put(pk, CaRec(name: "t")).get()
+    let first = col.queryExact("name", "t", limit = 1).get()
+    check first.len == 1 and first[0].pk == ""
+    let rest = col.queryExact("name", "t", afterPk = "", hasAfterPk = true).get()
+    check rest.len == 2 and rest[0].pk == "a" and rest[1].pk == "b"
+    check col.queryExact("name", "t").get().len == 3
+    check col.queryExact("name", "t", reverse = true, afterPk = "", hasAfterPk = true).get().len == 0
+    let inter = col.intersect([eqTerm("name", "t")], afterPk = "", hasAfterPk = true).get()
+    check inter.items.len == 2 and inter.items[0].pk == "a"
+    check col.intersect([eqTerm("name", "t")]).get().items.len == 3
+    var seen: seq[string]
+    discard col.eachIntersect([eqTerm("name", "t")],
+      proc(pk: string, val: CaRec): bool {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          seen.add(pk)
+        true,
+      afterPk = "", hasAfterPk = true).get()
+    check seen == @["a", "b"]
+    # Index entries with the empty value.
+    let col2 = openCollection[CaRec](vol, "q", [caNameIdx()]).get()
+    for pk in ["", "z"]:
+      col2.put(pk, CaRec(name: "")).get()
+    col2.put("m", CaRec(name: "v")).get()
+    let c0 = col2.openIndexCursor("name").get()
+    check c0.indexValue() == "" and c0.pk() == ""
+    c0.close()
+    let c1 = col2.openIndexCursor("name", hasAfter = true).get()
+    check c1.indexValue() == "" and c1.pk() == "z"
+    c1.close()
+    let c2 = col2.openIndexCursor("name", afterValue = "", afterPk = "z", hasAfter = true).get()
+    check c2.indexValue() == "v" and c2.pk() == "m"
+    c2.close()
+
+  test "#32 a custom codec Collection compiles and runs for a type that the default codec does not support":
+    check not compiles(cowEncode(CaNode(name: "x")))
+    let vol = openVolume().get()
+    defer: vol.close()
+    let col = openCollection[CaNode](vol, "nodes", caEncodeNode, caDecodeNode,
+      [indexDef[CaNode]("name", proc(n: CaNode): seq[string] {.gcsafe, raises: [].} = @[n.name])]).get()
+    col.put("a", CaNode(name: "x", score: 3)).get()
+    col.putBatch(@[("b", CaNode(name: "y", score: 1))]).get()
+    check col.get("a").get().score == 3
+    check col.queryExact("name", "x").get().len == 1
+    discard col.update("a", proc(n: var CaNode) {.gcsafe, raises: [].} = n = CaNode(name: "y", score: 4)).get()
+    check col.intersect([eqTerm("name", "y")]).get().items.len == 2
+    let c = col.openIndexCursor("name").get()
+    check c.read().get().name == "y"
+    c.close()
+    check col.verifyCollection().isOk
+    discard col.delBatch(@["b"]).get()
+    check not col.exists("b")
+
+  test "#35 a snapshot length past the bytes left is cowCorrupt":
+    var raw = cowString(encodeSnapshot(1'u64, [@[1'u8, 2, 3]],
+      [SnapEntry(key: "a", version: 1'u64, blockIdx: 0'u32)], lineageId = 9'u64).get())
+    # The first block length claims more bytes than the image holds.
+    caPutU32(raw, SnapHeaderSize + 4, 0x7FFF_FFFF'u32)
+    caPutU32(raw, raw.len - 4, snapshotBodyCrc(raw.toOpenArrayByte(0, raw.len - 1)))
+    let dir = caDir("snaplen")
+    if dirExists(dir): removeDir(dir)
+    createDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    writeFile(dir / "snapshot.cow", raw)
+    check openVolume(dir).error.kind == cowCorrupt
+
+  test "#36 dropCollection and forceDelete through a dropped handle return cowSchemaMismatch":
+    let vol = openVolume().get()
+    defer: vol.close()
+    let col = openCollection[CaRec](vol, "d", [caNameIdx()]).get()
+    col.put("p", CaRec(name: "x")).get()
+    col.dropCollection().get()
+    check col.dropCollection().error.kind == cowSchemaMismatch
+    check col.forceDelete("p").error.kind == cowSchemaMismatch
+    check col.put("p", CaRec(name: "x")).error.kind == cowSchemaMismatch
+    check col.dropIndex("old").get() == 0 # an orphan cleanup tool, no catalog needed
+    let again = openCollection[CaRec](vol, "d", [caNameIdx()]).get()
+    again.put("p", CaRec(name: "x")).get()
+    check again.forceDelete("p").get()
+    again.dropCollection().get()
+
+  test "#37 writeThrough closes a read-only volume cleanly":
+    let dir = caDir("rowt")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir).get()
+      discard v.put("a", "1").get()
+      discard v.flush().get()
+      v.close()
+    let ro = openVolume(dir, readOnly = true, hooks = writeThrough()).get()
+    check ro.readString("a").get() == "1"
+    check ro.closeChecked().isOk
+
+  test "#26 #29 a RAM cursor and verify never mix two incarnations of a dropped and recreated segment":
+    let s = openSegmentStore().get()
+    defer: s.close()
+    discard s.append(7'u64, "g0:0").get()
+    let c = s.openSegmentCursor(7'u64).get()
+    s.dropSegment(7'u64).get()
+    discard s.append(7'u64, "g1:0").get()
+    check not c.next() and c.status().error.kind == cowStaleHandle
+    c.close()
+    when compileOption("threads"):
+      for location in ["ram", "disk"]:
+        let dir = caDir("recreate_" & location)
+        if dirExists(dir): removeDir(dir)
+        defer:
+          if dirExists(dir): removeDir(dir)
+        let st = openSegmentStore(if location == "disk": dir else: "").get()
+        defer: st.close()
+        for i in 0 ..< 4:
+          discard st.append(7'u64, "g0:" & $i).get()
+          discard st.append(8'u64, "g0:" & $i).get()
+        gCaStop.store(false)
+        var t1, t2: Thread[tuple[storeId: uint32, segId: uint64, seal: bool]]
+        createThread(t1, caRecreateLoop, (st.id(), 7'u64, false))
+        createThread(t2, caRecreateLoop, (st.id(), 8'u64, true))
+        var mixed = 0
+        var verifyErrs = 0
+        let deadline = epochTime() + 0.6
+        while epochTime() < deadline:
+          let cr = st.openSegmentCursor(7'u64)
+          if cr.isOk:
+            let cur = cr.value
+            var gen = ""
+            while cur.valid():
+              let g = cur.dataString().split(':')[0]
+              if gen.len == 0:
+                gen = g
+              elif g != gen:
+                inc mixed
+              if not cur.next():
+                break
+            cur.close()
+          if st.verify().isErr:
+            inc verifyErrs
+        gCaStop.store(true)
+        joinThread(t1)
+        joinThread(t2)
+        check mixed == 0 and verifyErrs == 0

@@ -9,7 +9,7 @@
 ##
 ##   [4B magic "CWAL"] [4B version=1] [4B flags=0] [8B lineageId]
 ##   [8B frameSeq] [4B payloadLen]
-##   [4B headerCrc32(bytes 0..31)] [4B frameCrc32(bytes 0..35 + payload)]
+##   [4B headerCrc32(bytes 0..31)] [4B frameCrc32(bytes 0..31 + payload)]
 ##   [payloadLen bytes]:
 ##     [4B opCount]
 ##     repeat opCount:
@@ -32,7 +32,12 @@
 ##   [4B entryCount]
 ##   repeat entryCount:
 ##     [4B keyLen] [keyLen bytes] [8B version] [4B blockIdx]
-##   [4B crc32(all preceding bytes)]
+##   [4B crc32(bytes 0..27 + bytes 32..end-5)]
+##
+## The frame CRC and the snapshot footer CRC do not cover the header CRC. The
+## CRC32 of a block followed by its own CRC32 is the same constant for each
+## block. Thus an outer CRC that covers the header CRC does not see a change
+## from one valid header to a different valid header.
 ##
 ## Format rules for all versions:
 ## * Every format version keeps the header fields up to and including the
@@ -84,6 +89,7 @@ type
     offset*: int64
     payloadLen*: uint32
     frameCrc*: uint32
+    lineageId*: uint64 ## Lineage ID in the frame header.
 
   WalHeader* = object
     ## Decoded fields of a WAL frame header.
@@ -192,6 +198,26 @@ func hasWalMagicAt(raw: openArray[byte], pos: int): bool {.inline.} =
     raw[pos] == WalMagic[0] and raw[pos + 1] == WalMagic[1] and
     raw[pos + 2] == WalMagic[2] and raw[pos + 3] == WalMagic[3]
 
+func walFrameCrcSeed*(hdr: openArray[byte]): uint32 {.inline.} =
+  ## Returns the CRC32 state after the WAL header fields (bytes
+  ## `0 ..< WalHdrCrcSpan`). The frame CRC continues from it over the payload.
+  ## It does not cover the header CRC or the frame CRC.
+  crc32Update(0xFFFFFFFF'u32, hdr.toOpenArray(0, WalHdrCrcSpan - 1))
+
+func snapCrcSeed*(hdr: openArray[byte]): uint32 {.inline.} =
+  ## Returns the CRC32 state after the snapshot header fields (bytes
+  ## `0 ..< SnapHdrCrcSpan`). The footer CRC continues from it over the bytes
+  ## from `SnapHeaderSize` to the footer. It does not cover the header CRC.
+  crc32Update(0xFFFFFFFF'u32, hdr.toOpenArray(0, SnapHdrCrcSpan - 1))
+
+func snapshotBodyCrc*(raw: openArray[byte]): uint32 =
+  ## Returns the footer CRC that a complete image `raw` must have. The caller
+  ## makes sure that `raw.len >= SnapHeaderSize + 4`.
+  var c = snapCrcSeed(raw)
+  if raw.len - 4 > SnapHeaderSize:
+    c = crc32Update(c, raw.toOpenArray(SnapHeaderSize, raw.len - 5))
+  not c
+
 proc checkWalHeader*(hdr: openArray[byte], outHdr: var WalHeader): WalHeaderCheck =
   ## Checks a WAL frame header in this order: magic, header CRC, version and
   ## flags, sequence number. The version and the flags are read only after the
@@ -231,7 +257,8 @@ proc matchesWalHeader*(header: openArray[byte], entry: WalFrameIndexEntry): bool
   ## Verify the previous frame's identity without rescanning its payload.
   var h: WalHeader
   checkWalHeader(header, h) == whcValid and h.seqNo == entry.seqNo and
-    h.payloadLen == entry.payloadLen and h.frameCrc == entry.frameCrc
+    h.lineageId == entry.lineageId and h.payloadLen == entry.payloadLen and
+    h.frameCrc == entry.frameCrc
 
 func u32Fits(v: uint32, avail: int, outLen: var int): bool {.inline.} =
   ## 32-bit-safe bounds check converting `uint32` to `int` only when `<= avail`.
@@ -292,7 +319,7 @@ proc writeWalHeader(
   storeU32(frame, WalHdrCrcSpan, crc32(frame.toOpenArray(0, WalHdrCrcSpan - 1)))
 
 proc sealWalFrameCrc(frame: var openArray[byte], totalLen: int) {.inline.} =
-  var crc = crc32Update(0xFFFFFFFF'u32, frame.toOpenArray(0, WalFrameCrcPos - 1))
+  var crc = walFrameCrcSeed(frame)
   if totalLen > WalHeaderSize:
     crc = crc32Update(crc, frame.toOpenArray(WalHeaderSize, totalLen - 1))
   storeU32(frame, WalFrameCrcPos, not crc)
@@ -492,7 +519,7 @@ proc decodeWalFrameOps*(
   if pPos == frameEnd: wocValid else: wocMalformed
 
 proc frameCrcMatches(raw: openArray[byte], pos, payloadStart, frameEnd: int, expected: uint32): bool {.inline.} =
-  var c = crc32Update(0xFFFFFFFF'u32, raw.toOpenArray(pos, pos + WalFrameCrcPos - 1))
+  var c = walFrameCrcSeed(raw.toOpenArray(pos, pos + WalHeaderSize - 1))
   if frameEnd > payloadStart:
     c = crc32Update(c, raw.toOpenArray(payloadStart, frameEnd - 1))
   (not c) == expected
@@ -561,7 +588,7 @@ proc hasValidFrameAfter(
         let payloadStart = i + WalHeaderSize
         var payLen: int
         if h.seqNo >= minNextSeq and u32Fits(h.payloadLen, raw.len - payloadStart, payLen):
-          let work = int64(WalFrameCrcPos + payLen)
+          let work = int64(WalHdrCrcSpan + payLen)
           if work > crcBudget:
             return true # Budget exhausted -> conservatively refuse silent truncation!
           crcBudget -= work
@@ -700,7 +727,7 @@ proc sliceWalFramesAfter*(
         break
       let entry = index[int(seqNo - index[0].seqNo)]
       if entry.seqNo != seqNo or entry.length != frameEnd - frameStart or
-          entry.frameCrc != h.frameCrc:
+          entry.frameCrc != h.frameCrc or entry.lineageId != h.lineageId:
         break
     if seqNo > sinceSeq:
       if seqNo > stopAtSeq:
@@ -764,8 +791,9 @@ proc encodeSnapshot*(
     entries: openArray[SnapEntry],
     lineageId = 0'u64,
 ): Result[seq[byte], CowError] =
-  ## Encodes a deduplicated point-in-time snapshot with a trailing whole-file
-  ## IEEE CRC32. Cloned keys share one physical block index on disk.
+  ## Encodes a deduplicated point-in-time snapshot with a trailing IEEE CRC32
+  ## of the header fields and the body (see `snapshotBodyCrc`). Cloned keys
+  ## share one physical block index on disk.
   if lastFrameSeq == high(uint64):
     return err(cowErr(cowInvalidArg, "snapshot sequence number out of valid range"))
   if uint64(blocks.len) > uint64(high(uint32)) or uint64(entries.len) > uint64(high(uint32)):
@@ -796,8 +824,8 @@ proc encodeSnapshot*(
     res.putRaw(e.key)
     res.putU64(e.version)
     res.putU32(e.blockIdx)
-  let c = crc32(res)
-  res.putU32(c)
+  res.putU32(0'u32)
+  storeU32(res, res.len - 4, snapshotBodyCrc(res))
   ok(res)
 
 proc storedSnapshotCrc*(raw: openArray[byte]): uint32 {.inline.} =
@@ -819,7 +847,7 @@ proc verifySnapshotCrc*(raw: openArray[byte]): Result[uint32, CowError] =
     return err(hc.error)
   if raw.len < SnapMinSize:
     return err(cowErr(cowCorrupt, "snapshot truncated"))
-  let actualCrc = crc32(raw.toOpenArray(0, raw.len - 5))
+  let actualCrc = snapshotBodyCrc(raw)
   if actualCrc != storedSnapshotCrc(raw):
     return err(cowErr(cowBitRot, "snapshot checksum mismatch"))
   ok(actualCrc)

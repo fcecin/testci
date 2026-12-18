@@ -70,7 +70,8 @@
         </li>
         <li>
           <strong>Cold archives bigger than RAM (<code>SegmentStore</code>, <code>cow/segments</code>, <code>cow/zonemap</code>):</strong>
-          append-only CRC32-framed <code>.dat</code> segments with symmetric two-tier locking, unlocked concurrent
+          append-only CRC32-framed <code>.dat</code> segments (a 48-byte two-copy <code>CSEG</code> header, 20-byte
+          <code>CREC</code> record headers, 28-byte <code>CIDX</code> sidecar headers) with symmetric two-tier locking, unlocked concurrent
           <code>pread()</code> over a bounded refcounted read-FD LRU, sealed <code>.idx</code> sidecars keeping
           startup <code>O(active segment + .idx sidecars)</code> (<code>sealIndex</code> /
           <code>sealSegment</code> / <code>readIndex</code> /
@@ -85,7 +86,7 @@
           <code>applySnapshotFromFile</code>; non-mutating <code>verify</code> scrubbers; segment tail repairs
           that keep the locators of surviving records; <code>CollectionCursor</code>,
           <code>CollectionIndexCursor</code> and <code>SegmentCursor</code>; atomic <code>update</code>,
-          <code>putIfAbsent</code>, <code>putIfVersion</code> and <code>putIfHandle</code>; zero-decode index
+          <code>putIfAbsent</code>, <code>putIfVersion</code>, <code>putIfHandle</code> and <code>putIfEntry</code>; zero-decode index
           counts; snapshot-pinned <code>*At</code> queries; and keyset pagination.
         </li>
         <li>

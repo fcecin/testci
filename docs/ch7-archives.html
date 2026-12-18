@@ -60,13 +60,17 @@
         <code>segId</code> and returns a 32-byte <code>SegmentLoc</code> bookmark. It holds the segment ID, the
         exact byte offset, the payload length, the segment incarnation, the record CRC, and the tail repair
         count of the segment. Indexing with <code>segs[loc]</code> reads that record back straight off disk
-        via <code>pread</code>. A bookmark stays valid after a crash repair while its record survives. Call <code>segs.syncSegment(segId).get()</code> to
+        via <code>pread</code>. A bookmark stays valid after a crash repair while its record survives. Each
+        20-byte record header also holds the repair count of its segment, so a bookmark of a record that a
+        repair cut never reads a later record at the same offset. Call <code>segs.syncSegment(segId).get()</code> to
         <code>fsync</code> an active segment explicitly.
       </p>
 
       <p>
         On startup, <code>openSegmentStore</code> linearly CRC-verifies
-        every <em>unsealed</em> <code>.dat</code> file to repair any torn crash tail. Always call
+        every <em>unsealed</em> <code>.dat</code> file to repair any torn crash tail. Each <code>.dat</code> file
+        starts with a 48-byte header of two copies. A repair writes its new count into one copy only, so a
+        crash during that write leaves the other copy intact. Always call
         <code>sealIndex</code> (or <code>sealSegment</code> when you have no sidecar bytes) on rotated segments so
         reopening stays <code>O(active segment + .idx sidecars)</code> instead of rescanning decades of cold
         history. Four companion operations
@@ -88,7 +92,7 @@
         <li>
           <code>segs.iterRecords(2024'u64, callback)</code> walks every checksummed record in a segment off disk,
           passing each record's <code>SegmentLoc</code> and raw bytes to your callback (return <code>false</code>
-          to stop early).
+          to stop early). A walk from a later <code>startOffset</code> never changes the file.
         </li>
         <li>
           <code>segs.dropSegment(2022'u64)</code> removes an expired segment and its sidecar index in one

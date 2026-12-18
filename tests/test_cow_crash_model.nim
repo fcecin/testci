@@ -131,7 +131,15 @@ proc applyTraceEvent(
       files[ev.relPath] = @[]
     let n = if partialWrite and ev.data.len > 1: ev.data.len div 2 else: ev.data.len
     if n > 0:
-      files[ev.relPath].add(ev.data[0 ..< n])
+      if ev.relExtra == "pwrite":
+        # A positional write (for example a `.dat` header slot) lands at its offset.
+        let off = int(ev.arg)
+        if files[ev.relPath].len < off + n:
+          files[ev.relPath].setLen(off + n)
+        for i in 0 ..< n:
+          files[ev.relPath][off + i] = ev.data[i]
+      else:
+        files[ev.relPath].add(ev.data[0 ..< n])
   of ffTruncate:
     if ev.relPath in files:
       let sz = int(max(0'i64, ev.arg))
@@ -2595,8 +2603,10 @@ suite "VOPR-discovered power-loss durability regressions":
         let loc = s.append(1'u64, "fresh-after-zero", sync = true).get()
         check s.readString(loc).get() == "fresh-after-zero"
       # Non-zero corrupted header MUST still fail loudly with cowCorrupt!
+      # Both header slots are bad, so no valid identity remains.
       var bad = readFile(dir / "seg_0000000000000001.dat")
       bad[0] = 'X'
+      bad[SegHeaderSize div 2] = 'X'
       writeFile(dir / "seg_0000000000000001.dat", bad)
       let failOpen = openSegmentStore(dir)
       check failOpen.isErr and failOpen.error.kind == cowCorrupt
@@ -3247,3 +3257,362 @@ suite "Milestone 2 syscall and crash properties: read-only opens, hot backup, st
       check re.readString("k").get() == "side-v9c"
       check re.stats().writtenFrameSeq == 9'u64
       re.close()
+
+# --- Cold audit: rollback install, forward install, durable sequence, dirs ---
+
+type AuditFault = object
+  op: FsFaultOp
+  suffix: string ## Relative path of the target. Empty matches any path.
+  used: bool
+
+var gAuditFaults: seq[AuditFault]
+var gAuditFired: int
+
+proc auditFaultHook(
+    op: FsFaultOp, path: string, extra: string, arg: int64
+): Result[void, CowError] {.gcsafe, raises: [].} =
+  ## Fails the first call of each armed `(op, suffix)` once.
+  {.cast(gcsafe).}:
+    if gTargetDir.len == 0 or not (path.len >= gTargetDir.len and path[0 ..< gTargetDir.len] == gTargetDir):
+      return ok()
+    for i in 0 ..< gAuditFaults.len:
+      if not gAuditFaults[i].used and gAuditFaults[i].op == op and
+          (gAuditFaults[i].suffix.len == 0 or relOf(gTargetDir, path) == gAuditFaults[i].suffix):
+        gAuditFaults[i].used = true
+        inc gAuditFired
+        return err(cowErr(cowIo, "injected " & $op & " failure on " & relOf(gTargetDir, path)))
+  ok()
+
+proc armAuditFaults(dir: string, faults: openArray[(FsFaultOp, string)]) =
+  gTargetDir = dir
+  gAuditFaults.setLen(0)
+  gAuditFired = 0
+  for f in faults:
+    gAuditFaults.add(AuditFault(op: f[0], suffix: f[1]))
+  setFsFaultHook(auditFaultHook)
+
+proc auditVolumeAt10(dir: string): tuple[v: Volume, snap8: seq[byte]] =
+  ## A disk volume at seq 10 (`k = v10`, keys `n1..n10`) and a seq-8 image of
+  ## the same history.
+  let v = openVolume(dir, deleteData = true).get()
+  let side = openVolume().get()
+  defer: side.close()
+  for i in 1 .. 10:
+    discard v.put("k", "v" & $i).get()
+    discard v.put("n" & $i, $i).get()
+    discard v.flush(sync = true).get()
+  discard side.applyFrames(v.exportFrames().get(), stopAtSeq = 8'u64).get()
+  discard side.save().get()
+  (v, side.exportSnapshotEx().get().bytes)
+
+proc auditSeqOf(v: Volume): int =
+  ## Returns 8 or 10 for an exact state of `auditVolumeAt10`, else -1.
+  let k = v.readString("k")
+  if k.isErr:
+    return -1
+  let s = if k.value == "v10": 10 elif k.value == "v8": 8 else: -1
+  if s < 0:
+    return -1
+  for i in 1 .. 10:
+    if v.exists("n" & $i) != (i <= s):
+      return -1
+  s
+
+proc firstTraceIdx(op: FsFaultOp, relPath: string, fromIdx = 0): int =
+  result = -1
+  for i in fromIdx ..< gTrace.len:
+    if gTrace[i].op == op and (relPath.len == 0 or gTrace[i].relPath == relPath):
+      return i
+
+suite "Cold audit: crash-safe installs, durable sequence and directory syncs":
+  test "#1 a failed rename of rollback.cow to snapshot.cow keeps rollback.cow, and a reopen installs it":
+    let baseDir = getTempDir() / ("nim_cow_audit1_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    let dir = baseDir / "v"
+    var (v, snap8) = auditVolumeAt10(dir)
+    # The install renames `rollback.cow.tmp` to `rollback.cow` first, then
+    # (after the WAL is empty) `rollback.cow` to `snapshot.cow`.
+    armAuditFaults(dir, [(ffRename, "rollback.cow")])
+    let r = v.applySnapshot(snap8, allowRollback = true)
+    let fired = gAuditFired
+    resetHooks()
+    check r.isErr and fired == 1
+    # The committed image survives the failed rename.
+    check fileExists(dir / "rollback.cow")
+    check getFileSize(dir / "wal.cow") == 0
+    # A power loss now keeps exactly these files. Reopen them elsewhere.
+    let probe = baseDir / "probe"
+    materializeDir(probe, m1DirFiles(dir))
+    block:
+      let re = openVolume(probe).get()
+      check auditSeqOf(re) == 8
+      check not fileExists(probe / "rollback.cow")
+      re.close()
+    v.close()
+    let re = openVolume(dir).get()
+    defer: re.close()
+    check auditSeqOf(re) == 8
+    check not fileExists(dir / "rollback.cow")
+
+  test "#2 a failed commit-point sync whose cleanup also fails never empties the WAL":
+    let baseDir = getTempDir() / ("nim_cow_audit2_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    for finishBySave in [true, false]:
+      let dir = baseDir / ("v_" & $finishBySave)
+      var (v, snap8) = auditVolumeAt10(dir)
+      let walBefore = readFile(dir / "wal.cow")
+      armAuditFaults(dir, [(ffFsyncDir, ""), (ffUnlink, "rollback.cow")])
+      let r = v.applySnapshot(snap8, allowRollback = true)
+      let fired = gAuditFired
+      resetHooks()
+      check r.isErr and fired == 2
+      # The name `rollback.cow` is possibly not durable, so the WAL stays.
+      check readFile(dir / "wal.cow") == walBefore
+      check fileExists(dir / "rollback.cow")
+      # RAM shows the image that a reopen installs, and WAL writes wait.
+      check auditSeqOf(v) == 8
+      check v.stats().walPoisoned
+      check v.flush(sync = true).isErr
+      # Each file state that a crash can keep reopens to seq 10 or seq 8.
+      for withRollback in [true, false]:
+        var files = m1DirFiles(dir)
+        if not withRollback:
+          files.del("rollback.cow")
+        let probe = baseDir / "probe"
+        materializeDir(probe, files)
+        let pv = openVolume(probe).get()
+        check auditSeqOf(pv) == (if withRollback: 8 else: 10)
+        pv.close()
+      if finishBySave:
+        discard v.put("after", "x").get()
+        check v.save().isOk
+        check not fileExists(dir / "rollback.cow")
+      v.close()
+      let re = openVolume(dir).get()
+      check re.readString("k").get() == "v8" and not re.exists("n9")
+      check re.exists("after") == finishBySave
+      re.close()
+
+  test "#2 a reopen syncs the directory before it empties the WAL of a pending rollback.cow":
+    let baseDir = getTempDir() / ("nim_cow_audit2b_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    let dir = baseDir / "v"
+    var (v, snap8) = auditVolumeAt10(dir)
+    armAuditFaults(dir, [(ffTruncate, "wal.cow")])
+    check v.applySnapshot(snap8, allowRollback = true).isErr
+    resetHooks()
+    check fileExists(dir / "rollback.cow")
+    v.close()
+    gTargetDir = dir
+    gTrace.setLen(0)
+    setFsTraceHook(testTraceHook)
+    let re = openVolume(dir).get()
+    setFsTraceHook(nil)
+    defer: re.close()
+    check auditSeqOf(re) == 8
+    let syncIdx = firstTraceIdx(ffFsyncDir, "")
+    let truncIdx = firstTraceIdx(ffTruncate, "wal.cow")
+    check syncIdx >= 0 and truncIdx >= 0 and syncIdx < truncIdx
+
+  test "#3 a forward applySnapshot(sync = false) syncs the directory after the snapshot rename and before the WAL shrinks":
+    let baseDir = getTempDir() / ("nim_cow_audit3_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    let dir = baseDir / "f"
+    let f = openVolume(dir, deleteData = true).get()
+    for i in 1 .. 10:
+      discard f.put("n" & $i, $i).get()
+      discard f.flush(sync = true).get()
+    # A leader of the same history at seq 12.
+    let leader = openVolume().get()
+    defer: leader.close()
+    discard leader.applyFrames(f.exportFrames().get()).get()
+    for i in 11 .. 12:
+      discard leader.put("n" & $i, $i).get()
+      discard leader.flush().get()
+    discard leader.save().get()
+    let snap12 = leader.exportSnapshotEx().get()
+    check snap12.snapSeq == 12'u64
+    let initial = m1DirFiles(dir)
+    gTargetDir = dir
+    gTrace.setLen(0)
+    setFsTraceHook(testTraceHook)
+    check f.applySnapshot(snap12.bytes, sync = false).get() == 12'u64
+    setFsTraceHook(nil)
+    f.close()
+    let renIdx = firstTraceIdx(ffRename, "snapshot.cow.tmp")
+    check renIdx >= 0 and gTrace[renIdx].relExtra == "snapshot.cow"
+    let syncIdx = firstTraceIdx(ffFsyncDir, "", renIdx + 1)
+    let truncIdx = firstTraceIdx(ffTruncate, "wal.cow", renIdx + 1)
+    check syncIdx > renIdx and truncIdx > syncIdx
+    # No crash image loses one of the ten durable frames.
+    let probe = baseDir / "probe"
+    for img in synthesizeCrashImages(gTrace, initial):
+      materializeDir(probe, img)
+      let rv = openVolume(probe)
+      check rv.isOk
+      if rv.isOk:
+        let pv = rv.value
+        for i in 1 .. 10:
+          check pv.exists("n" & $i)
+        pv.close()
+
+  test "#4 applySnapshotFromFile refuses a source footer that changes after the verification pass":
+    let baseDir = getTempDir() / ("nim_cow_audit4_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    createDir(baseDir)
+    defer:
+      setArenaAllocFaultHook(nil)
+      if dirExists(baseDir): removeDir(baseDir)
+    let src = openVolume().get()
+    defer: src.close()
+    for i in 1 .. 4:
+      discard src.put("s" & $i, "src-" & $i).get()
+      discard src.flush().get()
+    discard src.save().get()
+    let srcPath = baseDir / "image.cow"
+    check src.backupTo(srcPath).get() == 4'u64
+    let image = readFile(srcPath)
+    var mutatePath {.global.}: string
+    mutatePath = srcPath
+    proc flipFooterOnce(cap: uint64): bool {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        if mutatePath.len > 0:
+          try:
+            var data = readFile(mutatePath)
+            data[^1] = char(uint8(data[^1]) xor 0xFF'u8)
+            writeFile(mutatePath, data)
+          except CatchableError, IOError:
+            discard
+          mutatePath = ""
+      false
+    for mode in ["disk-forward", "disk-rollback", "ram"]:
+      writeFile(srcPath, image)
+      mutatePath = srcPath
+      let dir = baseDir / mode
+      let dst =
+        if mode == "ram": openVolume().get()
+        else: openVolume(dir, deleteData = true).get()
+      if mode == "disk-rollback":
+        for i in 1 .. 6:
+          discard dst.put("d" & $i, $i).get()
+          discard dst.flush(sync = true).get()
+      setArenaAllocFaultHook(flipFooterOnce)
+      let r = dst.applySnapshotFromFile(srcPath, allowRollback = mode == "disk-rollback")
+      setArenaAllocFaultHook(nil)
+      check mutatePath.len == 0
+      check r.isErr and r.error.kind == cowCorrupt
+      check not dst.exists("s1")
+      if mode == "ram":
+        dst.close()
+        continue
+      check dst.exists("d1") == (mode == "disk-rollback")
+      check not fileExists(dir / "snapshot.cow.tmp") and not fileExists(dir / "rollback.cow.tmp")
+      check not fileExists(dir / "rollback.cow")
+      dst.close()
+      # The directory reopens with its old state.
+      let re = openVolume(dir).get()
+      check not re.exists("s1") and re.exists("d1") == (mode == "disk-rollback")
+      re.close()
+    # The same file installs once it is stable again.
+    writeFile(srcPath, image)
+    let ok1 = openVolume().get()
+    defer: ok1.close()
+    check ok1.applySnapshotFromFile(srcPath).get() == 4'u64
+    check ok1.readString("s4").get() == "src-4"
+
+  test "#19 flush(sync = true) promotes durableFrameSeq only after the directory sync succeeds":
+    let dir = getTempDir() / ("nim_cow_audit19_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    let v = openVolume(dir, deleteData = true).get()
+    defer: v.close()
+    discard v.put("a", "1").get()
+    check v.flush(sync = false).get() == 1'u64
+    check v.stats().durableFrameSeq == 0'u64
+    armAuditFaults(dir, [(ffFsyncDir, "")])
+    let r = v.flush(sync = true)
+    let fired = gAuditFired
+    resetHooks()
+    check r.isErr and fired == 1
+    # `wal.cow` was synced, but its name is possibly not durable.
+    check v.stats().durableFrameSeq == 0'u64 and not v.stats().walSynced
+    check v.exportFramesEx().get().lastSeq == 0'u64
+    check v.flush(sync = true).get() == 1'u64
+    check v.stats().durableFrameSeq == 1'u64 and v.stats().walSynced
+
+  test "#33 a retry after a failed parent sync syncs the parent of an empty store directory again":
+    let base = getTempDir() / ("nim_cow_audit33_" & $getCurrentProcessId())
+    if dirExists(base): removeDir(base)
+    createDir(base)
+    defer:
+      resetHooks()
+      if dirExists(base): removeDir(base)
+    for kind in ["volume", "segments"]:
+      let target = base / kind / "a" / "store"
+      # 1. A failed sync removes the empty directories that the open made.
+      armAuditFaults(base, [(ffFsyncDir, "")])
+      let failed =
+        if kind == "volume": openVolume(target).isErr
+        else: openSegmentStore(target).isErr
+      resetHooks()
+      check failed and gAuditFired == 1
+      check not dirExists(base / kind)
+      # 2. If the directories stay (for example the removal failed), the next
+      #    open of the empty store syncs the parent again.
+      createDir(target)
+      gTargetDir = base
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      if kind == "volume":
+        openVolume(target).get().close()
+      else:
+        openSegmentStore(target).get().close()
+      setFsTraceHook(nil)
+      check firstTraceIdx(ffFsyncDir, kind / "a") >= 0
+
+  test "#34 deleteMeta(sync = true) and syncAll retry the directory sync of an earlier unlink":
+    let dir = getTempDir() / ("nim_cow_audit34_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    let s = openSegmentStore(dir, deleteData = true).get()
+    defer: s.close()
+    for useSyncAll in [false, true]:
+      s.writeMeta("m", "body").get()
+      armAuditFaults(dir, [(ffFsyncDir, "")])
+      let r = s.deleteMeta("m", sync = true)
+      let fired = gAuditFired
+      resetHooks()
+      check r.isErr and fired == 1
+      check not fileExists(dir / "meta_m.meta")
+      gTargetDir = dir
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      if useSyncAll:
+        check s.syncAll().isOk
+      else:
+        # The file is already gone, and the retry still syncs the directory.
+        check s.deleteMeta("m", sync = true).get() == false
+      setFsTraceHook(nil)
+      check firstTraceIdx(ffFsyncDir, "") >= 0
+      # Once the sync succeeded, an absent name needs no new sync.
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      check s.deleteMeta("m", sync = true).get() == false
+      setFsTraceHook(nil)
+      check firstTraceIdx(ffFsyncDir, "") < 0

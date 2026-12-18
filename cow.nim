@@ -20,11 +20,12 @@ import ./cow/[crc32, types, btree, keyenc, codec, volume, index, segments, zonem
 export crc32, keyenc, codec, zonemap, hooks, sugar
 export types except cowErrResult
 export index
-export segments except segmentDataSnapshot, segmentDataInfo, segmentNeedsSync,
+export segments except segmentDataSnapshot, segmentDataInfo, segmentNeedsSync, segmentDirtySince,
   enterExternalHookScope, leaveExternalHookScope, mixSegmentFingerprint,
   SegDataMagic, SegRecMagic, SegIdxMagic, SegMetaMagic,
-  SegFormatVersion, SegHeaderSize, SegIdxHeaderSize, SegTaggedHeaderSize
-export volume except getOrCreateNsLock, enterExternalHookScope, leaveExternalHookScope
+  SegFormatVersion, SegHeaderSize, SegHeaderSlotSize, SegIdxHeaderSize, SegTaggedHeaderSize
+export volume except getOrCreateNsLock, enterExternalHookScope, leaveExternalHookScope,
+  replaceEpoch, commitAtEpoch
 export btree except BTreeOrder, BTreeNodeObj, BTreeNode, BTreeValHook, rootNode,
   retainNode, releaseNode, releaseNodeCow, clearCow, putCow, delCow,
   ensurePathUniqueCow, initBorrowedCursor, tryGetCow,

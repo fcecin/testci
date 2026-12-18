@@ -4,7 +4,13 @@ when compileOption("threads"):
 when defined(posix):
   import std/posix
 import ../cow
-from ../cow/segments import SegHeaderSize, SegIdxHeaderSize
+from ../cow/segments import SegHeaderSize, SegHeaderSlotSize, SegIdxHeaderSize
+
+proc flipBothHeaderSlots(data: var string) =
+  ## Changes the incarnation in both `.dat` header slots, so no slot is valid.
+  for slot in 0 .. 1:
+    let pos = slot * SegHeaderSlotSize + 10
+    data[pos] = char(uint8(data[pos]) xor 1'u8)
 from ../cow/private/fsops import renameFileAtomic
 
 proc scanAll(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
@@ -98,7 +104,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
     let path = dir / "seg_0000000000000001.dat"
     let good = readFile(path)
     var damaged = good
-    damaged[10] = char(uint8(damaged[10]) xor 1'u8)
+    damaged.flipBothHeaderSlots()
     for data in [damaged, good[0 ..< SegHeaderSize - 1], ""]:
       writeFile(path, data)
       let opened = openSegmentStore(dir)
@@ -128,7 +134,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         var data = readFile(path)
         case change
         of "short": data.setLen(data.len - 1)
-        of "header": data[10] = char(uint8(data[10]) xor 1'u8)
+        of "header": data.flipBothHeaderSlots()
         of "replaced": data = readFile(dir / "seg_0000000000000002.dat")
         else: discard
         if change == "missing": removeFile(path)
@@ -175,7 +181,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         of "short": writeFile(path, good[0 ..< good.high])
         of "header":
           var damaged = good
-          damaged[10] = char(uint8(damaged[10]) xor 1'u8)
+          damaged.flipBothHeaderSlots()
           writeFile(path, damaged)
         of "replaced": writeFile(path, readFile(dir / "seg_0000000000000002.dat"))
         else: moveFile(path, dir / "saved")
@@ -213,7 +219,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
       let good = readFile(path)
       var data = good
       case change
-      of "header": data[10] = char(uint8(data[10]) xor 1'u8)
+      of "header": data.flipBothHeaderSlots()
       of "replaced": data = readFile(dir / "seg_0000000000000002.dat")
       else: moveFile(path, dir / "old")
       if change != "missing": writeFile(path, data)
@@ -246,7 +252,7 @@ suite "nim-cow SegmentStore: append-only CRC32 segments, pread, atomic idx, O(1)
         of "short": data.setLen(int(last.offset))
         of "empty": data.setLen(0)
         of "long": data.add("more")
-        of "header": data[10] = char(uint8(data[10]) xor 1'u8)
+        of "header": data.flipBothHeaderSlots()
         of "replaced": data = readFile(dir / "seg_0000000000000002.dat")
         else: moveFile(path, dir / "old")
         if change != "missing": writeFile(path, data)
@@ -655,8 +661,8 @@ proc m2Recs(s: SegmentStore, segId: uint64): seq[(SegmentLoc, string)] =
   outRecs
 
 suite "Milestone 2 SegmentStore: tail-repair locators, read-only mode, cursors, scrub, and day-1 APIs":
-  test "CSEG is 24 bytes and a repair keeps the incarnation, bumps tailTruncCount, and keeps surviving locators across 1 and 2 crashes (disk reopen)":
-    check sizeof(SegmentLoc) == 32 and SegHeaderSize == 24
+  test "CSEG has two 24-byte slots and a repair keeps the incarnation, bumps tailTruncCount in one slot, and keeps surviving locators across 1 and 2 crashes (disk reopen)":
+    check sizeof(SegmentLoc) == 32 and SegHeaderSlotSize == 24 and SegHeaderSize == 48
     let dir = m2SegDir("ttc")
     if dirExists(dir): removeDir(dir)
     defer:
@@ -670,12 +676,15 @@ suite "Milestone 2 SegmentStore: tail-repair locators, read-only mode, cursors, 
       check a.tailTruncCount == 0'u32 and b.incarnation == a.incarnation
       let raw = readFile(datP)
       check m2Le32(raw, 16) == 0'u32 and m2Le64(raw, 8) == a.incarnation
+      check raw[0 ..< SegHeaderSlotSize] == raw[SegHeaderSlotSize ..< SegHeaderSize]
       s.crash(corruptSegId = 1'u64, corruptTail = true).get()
       s.close()
     block:
       let s = openSegmentStore(dir).get()
-      check m2Le32(readFile(datP), 16) == 1'u32
-      check m2Le64(readFile(datP), 8) == a.incarnation
+      # The first repair writes slot 1 only. Slot 0 keeps the old count.
+      check m2Le32(readFile(datP), 16) == 0'u32
+      check m2Le32(readFile(datP), SegHeaderSlotSize + 16) == 1'u32
+      check m2Le64(readFile(datP), SegHeaderSlotSize + 8) == a.incarnation
       check s.readString(a).get() == "alpha" and s.readString(b).get() == "bravo"
       c = s.append(1'u64, "charlie", sync = true).get()
       check c.incarnation == a.incarnation and c.tailTruncCount == 1'u32
@@ -684,7 +693,9 @@ suite "Milestone 2 SegmentStore: tail-repair locators, read-only mode, cursors, 
     block:
       let s = openSegmentStore(dir).get()
       defer: s.close()
+      # The second repair writes slot 0 only.
       check m2Le32(readFile(datP), 16) == 2'u32
+      check m2Le32(readFile(datP), SegHeaderSlotSize + 16) == 1'u32
       check s.readString(a).get() == "alpha"
       check s.readString(b).get() == "bravo"
       check s.readString(c).get() == "charlie"

@@ -171,7 +171,12 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       let durableBytes = v.stats().walBytes
       check v.applyFrames(stream, stopAtSeq = 2, persist = false).get() == 1
       check v.readString("two").get() == "two"
-      let incomplete = v.exportFrames()
+      # Volatile replay advances `writtenFrameSeq` only. The durable export
+      # stops at the recorded frame, and the volatile frame is not in the WAL.
+      check v.stats().writtenFrameSeq == 2'u64 and v.stats().durableFrameSeq == 1'u64
+      let durableOnly = v.exportFramesEx()
+      check durableOnly.isOk and durableOnly.get().lastSeq == 1'u64
+      let incomplete = v.exportFramesEx(includeUnsynced = true)
       check incomplete.isErr and incomplete.error.kind == cowSeqGap
       case action
       of "apply":
@@ -451,7 +456,9 @@ suite "nim-cow persistence, WAL recovery, replication, and point-in-time replay"
       writeFile(wal, different)
       check v.exportFrames().isErr
       check v.exportFramesEx(1).isErr
-      check v.exportFrames(2).get() == other.exportFrames(2).get()
+      # Frame 3 has the same payload, but its header has the lineage of
+      # `other`, and the frame CRC covers the header fields.
+      check v.exportFrames(2).isErr
       check readFile(wal) == different
       writeFile(wal, good)
       check v.exportFrames().get() == cowBytes(good)

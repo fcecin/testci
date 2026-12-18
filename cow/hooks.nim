@@ -99,6 +99,7 @@ type
     refs: Atomic[int]
     attached: Atomic[bool]
     detached: Atomic[bool]
+    detaching: bool ## One `detach` call owns the removal. Guarded by the mux lock.
     closeOnce: Atomic[bool]
     activeCalls: int
     calls: Atomic[uint64]
@@ -575,6 +576,11 @@ proc muxDetachImpl[Store, H, E](
         break
     if tempSlot.isNil:
       return ok(false)
+    if tempSlot.detaching:
+      # Another `detach` call owns this slot and waits for its callbacks. If
+      # this caller is one of those callbacks, a wait here never ends.
+      return ok(false)
+    tempSlot.detaching = true
     # Mark detached and drain active callbacks BEFORE removing from raw.slots or
     # incrementing inFlightOps, preventing AB-BA deadlock if a callback calls close().
     tempSlot.detached.store(true, moRelease)
@@ -850,10 +856,12 @@ proc add*(
 
 proc detach*(m: VolumeMux, id: HookId): Result[bool, CowError] =
   ## Unplugs slot `id` from `m`. Idempotent: returns `ok(false)` if `id` is
-  ## not present or `m` is already closing/closed. If `m` is attached to a live
-  ## volume, drains concurrent callbacks on `id`, invokes `slot.onClose(v)`
-  ## outside the mux lock while keeping `close()` synchronized, and runs
-  ## `slot.onDestroy` once all in-flight callbacks finish. Safe on self-detach.
+  ## not present, if another `detach` call already removes it, or if `m` is
+  ## already closing/closed. If `m` is attached to a live volume, drains
+  ## concurrent callbacks on `id`, invokes `slot.onClose(v)` outside the mux
+  ## lock while keeping `close()` synchronized, and runs `slot.onDestroy` once
+  ## all in-flight callbacks finish. Safe on self-detach, also when two
+  ## callbacks of the same slot detach it at the same time.
   muxDetachImpl[Volume, VolumeHooks, VolumeMuxErrorProc](m.raw, id, "VolumeMux")
 
 proc setEnabled*(m: VolumeMux, id: HookId, enabled: bool): bool =
@@ -1049,9 +1057,13 @@ proc add*(
   )
 
 proc detach*(m: SegmentMux, id: HookId): Result[bool, CowError] =
-  ## Unplugs slot `id` from `m`. Idempotent; drains concurrent callbacks on `id`,
-  ## invokes `slot.onClose(s)` outside the mux lock while keeping `close()`
-  ## synchronized, and defers `slot.onDestroy` until all in-flight callbacks finish.
+  ## Unplugs slot `id` from `m`. Idempotent: returns `ok(false)` if `id` is
+  ## not present, if another `detach` call already removes it, or if `m` is
+  ## already closing/closed. Drains concurrent callbacks on `id`, invokes
+  ## `slot.onClose(s)` outside the mux lock while keeping `close()`
+  ## synchronized, and defers `slot.onDestroy` until all in-flight callbacks
+  ## finish. Safe when two callbacks of the same slot detach it at the same
+  ## time.
   muxDetachImpl[SegmentStore, SegmentHooks, SegmentMuxErrorProc](m.raw, id, "SegmentMux")
 
 proc setEnabled*(m: SegmentMux, id: HookId, enabled: bool): bool =
@@ -1127,7 +1139,8 @@ proc wtSyncWrite(
   ok()
 
 proc wtSyncClose(_: pointer, v: Volume): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
-  if v.tracksWal():
+  # A read-only volume holds no unflushed writes, and its `flush` fails.
+  if v.tracksWal() and not v.isReadOnly():
     let fr = v.flush(sync = true)
     if fr.isErr:
       return err(fr.error)
@@ -1386,6 +1399,7 @@ type
   SyncOnRotateCtx = object
     lock: Lock
     dirtySegs: CVec[uint64]
+    seenDirtyEpoch: uint64 ## Dirty epoch of the store up to which `dirtySegs` is complete.
     syncOnClose: bool
 
 proc addDirtySegLocked(c: ptr SyncOnRotateCtx, segId: uint64) {.inline, gcsafe.} =
@@ -1418,7 +1432,17 @@ proc syncOnRotateOnBeforeAppend(
   var toSync: CVec[uint64]
   defer:
     toSync.freeVec()
+  var since = 0'u64
   withLock c.lock:
+    since = c.seenDirtyEpoch
+  # `onAppend` of a concurrent writer can still be on its way, so ask the
+  # store for the segments of every dirty append after `since`.
+  let recent = s.segmentDirtySince(since)
+  withLock c.lock:
+    for id in recent.segs:
+      addDirtySegLocked(c, id)
+    if recent.epoch > c.seenDirtyEpoch:
+      c.seenDirtyEpoch = recent.epoch
     for i in 0 ..< c.dirtySegs.len:
       if c.dirtySegs[i] != segId:
         toSync.add(c.dirtySegs[i])

@@ -70,6 +70,12 @@ type
     version*: uint64
     size*: uint32
     crc*: uint32
+    bindSeq*: uint64
+      ## A number that is new for each write of the key (put, patch, clone,
+      ## link, and each load at open, `crash()` or a snapshot install). It
+      ## never repeats in one open volume, so it changes also when a delete
+      ## and a clone give the key its old block and version again. It is not
+      ## stored on disk. `putIfEntry` and `VolumeTx` compare it.
 
   CowStats* = object
     ## Deterministic accounting metrics for observability and simulation checks.
@@ -263,6 +269,28 @@ macro podFieldsError(T: typedesc): string =
     return newLit("")
   newCall(bindSym"firstPodError", arr)
 
+template derivablePodProbe(T: typedesc): bool =
+  ## `true` if a new object type can inherit from `T`, which needs a type
+  ## header in `T`. This also finds a root with the `inheritable` pragma.
+  compiles((block:
+    type CowPodProbe = object of T
+    discard))
+
+macro hasOfInherit(T: typedesc): bool =
+  ## `true` if the object type `T` inherits from another type. This also
+  ## finds a `final` type, which no type can inherit from.
+  var impl = getTypeImpl(T)
+  if impl.kind == nnkBracketExpr and impl.len >= 2:
+    impl = getTypeImpl(impl[1])
+  for _ in 0 ..< 64:
+    if impl.kind notin {nnkSym, nnkDistinctTy}:
+      break
+    let next = getTypeImpl(impl)
+    if next == impl:
+      break
+    impl = next
+  newLit(impl.kind == nnkObjectTy and impl.len >= 2 and impl[1].kind == nnkOfInherit)
+
 proc podTypeError[T](): string {.compileTime.} =
   when T is distinct:
     podTypeError[distinctBase(T)]()
@@ -278,7 +306,12 @@ proc podTypeError[T](): string {.compileTime.} =
     "`" & $T & "` is a synchronization object"
   elif T is array:
     podArrayError(T)
-  elif T is object or T is tuple:
+  elif T is object:
+    when T is RootObj or derivablePodProbe(T) or hasOfInherit(T):
+      "`" & $T & "` is an inheritable object type with a hidden type information pointer"
+    else:
+      podFieldsError(T)
+  elif T is tuple:
     podFieldsError(T)
   else:
     ""
@@ -287,8 +320,10 @@ proc validatePodType*[T](): string {.compileTime.} =
   ## Returns `""` if the bytes of `T` can be stored and loaded with `putVal` and
   ## `readVal`, or the reason why not. The check is recursive. It refuses
   ## pointers, `cstring`, procedures, `ref`, `string`, `seq`, `File`, locks,
-  ## condition variables and atomics at any depth, in addition to types where
-  ## `supportsCopyMem(T)` is `false`.
+  ## condition variables, atomics and inheritable objects (`object of
+  ## RootObj`, the `inheritable` pragma and their `final` children, which
+  ## hold a hidden pointer to type information) at any depth, in addition to
+  ## types where `supportsCopyMem(T)` is `false`.
   when not supportsCopyMem(T):
     "`" & $T & "` is not a POD type (`supportsCopyMem` is false)"
   else:

@@ -23,7 +23,7 @@ func putU64LE(b: var seq[byte], off: int, v: uint64) {.inline.} =
 const
   WalHdr = 40      # [magic][ver][flags][lineage][seq][payLen][hdrCrc][frameCrc]
   WalHdrCrcAt = 32 # header CRC covers bytes 0 ..< 32
-  WalFrameCrcAt = 36
+  WalFrameCrcAt = 36 # frame CRC covers bytes 0 ..< 32 and the payload
   SnapHdr = 32     # [magic][ver][flags][lineage][lastSeq][hdrCrc]
   SnapHdrCrcAt = 28
   SnapMin = SnapHdr + 12
@@ -46,7 +46,11 @@ proc fixSnapCrc(raw: openArray[byte]): seq[byte] =
   putU32LE(result, 4, 1'u32)
   putU32LE(result, 8, 0'u32)
   putU32LE(result, SnapHdrCrcAt, crc32(result.toOpenArray(0, SnapHdrCrcAt - 1)))
-  putU32LE(result, result.len - 4, crc32(result.toOpenArray(0, result.len - 5)))
+  # The footer CRC covers the header fields and the body, not the header CRC.
+  var c = crc32Update(0xFFFFFFFF'u32, result.toOpenArray(0, SnapHdrCrcAt - 1))
+  if result.len - 4 > SnapHdr:
+    c = crc32Update(c, result.toOpenArray(SnapHdr, result.len - 5))
+  putU32LE(result, result.len - 4, not c)
 
 proc sealFrame(b: var seq[byte], pos: int, payLen: uint32) =
   putU32LE(b, pos + 4, 1'u32)
@@ -54,7 +58,8 @@ proc sealFrame(b: var seq[byte], pos: int, payLen: uint32) =
   putU64LE(b, pos + 12, FuzzLineage)
   putU32LE(b, pos + 28, payLen)
   putU32LE(b, pos + WalHdrCrcAt, crc32(b.toOpenArray(pos, pos + WalHdrCrcAt - 1)))
-  var c = crc32Update(0xFFFFFFFF'u32, b.toOpenArray(pos, pos + WalFrameCrcAt - 1))
+  # The frame CRC covers the header fields and the payload, not the header CRC.
+  var c = crc32Update(0xFFFFFFFF'u32, b.toOpenArray(pos, pos + WalHdrCrcAt - 1))
   if payLen > 0'u32:
     c = crc32Update(c, b.toOpenArray(pos + WalHdr, pos + WalHdr + int(payLen) - 1))
   putU32LE(b, pos + WalFrameCrcAt, not c)

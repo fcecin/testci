@@ -65,10 +65,12 @@ elif defined(windows):
     FileShareRead = 0x1'u32
     FileShareWrite = 0x2'u32
     FileShareDelete = 0x4'u32
+    CreateNew = 1'u32
     CreateAlways = 2'u32
     OpenExisting = 3'u32
     OpenAlways = 4'u32
     FileAttributeNormal = 0x80'u32
+    FileFlagBackupSemantics = 0x02000000'u32
     FileAttributeDirectory = 0x10'u32
     InvalidFileAttributes = 0xFFFFFFFF'u32
     MoveFileReplaceExisting = 0x1'u32
@@ -127,6 +129,12 @@ elif defined(windows):
   proc winGetFileAttributesW(
       lpFileName: WideCString
   ): uint32 {.importc: "GetFileAttributesW", stdcall, dynlib: "kernel32".}
+  proc winGetFullPathNameW(
+      lpFileName: WideCString, nBufferLength: uint32, lpBuffer: WideCString, lpFilePart: pointer
+  ): uint32 {.importc: "GetFullPathNameW", stdcall, dynlib: "kernel32".}
+  proc winRemoveDirectoryW(
+      lpPathName: WideCString
+  ): int32 {.importc: "RemoveDirectoryW", stdcall, dynlib: "kernel32".}
   proc winSleep(dwMilliseconds: uint32) {.importc: "Sleep", stdcall, dynlib: "kernel32".}
   proc winSwitchToThread(): int32 {.importc: "SwitchToThread", stdcall, dynlib: "kernel32".}
   proc winQueryPerformanceCounter(lpPerformanceCount: ptr int64): int32 {.
@@ -163,6 +171,7 @@ type
     omAppendExisting   ## Append to an existing file, fail if missing.
     omAppendCreate     ## Create if missing, write/append (seek to end).
     omWriteTruncCreate ## Create or truncate to 0, write-only.
+    omCreateExclusive  ## Create a new file, write-only. Fail if the name exists, also as a symbolic link.
 
   OsFile* = object
     open*: bool
@@ -290,7 +299,7 @@ when defined(windows):
 proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
   ## Opens a raw OS file descriptor (`O_CLOEXEC` on POSIX, shared read/write on Windows).
   when defined(cowFaultHooks):
-    if mode in {omReadWriteCreate, omAppendCreate, omWriteTruncCreate}:
+    if mode in {omReadWriteCreate, omAppendCreate, omWriteTruncCreate, omCreateExclusive}:
       let fh = checkFsFault(ffCreate, path, arg = ord(mode).int64)
       if fh.isErr:
         return err(fh.error)
@@ -303,11 +312,12 @@ proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
       of omAppendExisting: O_RDWR or O_APPEND or cOCloexec
       of omAppendCreate: O_RDWR or O_CREAT or O_APPEND or cOCloexec
       of omWriteTruncCreate: O_WRONLY or O_CREAT or O_TRUNC or cOCloexec
+      of omCreateExclusive: O_WRONLY or O_CREAT or O_EXCL or cOCloexec
     while true:
       let fd = posix.open(path.cstring, flags, Mode(0o644))
       if fd >= 0:
         when defined(cowFaultHooks):
-          if mode in {omReadWriteCreate, omAppendCreate, omWriteTruncCreate}:
+          if mode in {omReadWriteCreate, omAppendCreate, omWriteTruncCreate, omCreateExclusive}:
             emitFsTraceEmpty(ffCreate, path, arg = ord(mode).int64)
           var outFile = OsFile(open: true, fd: fd)
           outFile.setOsFilePath(path)
@@ -323,13 +333,14 @@ proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
     let access =
       case mode
       of omRead: GenericRead
-      of omWriteTruncCreate: GenericWrite
+      of omWriteTruncCreate, omCreateExclusive: GenericWrite
       of omReadWrite, omReadWriteCreate, omAppendExisting, omAppendCreate: GenericRead or GenericWrite
     let disp =
       case mode
       of omRead, omReadWrite, omAppendExisting: OpenExisting
       of omReadWriteCreate, omAppendCreate: OpenAlways
       of omWriteTruncCreate: CreateAlways
+      of omCreateExclusive: CreateNew
     let share = FileShareRead or FileShareWrite or FileShareDelete
     var h = InvalidHandleValue
     var lastErr = 0'u32
@@ -352,7 +363,7 @@ proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
         discard winCloseHandle(h)
         return err(seek.error)
     when defined(cowFaultHooks):
-      if mode in {omReadWriteCreate, omAppendCreate, omWriteTruncCreate}:
+      if mode in {omReadWriteCreate, omAppendCreate, omWriteTruncCreate, omCreateExclusive}:
         emitFsTraceEmpty(ffCreate, path, arg = ord(mode).int64)
     ok(file)
   else:
@@ -755,21 +766,64 @@ proc fsyncDir*(dir: string): Result[void, CowError] =
       emitFsTraceEmpty(ffFsyncDir, dir)
     ok()
 
+when defined(windows):
+  proc winFullPath(path: string): Result[string, CowError] =
+    ## Resolves `path` with `GetFullPathNameW`. This also resolves a path
+    ## relative to the root of the current drive (`\db`) and a path relative
+    ## to the current directory of a drive (`D:db`), which `absolutePath`
+    ## keeps as they are.
+    let wPath = newWideCString(path)
+    var cap = 512'u32
+    for attempt in 0 ..< 4:
+      var buf = newWideCString(int(cap))
+      let n = winGetFullPathNameW(wPath, cap + 1'u32, buf, nil)
+      if n == 0'u32:
+        let e = winGetLastError()
+        return err(cowErr(winErrToKind(e), "cannot resolve `" & path & "` (winerr=" & $e & ")"))
+      if n <= cap:
+        return ok($buf)
+      cap = n
+    err(cowErr(cowIo, "cannot resolve `" & path & "`: the path keeps growing"))
+
 proc resolveStoreDir*(dir: string): Result[string, CowError] =
   ## Returns the absolute, normalized form of `dir` (`""` stays `""`). Stores
   ## use it before they create, lock, delete or remember the directory, so a
-  ## later change of the current directory cannot move them.
+  ## later change of the current directory (or, on Windows, of the current
+  ## drive) cannot move them.
   if dir.len == 0:
     return ok("")
-  try:
-    ok(normalizedPath(absolutePath(dir)))
-  except CatchableError as e:
-    err(cowErr(cowIo, "cannot resolve directory `" & dir & "`: " & e.msg))
+  when defined(windows):
+    let full = winFullPath(dir)
+    if full.isErr:
+      return err(full.error)
+    try:
+      ok(normalizedPath(full.value))
+    except CatchableError as e:
+      err(cowErr(cowIo, "cannot resolve directory `" & dir & "`: " & e.msg))
+  else:
+    try:
+      ok(normalizedPath(absolutePath(dir)))
+    except CatchableError as e:
+      err(cowErr(cowIo, "cannot resolve directory `" & dir & "`: " & e.msg))
+
+proc removeEmptyDir(dir: string): bool =
+  ## Removes `dir` only if it is empty. Never removes its contents.
+  when defined(posix):
+    posix.rmdir(dir.cstring) == 0
+  elif defined(windows):
+    winRemoveDirectoryW(newWideCString(dir)) != 0
+  else:
+    false
 
 proc createDirDurable*(dir: string): Result[void, CowError] =
   ## Creates `dir` and each missing ancestor. Then it syncs the parent of each
   ## new directory, so that the new entries survive a power loss. Returns the
   ## first `fsyncDir` error. `dir` must be absolute.
+  ##
+  ## If a sync fails, it tries to remove the empty directories that it made.
+  ## Then a retry makes them again and syncs their parents again. Callers also
+  ## sync the parent of a store directory that has no data yet (see
+  ## `openVolume` and `openSegmentStore`), because the removal can fail.
   var missing: seq[string]
   var cur = dir
   try:
@@ -789,8 +843,52 @@ proc createDirDurable*(dir: string): Result[void, CowError] =
     let parent = parentDir(missing[i])
     let dr = fsyncDir(if parent.len > 0: parent else: ".")
     if dr.isErr:
+      # `missing` starts with the deepest directory.
+      for j in 0 ..< missing.len:
+        if not removeEmptyDir(missing[j]):
+          break
       return err(cowErr(dr.error.kind, "cannot sync new directory `" & missing[i] & "`: " & $dr.error))
   ok()
+
+type FileIdentity* = object
+  ## The identity of a file or a directory, independent of its path.
+  dev*: uint64 ## Device (POSIX `st_dev`) or volume serial number (Windows).
+  ino*: uint64 ## Inode (POSIX `st_ino`) or file index (Windows).
+
+proc pathIdentity*(path: string): Result[Opt[FileIdentity], CowError] =
+  ## Returns the identity of the file or directory at `path`, after symbolic
+  ## links. Returns `Opt.none` if nothing exists at `path`. Two paths with the
+  ## same identity name the same object, for example through a symbolic link,
+  ## a hard link or a different letter case.
+  when defined(posix):
+    var st: Stat
+    if posix.stat(path.cstring, st) != 0:
+      let e = errno
+      if e == ENOENT or e == ENOTDIR:
+        return ok(Opt.none(FileIdentity))
+      return err(cowErr(errnoToKind(e), "cannot stat `" & path & "` (errno=" & $e & ")"))
+    ok(Opt.some(FileIdentity(dev: uint64(st.st_dev), ino: uint64(st.st_ino))))
+  elif defined(windows):
+    let share = FileShareRead or FileShareWrite or FileShareDelete
+    let h = winCreateFileW(
+      newWideCString(path), 0'u32, share, nil, OpenExisting, FileFlagBackupSemantics, nil
+    )
+    if h == InvalidHandleValue:
+      let e = winGetLastError()
+      if e == ErrFileNotFound or e == ErrPathNotFound:
+        return ok(Opt.none(FileIdentity))
+      return err(cowErr(winErrToKind(e), "cannot open `" & path & "` (winerr=" & $e & ")"))
+    defer: discard winCloseHandle(h)
+    var info: BY_HANDLE_FILE_INFORMATION
+    if getFileInformationByHandle(cast[int](h), addr info) == 0:
+      let e = winGetLastError()
+      return err(cowErr(winErrToKind(e), "cannot check file identity (winerr=" & $e & ")"))
+    ok(Opt.some(FileIdentity(
+      dev: uint64(info.dwVolumeSerialNumber),
+      ino: (uint64(info.nFileIndexHigh) shl 32) or uint64(info.nFileIndexLow),
+    )))
+  else:
+    err(cowErr(cowIo, "unsupported platform"))
 
 proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
   ## Acquires an exclusive non-blocking OS lock on `<dir>/.lock` (`O_CLOEXEC`
@@ -1049,14 +1147,19 @@ proc unlinkFileSafe*(path: string, syncDir = false): Result[void, CowError] =
     except CatchableError as e:
       err(cowErr(cowIo, "cannot remove `" & path & "`: " & e.msg))
 
-proc renameFileAtomic*(tmpPath, finalPath: string): Result[void, CowError] =
+proc renameFileAtomic*(
+    tmpPath, finalPath: string, unlinkSrcOnErr = true
+): Result[void, CowError] =
   ## Atomically replaces `finalPath` with `tmpPath` without syncing the parent
   ## directory yet (callers may advance durable RAM metadata on success before
-  ## invoking `fsyncDir`). Unlinks `tmpPath` on failure.
+  ## invoking `fsyncDir`). On failure, it unlinks `tmpPath` only if
+  ## `unlinkSrcOnErr` is `true`. Use `unlinkSrcOnErr = false` when `tmpPath`
+  ## holds committed data that recovery still needs.
   when defined(cowFaultHooks):
     let fh = checkFsFault(ffRename, tmpPath, extra = finalPath)
     if fh.isErr:
-      discard unlinkFileSafe(tmpPath, syncDir = false)
+      if unlinkSrcOnErr:
+        discard unlinkFileSafe(tmpPath, syncDir = false)
       return fh
   when defined(windows):
     let wTmp = newWideCString(tmpPath)
@@ -1072,7 +1175,8 @@ proc renameFileAtomic*(tmpPath, finalPath: string): Result[void, CowError] =
         break
       winSleep(uint32(5 * (attempt + 1)))
     if not okMove:
-      discard unlinkFileSafe(tmpPath, syncDir = false)
+      if unlinkSrcOnErr:
+        discard unlinkFileSafe(tmpPath, syncDir = false)
       return err(
         cowErr(
           winErrToKind(lastErr),
@@ -1085,7 +1189,8 @@ proc renameFileAtomic*(tmpPath, finalPath: string): Result[void, CowError] =
   else:
     if cRename(tmpPath.cstring, finalPath.cstring) != 0:
       let e = errno
-      discard unlinkFileSafe(tmpPath, syncDir = false)
+      if unlinkSrcOnErr:
+        discard unlinkFileSafe(tmpPath, syncDir = false)
       return err(
         cowErr(
           errnoToKind(e),

@@ -39,6 +39,14 @@ const
 type
   EncodeProc*[T] = proc(val: T): seq[byte] {.gcsafe, raises: [].}
   DecodeProc*[T] = proc(data: openArray[byte]): Result[T, CowError] {.gcsafe, raises: [].}
+  RecordEncodeProc[T] = proc(col: Collection[T], val: T): Result[seq[byte], CowError] {.nimcall, gcsafe, raises: [].}
+    ## The record encoder of a collection. Only the `openCollection` overload
+    ## with the default codec sets one that calls `cowEncode[T]`, so a custom
+    ## codec type never needs the default codec. A plain `nimcall` proc has no
+    ## closure environment, so a handle on a worker thread starts no cycle
+    ## collector state.
+  RecordDecodeProc[T] = proc(col: Collection[T], data: openArray[byte]): Result[T, CowError] {.nimcall, gcsafe, raises: [].}
+    ## The record decoder of a collection (see `RecordEncodeProc`).
   IndexExtractProc*[T] = proc(val: T): seq[string] {.gcsafe, raises: [].}
   RecordFilterProc*[T] = proc(pk: string, val: T): bool {.gcsafe, raises: [].}
   RecordVisitProc*[T] = proc(pk: string, val: T): bool {.gcsafe, raises: [].}
@@ -77,12 +85,14 @@ type
     dataPrefix: string
     idxBasePrefix: string
     catalogKey: string
-    useDefaultCodec: bool
-    maxRecordBytes: int
-    encode: EncodeProc[T]
-    decode: DecodeProc[T]
+    encodeRec: RecordEncodeProc[T]
+    decodeRec: RecordDecodeProc[T]
+    userEncode: EncodeProc[T] ## Custom codec only.
+    userDecode: DecodeProc[T] ## Custom codec only.
+    maxRecordBytes: int       ## Default codec only.
     indexes: seq[IndexDef[T]]
     writeLock: ptr Lock ## Owned by `VolumeState.nsLocks` (shared across handles & threads!).
+    lockEpoch: uint64 ## `replaceEpoch` of the volume when this handle took `writeLock`.
     readOnly: bool ## Opened read-only (or on a read-only `Volume`): every write returns `cowReadOnly`.
     catCacheValid: bool
     catCacheVer: uint64
@@ -290,6 +300,42 @@ proc collectIndexKeys[T](
 proc idxErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
   cowErrResult[T](e)
 
+var gColWriteDepth {.threadvar.}: int
+  ## Collection write locks that this thread holds.
+
+func nestedColWriteErr(): CowError =
+  cowErr(
+    cowInvalidArg,
+    "cannot perform nested Collection writes inside Collection.update (or inside any hook of a Collection write)",
+  )
+
+template withColWriteLock(col: untyped, body: untyped) =
+  ## Holds the namespace write lock of `col` for `body`, and records the
+  ## `replaceEpoch` of the volume for `commitLocked`. A thread that already
+  ## holds a Collection write lock (in the `modifier` of `update`, or in a
+  ## volume hook of a Collection write) gets `cowInvalidArg` at once. A wait
+  ## there deadlocks on the same namespace, and can deadlock (AB-BA) with
+  ## another thread on two namespaces.
+  if gColWriteDepth > 0:
+    return typeof(result).err(nestedColWriteErr())
+  locks.acquire(col.writeLock[])
+  inc gColWriteDepth
+  try:
+    col.lockEpoch = col.vol.replaceEpoch()
+    body
+  finally:
+    dec gColWriteDepth
+    locks.release(col.writeLock[])
+
+proc commitLocked[T](
+    col: Collection[T], batch: WriteBatch, flushNow = false, sync = true
+): Result[void, CowError] {.inline.} =
+  ## Commits `batch` only if no `crash` or snapshot install replaced the volume
+  ## state after this handle took `writeLock` (else `cowVersionMismatch`).
+  ## Every batch of a Collection write comes from values read under the lock,
+  ## so a batch for a replaced state would damage the secondary indexes.
+  col.vol.commitAtEpoch(batch, col.lockEpoch, flushNow = flushNow, sync = sync)
+
 func colReadOnlyErr(ns: string): CowError {.inline.} =
   cowErr(cowReadOnly, "collection `" & ns & "` is open read-only")
 
@@ -298,16 +344,22 @@ template rejectReadOnly(col: untyped) =
     return err(colReadOnlyErr(col.namespace))
 
 proc encodeRecord[T](col: Collection[T], val: T): Result[seq[byte], CowError] {.inline.} =
-  if col.useDefaultCodec:
-    cowEncodeResult(val, maxBytes = col.maxRecordBytes)
-  else:
-    ok(col.encode(val))
+  col.encodeRec(col, val)
 
 proc decodeRecord[T](col: Collection[T], raw: openArray[byte]): Result[T, CowError] {.inline.} =
-  if col.useDefaultCodec:
-    cowDecode[T](raw, maxBytes = col.maxRecordBytes)
-  else:
-    col.decode(raw)
+  col.decodeRec(col, raw)
+
+proc customEncodeRec[T](col: Collection[T], val: T): Result[seq[byte], CowError] {.nimcall, gcsafe, raises: [].} =
+  ok(col.userEncode(val))
+
+proc customDecodeRec[T](col: Collection[T], data: openArray[byte]): Result[T, CowError] {.nimcall, gcsafe, raises: [].} =
+  col.userDecode(data)
+
+proc defaultEncodeRec[T](col: Collection[T], val: T): Result[seq[byte], CowError] {.nimcall, gcsafe, raises: [].} =
+  cowEncodeResult(val, maxBytes = col.maxRecordBytes)
+
+proc defaultDecodeRec[T](col: Collection[T], data: openArray[byte]): Result[T, CowError] {.nimcall, gcsafe, raises: [].} =
+  cowDecode[T](data, maxBytes = col.maxRecordBytes)
 
 proc decodeFromHandle[T](col: Collection[T], h: BlockRef): Result[T, CowError] =
   let rawRes = col.vol.readBytes(h)
@@ -379,9 +431,9 @@ proc deletePrefixesBestEffortLocked[T](
     if p.len > 0 and p notin active:
       batch.delPrefix(p)
   if batch.ops.len > 0:
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr and flushNow:
-      discard col.vol.commit(batch, flushNow = false, sync = false)
+      discard col.commitLocked(batch, flushNow = false, sync = false)
 
 proc buildShadowIndexLocked[T](
     col: Collection[T],
@@ -404,7 +456,7 @@ proc buildShadowIndexLocked[T](
   # (never touches any active generation prefix!).
   var scrubBatch: WriteBatch
   scrubBatch.delPrefix(shadowPref)
-  let sr0 = col.vol.commit(scrubBatch, flushNow = false, sync = sync)
+  let sr0 = col.commitLocked(scrubBatch, flushNow = false, sync = sync)
   if sr0.isErr:
     return err(sr0.error)
 
@@ -443,7 +495,7 @@ proc buildShadowIndexLocked[T](
         inc countWritten
     inc pendingRecs
     if pendingRecs >= RebuildBatchSize:
-      let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+      let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
       if cr.isErr:
         cur.close()
         curClosed = true
@@ -454,7 +506,7 @@ proc buildShadowIndexLocked[T](
     discard cur.next()
 
   if batch.ops.len > 0:
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
       cur.close()
       curClosed = true
@@ -503,7 +555,7 @@ proc shadowBuildAndSwapIndexLocked[T](
   swapBatch.put(col.catalogKey, cowEncode(nextCat))
   if hasOld and oldGen != newGen:
     swapBatch.delPrefix(indexGenPrefix(col.idxBasePrefix, def.name, oldGen))
-  let finRes = col.vol.commit(swapBatch, flushNow = flushNow, sync = sync)
+  let finRes = col.commitLocked(swapBatch, flushNow = flushNow, sync = sync)
   if finRes.isErr:
     col.deletePrefixesBestEffortLocked(
       [indexGenPrefix(col.idxBasePrefix, def.name, newGen)],
@@ -576,30 +628,31 @@ proc cleanupOrphanGenerationsLocked[T](
     batch.delPrefix(p)
   for k in orphanKeys:
     batch.del(k)
-  let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+  let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
   if cr.isErr:
     if flushNow:
-      discard col.vol.commit(batch, flushNow = false, sync = false)
+      discard col.commitLocked(batch, flushNow = false, sync = false)
     return err(cr.error)
   ok(removed)
 
 proc openCollectionInternal[T](
     vol: Volume,
     namespace: string,
-    useDefaultCodec: bool,
+    encodeRec: RecordEncodeProc[T],
+    decodeRec: RecordDecodeProc[T],
+    userEncode: EncodeProc[T],
+    userDecode: DecodeProc[T],
     maxRecordBytes: int,
-    encode: EncodeProc[T],
-    decode: DecodeProc[T],
     indexes: openArray[IndexDef[T]],
     autoSyncIndexes: bool,
     readOnly: bool,
 ): Result[Collection[T], CowError] =
+  ## Shared open path. It uses only `encodeRec` and `decodeRec` for records,
+  ## so it never instantiates the default codec for `T`.
   if vol.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if namespace.len == 0:
     return err(cowErr(cowInvalidArg, "collection namespace must not be empty"))
-  if not useDefaultCodec and (encode.isNil or decode.isNil):
-    return err(cowErr(cowInvalidArg, "collection requires non-nil encode and decode procs"))
 
   var seen = sets.initHashSet[string]()
   let nsEnc = encodeString(namespace)
@@ -630,10 +683,11 @@ proc openCollectionInternal[T](
     dataPrefix: dataPrefix,
     idxBasePrefix: idxBase,
     catalogKey: catalogKey,
-    useDefaultCodec: useDefaultCodec,
+    encodeRec: encodeRec,
+    decodeRec: decodeRec,
+    userEncode: userEncode,
+    userDecode: userDecode,
     maxRecordBytes: max(0, maxRecordBytes),
-    encode: encode,
-    decode: decode,
     indexes: defs,
     writeLock: lkRes.value,
     readOnly: readOnly or vol.isReadOnly(),
@@ -677,7 +731,7 @@ proc openCollectionInternal[T](
       )
     return ok(col)
 
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let rawCatRes = vol.readKeyBytes(catalogKey)
     if rawCatRes.isErr:
       if rawCatRes.error.kind != cowNotFound:
@@ -789,7 +843,7 @@ proc openCollectionInternal[T](
             swapBatch.delPrefix(idxBase & encodeString(e.name))
         for p in oldPrefixesToDrop:
           swapBatch.delPrefix(p)
-        let dr = vol.commit(swapBatch, flushNow = false, sync = true)
+        let dr = col.commitLocked(swapBatch, flushNow = false, sync = true)
         if dr.isErr:
           col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = false, sync = false)
           return err(dr.error)
@@ -829,13 +883,20 @@ proc openCollection*[T](
   ##   gives `cowSchemaMismatch` (`cowReadOnly` with `autoSyncIndexes = true`).
   ##   Every write of the handle returns `cowReadOnly`. Use it for a standby
   ##   follower that receives `applyFrames`.
+  ##
+  ## This overload never instantiates `cowEncode[T]` or `cowDecode[T]`, so
+  ## `T` can be a type that the default codec does not support (for example a
+  ## `ref object`).
+  if encode.isNil or decode.isNil:
+    return err(cowErr(cowInvalidArg, "collection requires non-nil encode and decode procs"))
   openCollectionInternal[T](
     vol,
     namespace,
-    useDefaultCodec = false,
-    maxRecordBytes = DefaultMaxCodecBytes,
-    encode = encode,
-    decode = decode,
+    encodeRec = customEncodeRec[T],
+    decodeRec = customDecodeRec[T],
+    userEncode = encode,
+    userDecode = decode,
+    maxRecordBytes = 0,
     indexes = indexes,
     autoSyncIndexes = autoSyncIndexes,
     readOnly = readOnly,
@@ -857,10 +918,11 @@ proc openCollection*[T](
   openCollectionInternal[T](
     vol,
     namespace,
-    useDefaultCodec = true,
+    encodeRec = defaultEncodeRec[T],
+    decodeRec = defaultDecodeRec[T],
+    userEncode = nil,
+    userDecode = nil,
     maxRecordBytes = maxRecordBytes,
-    encode = nil,
-    decode = nil,
     indexes = indexes,
     autoSyncIndexes = autoSyncIndexes,
     readOnly = readOnly,
@@ -1174,7 +1236,7 @@ proc put*[T](
   let encoded = encRes.value
   let pKey = col.primaryKey(pk)
 
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -1205,7 +1267,7 @@ proc put*[T](
     for k in sets.items(newIdxKeys):
       if not sets.contains(oldIdxKeys, k):
         batch.put(k, newSeq[byte]())
-    return col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    return col.commitLocked(batch, flushNow = flushNow, sync = sync)
 
 proc putBatch*[T](
     col: Collection[T],
@@ -1225,13 +1287,13 @@ proc putBatch*[T](
     return err(cowErr(cowInvalidArg, "collection is nil"))
   rejectReadOnly(col)
   if items.len == 0:
-    withLock col.writeLock[]:
+    withColWriteLock(col):
       let prefRes = col.resolveActivePrefixesLocked()
       if prefRes.isErr:
         return err(prefRes.error)
       if flushNow:
         var empty: WriteBatch
-        return col.vol.commit(empty, flushNow = true, sync = sync)
+        return col.commitLocked(empty, flushNow = true, sync = sync)
     return ok()
 
   var pkOrder = newSeqOfCap[string](items.len)
@@ -1245,7 +1307,7 @@ proc putBatch*[T](
       pkOrder.add(pk)
     staged[pk] = (i, encRes.value)
 
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -1280,7 +1342,7 @@ proc putBatch*[T](
         if not sets.contains(oldIdxKeys, k):
           batch.put(k, newSeq[byte]())
 
-    return col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    return col.commitLocked(batch, flushNow = flushNow, sync = sync)
 
 proc del*[T](
     col: Collection[T],
@@ -1293,7 +1355,7 @@ proc del*[T](
     return err(cowErr(cowInvalidArg, "collection is nil"))
   rejectReadOnly(col)
   let pKey = col.primaryKey(pk)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -1304,7 +1366,7 @@ proc del*[T](
       if existing.error.kind == cowNotFound:
         if flushNow:
           var emptyBatch: WriteBatch
-          let cr = col.vol.commit(emptyBatch, flushNow = true, sync = sync)
+          let cr = col.commitLocked(emptyBatch, flushNow = true, sync = sync)
           if cr.isErr:
             return err(cr.error)
         return ok(false)
@@ -1323,7 +1385,7 @@ proc del*[T](
     batch.del(pKey)
     for k in sets.items(oldIdxKeys):
       batch.del(k)
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
       return err(cr.error)
     return ok(true)
@@ -1347,7 +1409,7 @@ proc delBatch*[T](
       sets.incl(seen, pk)
       uniquePks.add(pk)
 
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -1379,7 +1441,7 @@ proc delBatch*[T](
 
     if deleted == 0 and not flushNow:
       return ok(0)
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
       return err(cr.error)
     return ok(deleted)
@@ -1392,12 +1454,18 @@ proc forceDelete*[T](
 ): Result[bool, CowError] =
   ## Force-deletes `pk` AND removes every secondary index entry pointing to `pk`
   ## across all declared indexes (and any active generation) — works even when
-  ## the stored primary record is undecodable (e.g. after an incompatible schema change).
+  ## the stored primary record is undecodable (e.g. after an incompatible
+  ## change of the record codec). Like every write, it needs a live catalog
+  ## that matches the declared indexes of `col` (else `cowSchemaMismatch`, for
+  ## example through a handle after `dropCollection`).
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   rejectReadOnly(col)
   let pKey = col.primaryKey(pk)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
     let hadPrimary = col.vol.exists(pKey)
     var batch: WriteBatch
     if hadPrimary:
@@ -1422,7 +1490,7 @@ proc forceDelete*[T](
       discard cur.next()
     if batch.ops.len == 0 and not flushNow:
       return ok(false)
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
       return err(cr.error)
     return ok(hadPrimary)
@@ -1435,7 +1503,10 @@ proc dropIndex*[T](
 ): Result[int, CowError] =
   ## Deletes all stored index entries (across all generations) for an undeclared /
   ## orphaned index name under this collection's namespace, returning how many
-  ## entries were removed.
+  ## entries were removed. It is an explicit cleanup tool for orphan index
+  ## prefixes. It needs no live catalog (a namespace without a catalog can
+  ## still hold old index entries), but it refuses a name that `col` declares
+  ## or that the live catalog lists.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   rejectReadOnly(col)
@@ -1451,7 +1522,7 @@ proc dropIndex*[T](
   if flushNow and not col.vol.tracksWal():
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
   let pref = col.idxBasePrefix & encodeString(idxName)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let catRes = col.readLiveCatalog()
     if catRes.isOk:
       if findCatEntry(catRes.value, idxName) >= 0:
@@ -1469,7 +1540,7 @@ proc dropIndex*[T](
     var batch: WriteBatch
     if cntRes.value > 0:
       batch.delPrefix(pref)
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
       return err(cr.error)
     return ok(cntRes.value)
@@ -1491,7 +1562,7 @@ proc rebuildIndex*[T](
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
     return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -1514,7 +1585,7 @@ proc rebuildAllIndexes*[T](
   if flushNow and not col.vol.tracksWal():
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
   var total = 0
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -1544,7 +1615,7 @@ proc rebuildAllIndexes*[T](
     swapBatch.put(col.catalogKey, cowEncode(nextCat))
     for p in oldPrefs:
       swapBatch.delPrefix(p)
-    let sr = col.vol.commit(swapBatch, flushNow = flushNow, sync = sync)
+    let sr = col.commitLocked(swapBatch, flushNow = flushNow, sync = sync)
     if sr.isErr:
       col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = flushNow, sync = sync)
       return err(sr.error)
@@ -1817,6 +1888,7 @@ proc queryExactImpl[T](
     limit: int,
     reverse: bool,
     afterPk: string,
+    hasAfterPk: bool,
 ): Result[seq[tuple[pk: string, val: T]], CowError] =
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
@@ -1836,7 +1908,7 @@ proc queryExactImpl[T](
   let cur = cRes.value
   defer:
     cur.close()
-  if afterPk.len > 0:
+  if hasAfterPk or afterPk.len > 0:
     cur.seekPastAfterPk(exactPrefix, afterPk)
 
   var outItems: seq[tuple[pk: string, val: T]]
@@ -1860,14 +1932,17 @@ proc queryExact*[T](
     limit = 0,
     reverse = false,
     afterPk = "",
+    hasAfterPk = false,
 ): Result[seq[tuple[pk: string, val: T]], CowError] =
   ## Queries all records where index `idxName == val`, sorted by `pk`.
   ## `afterPk` (keyset pagination) starts strictly after that primary key in
-  ## the query direction, with one `O(log N)` seek.
+  ## the query direction, with one `O(log N)` seek. An empty `afterPk` means
+  ## "no start key" unless `hasAfterPk = true`, which starts after the empty
+  ## primary key `""` (to page past a record with `pk == ""`).
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   withQuerySnapshot(col, snap):
-    return col.queryExactImpl(snap, idxName, val, filter, limit, reverse, afterPk)
+    return col.queryExactImpl(snap, idxName, val, filter, limit, reverse, afterPk, hasAfterPk)
 
 proc queryExactAt*[T](
     col: Collection[T],
@@ -1878,10 +1953,12 @@ proc queryExactAt*[T](
     limit = 0,
     reverse = false,
     afterPk = "",
+    hasAfterPk = false,
 ): Result[seq[tuple[pk: string, val: T]], CowError] =
   ## Queries all records where index `idxName == val` inside frozen MVCC
-  ## snapshot `snap`, with the same `afterPk` pagination as `queryExact`.
-  col.queryExactImpl(snap, idxName, val, filter, limit, reverse, afterPk)
+  ## snapshot `snap`, with the same `afterPk` / `hasAfterPk` pagination as
+  ## `queryExact`.
+  col.queryExactImpl(snap, idxName, val, filter, limit, reverse, afterPk, hasAfterPk)
 
 # --- ZigZag / Leapfrog Multi-Index Cursor Intersection -----------------------
 
@@ -1891,6 +1968,7 @@ proc eachIntersectImpl[T](
     terms: openArray[IndexTerm],
     visitor: RecordVisitProc[T],
     afterPk: string,
+    hasAfterPk: bool,
 ): Result[IntersectStats, CowError] =
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
@@ -1921,7 +1999,7 @@ proc eachIntersectImpl[T](
     if cRes.isErr:
       return err(cRes.error)
     cursors.add(cRes.value)
-  if afterPk.len > 0:
+  if hasAfterPk or afterPk.len > 0:
     for i in 0 ..< cursors.len:
       cursors[i].seekPastAfterPk(prefixes[i], afterPk)
 
@@ -1965,15 +2043,17 @@ proc eachIntersect*[T](
     terms: openArray[IndexTerm],
     visitor: RecordVisitProc[T],
     afterPk = "",
+    hasAfterPk = false,
 ): Result[IntersectStats, CowError] =
   ## Intersects `terms` (`index_1 == val_1 AND index_2 == val_2 AND ...`) under
   ## one O(1) MVCC snapshot using ZigZag / leapfrog `seek(prefix & maxPk)` cursor
   ## advancement. Return `false` from `visitor` to stop early. `afterPk`
-  ## starts strictly after that primary key (keyset pagination).
+  ## starts strictly after that primary key (keyset pagination). Set
+  ## `hasAfterPk = true` to start after the empty primary key `""`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   withQuerySnapshot(col, snap):
-    return col.eachIntersectImpl(snap, terms, visitor, afterPk)
+    return col.eachIntersectImpl(snap, terms, visitor, afterPk, hasAfterPk)
 
 proc eachIntersectAt*[T](
     col: Collection[T],
@@ -1981,9 +2061,10 @@ proc eachIntersectAt*[T](
     terms: openArray[IndexTerm],
     visitor: RecordVisitProc[T],
     afterPk = "",
+    hasAfterPk = false,
 ): Result[IntersectStats, CowError] =
   ## `eachIntersect` inside frozen MVCC snapshot `snap`.
-  col.eachIntersectImpl(snap, terms, visitor, afterPk)
+  col.eachIntersectImpl(snap, terms, visitor, afterPk, hasAfterPk)
 
 proc intersectImpl[T](
     col: Collection[T],
@@ -1992,6 +2073,7 @@ proc intersectImpl[T](
     filter: RecordFilterProc[T],
     limit: int,
     afterPk: string,
+    hasAfterPk: bool,
 ): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], CowError] =
   if limit < 0:
     return err(cowErr(cowInvalidArg, "negative intersect limit"))
@@ -2007,6 +2089,7 @@ proc intersectImpl[T](
       true
     ,
     afterPk,
+    hasAfterPk,
   )
   if stRes.isErr:
     return err(stRes.error)
@@ -2020,14 +2103,16 @@ proc intersect*[T](
     filter: RecordFilterProc[T] = nil,
     limit = 0,
     afterPk = "",
+    hasAfterPk = false,
 ): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], CowError] =
   ## Intersects `terms` via ZigZag leapfrog cursor seeking, returning matching
   ## `(pk, val)` pairs and `IntersectStats` (seeks, steps, matches, returned).
   ## `afterPk` starts strictly after that primary key (keyset pagination).
+  ## Set `hasAfterPk = true` to start after the empty primary key `""`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   withQuerySnapshot(col, snap):
-    return col.intersectImpl(snap, terms, filter, limit, afterPk)
+    return col.intersectImpl(snap, terms, filter, limit, afterPk, hasAfterPk)
 
 proc intersectAt*[T](
     col: Collection[T],
@@ -2036,11 +2121,12 @@ proc intersectAt*[T](
     filter: RecordFilterProc[T] = nil,
     limit = 0,
     afterPk = "",
+    hasAfterPk = false,
 ): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], CowError] =
   ## `intersect` inside frozen MVCC snapshot `snap`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
-  col.intersectImpl(snap, terms, filter, limit, afterPk)
+  col.intersectImpl(snap, terms, filter, limit, afterPk, hasAfterPk)
 
 proc verifyCollection*[T](col: Collection[T]): Result[int, CowError] =
   ## Snapshot-isolated MVCC integrity check over a consistent snapshot of `col`.
@@ -2198,13 +2284,17 @@ proc update*[T](
   ## and commits the record and the index diff in one `WriteBatch`. Returns
   ## the new value, or `cowNotFound` if `pk` is missing. Writers through any
   ## `Collection` handle of the namespace cannot interleave. `modifier` runs
-  ## under that lock and must not write to the same `(Volume, namespace)`.
+  ## under that lock. A `Collection` write (to any namespace) inside
+  ## `modifier` returns `cowInvalidArg` and does not wait, so nested writes
+  ## can never deadlock. If a `crash` or a snapshot install replaces the
+  ## volume state while `update` runs, the commit returns
+  ## `cowVersionMismatch` and changes nothing.
   if col.isNil:
     return idxErrResult[T](cowErr(cowInvalidArg, "collection is nil"))
   if col.readOnly:
     return idxErrResult[T](colReadOnlyErr(col.namespace))
   let pKey = col.primaryKey(pk)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return idxErrResult[T](prefRes.error)
@@ -2222,7 +2312,7 @@ proc update*[T](
     var batch: WriteBatch
     batch.put(pKey, encRes.value)
     col.diffIndexBatch(prefRes.value, pk, true, oldRec.value, newVal, batch)
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
       return idxErrResult[T](cr.error)
     return ok(newVal)
@@ -2244,21 +2334,21 @@ proc putIfAbsent*[T](
   if encRes.isErr:
     return err(encRes.error)
   let pKey = col.primaryKey(pk)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
     if col.vol.exists(pKey):
       if flushNow:
         var empty: WriteBatch
-        let cr = col.vol.commit(empty, flushNow = true, sync = sync)
+        let cr = col.commitLocked(empty, flushNow = true, sync = sync)
         if cr.isErr:
           return err(cr.error)
       return ok(false)
     var batch: WriteBatch
     batch.put(pKey, encRes.value)
     col.diffIndexBatch(prefRes.value, pk, false, val, val, batch)
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
       return err(cr.error)
     return ok(true)
@@ -2282,7 +2372,7 @@ proc putIfVersion*[T](
   if encRes.isErr:
     return err(encRes.error)
   let pKey = col.primaryKey(pk)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -2306,7 +2396,7 @@ proc putIfVersion*[T](
     var batch: WriteBatch
     batch.put(pKey, encRes.value)
     col.diffIndexBatch(prefRes.value, pk, true, oldRec.value, val, batch)
-    return col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    return col.commitLocked(batch, flushNow = flushNow, sync = sync)
 
 # --- Bulk wipe, namespace drop and orphan cleanup -----------------------------
 
@@ -2318,7 +2408,7 @@ proc clear*[T](col: Collection[T], flushNow = false, sync = true): Result[int, C
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   rejectReadOnly(col)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -2328,7 +2418,7 @@ proc clear*[T](col: Collection[T], flushNow = false, sync = true): Result[int, C
     var batch: WriteBatch
     batch.delPrefix(col.dataPrefix)
     batch.delPrefix(col.idxBasePrefix)
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     if cr.isErr:
       return err(cr.error)
     return ok(cnt.value)
@@ -2338,13 +2428,18 @@ proc dropCollection*[T](col: Collection[T], flushNow = false, sync = true): Resu
   ## catalog) in one atomic `WriteBatch` under the namespace write lock.
   ## Afterwards every write through a handle of the namespace returns
   ## `cowSchemaMismatch` until `openCollection` creates the catalog again.
+  ## That includes a second `dropCollection`: like every write, it needs a
+  ## live catalog that matches the declared indexes of `col`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   rejectReadOnly(col)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
     var batch: WriteBatch
     batch.delPrefix(encodeString(col.namespace))
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    let cr = col.commitLocked(batch, flushNow = flushNow, sync = sync)
     col.catCacheValid = false
     col.catCachePrefs.setLen(0)
     if cr.isErr:
@@ -2361,7 +2456,7 @@ proc cleanupOrphanGenerations*[T](
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   rejectReadOnly(col)
-  withLock col.writeLock[]:
+  withColWriteLock(col):
     let prefRes = col.resolveActivePrefixesLocked()
     if prefRes.isErr:
       return err(prefRes.error)
@@ -2582,6 +2677,7 @@ proc openIndexCursorImpl[T](
     lo, hi: string,
     reverse: bool,
     afterValue, afterPk: string,
+    hasAfter: bool,
 ): Result[CollectionIndexCursor[T], CowError] =
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
@@ -2606,7 +2702,7 @@ proc openIndexCursorImpl[T](
     owned: OwnedSnapshot(vol: col.vol, snap: snap, active: ownsSnap),
     pref: pref,
   )
-  if afterValue.len > 0 or afterPk.len > 0:
+  if hasAfter or afterValue.len > 0 or afterPk.len > 0:
     let target = pref & encodeString(afterValue) & afterPk
     if c.cur.seek(target) and c.cur.key() == target:
       discard c.cur.next()
@@ -2626,12 +2722,15 @@ proc openIndexCursor*[T](
     reverse = false,
     afterValue = "",
     afterPk = "",
+    hasAfter = false,
 ): Result[CollectionIndexCursor[T], CowError] =
   ## Opens a cursor over index `idxName` on a new O(1) snapshot (which
   ## `close` releases). The values lie in `[lo, hi)`. An empty `lo` or `hi`
-  ## leaves that side open. With `afterValue` or `afterPk` set, the cursor
-  ## starts strictly after entry `(afterValue, afterPk)` in its direction
-  ## (keyset pagination: pass the last `indexValue` and `pk` of a page).
+  ## leaves that side open. With `afterValue` or `afterPk` set, or with
+  ## `hasAfter = true`, the cursor starts strictly after entry
+  ## `(afterValue, afterPk)` in its direction (keyset pagination: pass the
+  ## last `indexValue` and `pk` of a page). Set `hasAfter = true` when both
+  ## are empty, to start after the entry `("", "")`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   let snapRes = col.vol.snapshot()
@@ -2641,7 +2740,7 @@ proc openIndexCursor*[T](
   # snapshot. After the cursor exists, its `OwnedSnapshot` releases it.
   var guard = OwnedSnapshot(vol: col.vol, snap: snapRes.value, active: true)
   let r = col.openIndexCursorImpl(
-    snapRes.value, true, idxName, lo, hi, reverse, afterValue, afterPk
+    snapRes.value, true, idxName, lo, hi, reverse, afterValue, afterPk, hasAfter
   )
   if r.isOk:
     guard.active = false
@@ -2656,9 +2755,10 @@ proc openIndexCursorAt*[T](
     reverse = false,
     afterValue = "",
     afterPk = "",
+    hasAfter = false,
 ): Result[CollectionIndexCursor[T], CowError] =
   ## `openIndexCursor` on existing snapshot `snap` (which the caller keeps
   ## and releases).
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
-  col.openIndexCursorImpl(snap, false, idxName, lo, hi, reverse, afterValue, afterPk)
+  col.openIndexCursorImpl(snap, false, idxName, lo, hi, reverse, afterValue, afterPk, hasAfter)
