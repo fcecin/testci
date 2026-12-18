@@ -3,7 +3,7 @@ version       = "0.1.0"
 author        = "Fabiana Cecin"
 description   = "Embedded Copy-on-Write persistent memory (Volume, MVCC snapshots, OCC transactions, Collection[T] secondary indexes, self-describing cow/codec) and append-only cold segment archives (SegmentStore, SegmentZoneMap, composable cow/hooks) for Nim."
 license       = "Unlicense"
-skipDirs      = @["tests", "examples", "benchmarks", "docs", "local", "build", "tmp"]
+skipDirs      = @["tests", "examples", "benchmarks", "docs", "tools", "local", "build", "tmp"]
 
 # Dependencies
 requires "nim >= 2.2.0"
@@ -24,6 +24,7 @@ const tests = [
   "test_cow_crash_model",
   "test_cow_sigkill",
   "test_cow_fuzz_mt",
+  "test_cow_vopr",
   "test_cow_regressions",
 ]
 

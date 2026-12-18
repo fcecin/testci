@@ -130,6 +130,10 @@ jobs:
             bin="build/$(basename "$t" .nim)"
             setarch x86_64 -R "$bin"
           done
+      - name: LLVM libFuzzer + ASan + LSan + UBSan parser smoke (5 targets)
+        if: matrix.mm == 'orc'
+        shell: bash
+        run: ./tools/fuzz/run_fuzz.sh --seconds 12
 
   docs-and-quickstart:
     name: Docs, Quickstart & Clean-Room Nimble Install

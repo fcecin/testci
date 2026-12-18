@@ -215,14 +215,21 @@ Every fallible core API returns `Result[T, CowError]` (`cow/sugar` wraps failure
 
 ---
 
-## Running Tests & Benchmarks
+## Running Tests, Fuzzers & Benchmarks
 
 ```bash
-# Run all 15 test suites (including -d:cowFaultHooks crash-model, /dev/shm concurrency fuzzer & real OS SIGKILL tests) and the example
+# Run all 16 test suites (including -d:cowFaultHooks crash-model, seeded VOPR
+# power-loss oracle, /dev/shm concurrency fuzzer & real OS SIGKILL tests) + example
 nimble test
 
 # Run reproducible release benchmarks (Volume RAM/disk, Collection, SegmentStore)
 nimble bench
+
+# Coverage-guided LLVM libFuzzer + ASan + LSan + UBSan on all 5 parsers (runs in /dev/shm)
+./tools/fuzz/run_fuzz.sh --seconds 30
+
+# Intense multi-core RAM-only soak (sharded VOPR + extended MT chaos fuzzer + libFuzzer)
+./tools/soak.sh --vopr-seeds 200 --vopr-ops 1500 --mt-ms 3000 --fuzz-seconds 60
 
 # True ARC run
 nim c -r --mm:arc --outdir:build tests/test_cow_regressions.nim
