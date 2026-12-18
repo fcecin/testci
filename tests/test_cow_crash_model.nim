@@ -88,6 +88,7 @@ proc testTraceHook(
 proc resetHooks() =
   setFsFaultHook(nil)
   setFsTraceHook(nil)
+  setFsReadHook(nil)
   gFailActive = false
   gFailTriggered = false
   gFailSeen = 0
@@ -3616,3 +3617,458 @@ suite "Cold audit: crash-safe installs, durable sequence and directory syncs":
       check s.deleteMeta("m", sync = true).get() == false
       setFsTraceHook(nil)
       check firstTraceIdx(ffFsyncDir, "") < 0
+
+# --- Convergence audit: recovery, flush, install and segment repair faults ---
+
+import std/importutils
+import ../cow/private/cmem
+import ../cow/private/wal
+
+var gConvProbeVol: Volume
+var gConvProbeOn = false
+var gConvDurableAtDirSync: seq[uint64]
+
+proc convDurableProbeHook(
+    op: FsFaultOp, path: string, extra: string, arg: int64
+): Result[void, CowError] {.gcsafe, raises: [].} =
+  ## Records `durableFrameSeq` at each directory sync, then runs the armed
+  ## audit faults.
+  {.cast(gcsafe).}:
+    if gConvProbeOn and op == ffFsyncDir:
+      gConvDurableAtDirSync.add(gConvProbeVol.stats().durableFrameSeq)
+  auditFaultHook(op, path, extra, arg)
+
+var gConvMetaStore: SegmentStore
+var gConvMetaVerify: seq[CowErrorKind]
+var gConvMetaVerifyOk = 0
+
+proc convVerifyAfterMetaUnlink(
+    op: FsFaultOp, path: string, data: openArray[byte], extra: string, arg: int64
+) {.gcsafe, raises: [].} =
+  ## Runs `verify` just after the unlink of a metadata file, before
+  ## `deleteMeta` continues.
+  {.cast(gcsafe).}:
+    if op == ffUnlink and path.endsWith("meta_m.meta"):
+      let r = gConvMetaStore.verify()
+      if r.isOk:
+        inc gConvMetaVerifyOk
+      else:
+        gConvMetaVerify.add(r.error.kind)
+
+var gConvReadStore: SegmentStore
+var gConvReadAt = -1'i64
+var gConvReadBusy = false
+var gConvReadPay = ""
+var gConvReadNewLoc: SegmentLoc
+var gConvReadFired = 0
+
+proc convRepairOnRead(path: string, offset: int64, length: int) {.gcsafe, raises: [].} =
+  ## At the armed offset of segment 1, just before the read: a scan from
+  ## offset 0 cuts the bad tail and adds 1 to `tailTruncCount`, and an append
+  ## puts a new record at that offset.
+  {.cast(gcsafe).}:
+    if gConvReadBusy or gConvReadAt < 0 or offset != gConvReadAt or
+        not path.endsWith("seg_0000000000000001.dat"):
+      return
+    gConvReadBusy = true
+    gConvReadAt = -1
+    let s = gConvReadStore
+    let ir = s.iterRecords(1'u64,
+      proc(l: SegmentLoc, d: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+    if ir.isOk and ir.value.truncatedTail:
+      let ar = s.append(1'u64, gConvReadPay, sync = true)
+      if ar.isOk:
+        gConvReadNewLoc = ar.value
+        inc gConvReadFired
+    gConvReadBusy = false
+
+proc convWalFrames(wal: string): seq[string] =
+  ## Splits the bytes of a valid `wal.cow` into its frames.
+  var pos = 0
+  while pos < wal.len:
+    var h: WalHeader
+    doAssert checkWalHeader(wal.toOpenArrayByte(pos, pos + WalHeaderSize - 1), h) == whcValid
+    let n = WalHeaderSize + int(h.payloadLen)
+    result.add(wal[pos ..< pos + n])
+    pos += n
+
+proc convFollowerAt10(dir: string): tuple[f: Volume, snap12: seq[byte]] =
+  ## A disk follower at seq 10 (keys `n1..n10`, each frame synced) and a
+  ## seq-12 image of the same history.
+  let f = openVolume(dir, deleteData = true).get()
+  for i in 1 .. 10:
+    discard f.put("n" & $i, $i).get()
+    discard f.flush(sync = true).get()
+  let leader = openVolume().get()
+  defer: leader.close()
+  discard leader.applyFrames(f.exportFrames().get()).get()
+  for i in 11 .. 12:
+    discard leader.put("n" & $i, $i).get()
+    discard leader.flush().get()
+  discard leader.save().get()
+  (f, leader.exportSnapshotEx().get().bytes)
+
+suite "Convergence audit: recovery, flush and install durability, segment repair and metadata races":
+  test "#C2 a failed directory sync after crash(corruptTail = true) cuts the tail but keeps durableFrameSeq":
+    let dir = getTempDir() / ("nim_cow_conv2_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir, deleteData = true).get()
+      defer: v.close()
+      for i in 1 .. 2:
+        discard v.put("s" & $i, $i).get()
+        discard v.flush(sync = true).get()
+      discard v.put("u", "unsynced").get()
+      discard v.flush(sync = false).get()
+      check v.stats().durableFrameSeq == 2'u64 and v.stats().writtenFrameSeq == 3'u64
+      let walLen = getFileSize(dir / "wal.cow")
+      armAuditFaults(dir, [(ffFsyncDir, "")])
+      let r = v.crash(corruptTail = true)
+      let fired = gAuditFired
+      resetHooks()
+      check r.isErr and fired == 1
+      # The recovery cut the torn tail and synced `wal.cow`, but the name of
+      # the file is possibly not durable. Frame 3 is not durable yet.
+      check getFileSize(dir / "wal.cow") == walLen
+      check v.stats().durableFrameSeq == 2'u64 and not v.stats().walSynced
+      check v.stats().writtenFrameSeq == 3'u64 and not v.stats().walPoisoned
+      check v.exportFramesEx().get().lastSeq == 2'u64
+      # The next frame follows frame 3 at the end of the cut file.
+      discard v.put("after", "x").get()
+      check v.flush(sync = true).get() == 4'u64
+      check v.stats().durableFrameSeq == 4'u64
+      check v.verify().isOk
+    let re = openVolume(dir).get()
+    defer: re.close()
+    check re.stats().writtenFrameSeq == 4'u64
+    for k in ["s1", "s2", "u", "after"]:
+      check re.exists(k)
+
+  test "#C3 flush(sync = true) and closeChecked(flushFirst = true) work after a forward install with no wal.cow fails its directory sync":
+    let dir = getTempDir() / ("nim_cow_conv3_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    let leader = openVolume().get()
+    defer: leader.close()
+    discard leader.save().get()
+    let snap0 = leader.exportSnapshotEx().get()
+    check snap0.snapSeq == 0'u64
+    block:
+      let f = openVolume(dir, deleteData = true).get()
+      # The follower takes the history of the leader with a seq-0 snapshot.
+      check f.applySnapshot(snap0.bytes).get() == 0'u64
+      check fileExists(dir / "snapshot.cow") and not fileExists(dir / "wal.cow")
+      for i in 1 .. 3:
+        discard leader.put("k" & $i, $i).get()
+        discard leader.flush().get()
+      discard leader.save().get()
+      let snap3 = leader.exportSnapshotEx().get()
+      armAuditFaults(dir, [(ffFsyncDir, "")])
+      let r = f.applySnapshot(snap3.bytes)
+      let fired = gAuditFired
+      resetHooks()
+      check r.isErr and fired == 1
+      check not fileExists(dir / "wal.cow")
+      check f.stats().durableFrameSeq == 0'u64 and not f.stats().walSynced
+      # The retry has no WAL data to sync. It syncs the directory only.
+      gTargetDir = dir
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      check f.flush(sync = true).get() == 3'u64
+      setFsTraceHook(nil)
+      check firstTraceIdx(ffFsyncDir, "") >= 0 and firstTraceIdx(ffSync, "wal.cow") < 0
+      check f.stats().durableFrameSeq == 3'u64 and f.stats().walSynced
+      check not fileExists(dir / "wal.cow")
+      check f.closeChecked(flushFirst = true).isOk
+    # The same failure, then a close with `flushFirst = true` and no flush.
+    let dir2 = dir & "_close"
+    if dirExists(dir2): removeDir(dir2)
+    defer:
+      if dirExists(dir2): removeDir(dir2)
+    block:
+      let f = openVolume(dir2, deleteData = true).get()
+      check f.applySnapshot(snap0.bytes).get() == 0'u64
+      armAuditFaults(dir2, [(ffFsyncDir, "")])
+      check f.applySnapshot(leader.exportSnapshotEx().get().bytes).isErr
+      resetHooks()
+      check f.closeChecked(flushFirst = true).isOk
+    for d in [dir, dir2]:
+      let re = openVolume(d).get()
+      check re.stats().writtenFrameSeq == 3'u64 and re.readString("k3").get() == "3"
+      re.close()
+
+  test "#C4 an install never shows a frame as durable before the directory sync of its commit point":
+    let baseDir = getTempDir() / ("nim_cow_conv4_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      gConvProbeOn = false
+      gConvProbeVol = Volume()
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    # 1. A rollback install whose commit-point sync and cleanup both fail.
+    block:
+      let dir = baseDir / "rollback"
+      var (v, snap8) = auditVolumeAt10(dir)
+      check v.stats().durableFrameSeq == 10'u64
+      armAuditFaults(dir, [(ffFsyncDir, ""), (ffUnlink, "rollback.cow")])
+      let r = v.applySnapshot(snap8, allowRollback = true)
+      let fired = gAuditFired
+      resetHooks()
+      check r.isErr and fired == 2
+      check auditSeqOf(v) == 8 and v.stats().walPoisoned
+      # A power loss can remove the name `rollback.cow`, so no frame of the
+      # history in RAM is durable.
+      check v.stats().durableFrameSeq == 0'u64 and not v.stats().walSynced
+      check v.save().isOk
+      check v.stats().durableFrameSeq == 8'u64
+      v.close()
+    # 2. A forward install: other threads see `durableFrameSeq` while the
+    #    directory sync runs. A failed sync keeps it, and a retry promotes it.
+    for failSync in [false, true]:
+      let dir = baseDir / ("forward_" & $failSync)
+      var (f, snap12) = convFollowerAt10(dir)
+      check f.stats().durableFrameSeq == 10'u64
+      gTargetDir = dir
+      gAuditFaults.setLen(0)
+      gAuditFired = 0
+      if failSync:
+        gAuditFaults.add(AuditFault(op: ffFsyncDir, suffix: ""))
+      gConvProbeVol = f
+      gConvDurableAtDirSync.setLen(0)
+      gConvProbeOn = true
+      setFsFaultHook(convDurableProbeHook)
+      let r = f.applySnapshot(snap12)
+      gConvProbeOn = false
+      gConvProbeVol = Volume()
+      resetHooks()
+      check gConvDurableAtDirSync.len >= 1
+      for seen in gConvDurableAtDirSync:
+        check seen == 10'u64
+      if failSync:
+        check r.isErr
+        check f.stats().durableFrameSeq == 10'u64 and not f.stats().walSynced
+        check f.flush(sync = true).get() == 12'u64
+      else:
+        check r.get() == 12'u64
+      check f.stats().durableFrameSeq == 12'u64 and f.stats().walSynced
+      f.close()
+      let re = openVolume(dir).get()
+      check re.stats().writtenFrameSeq == 12'u64 and re.exists("n12")
+      re.close()
+
+  test "#C5 verify accepts stale frames before the live frames, and refuses a stale frame after a live frame":
+    let dir = getTempDir() / ("nim_cow_conv5_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    var (f, snap12) = convFollowerAt10(dir)
+    defer: f.close()
+    # The WAL cannot shrink, so it keeps frames 1..10 before the next frame.
+    armAuditFaults(dir, [(ffTruncate, "wal.cow")])
+    let r = f.applySnapshot(snap12)
+    let fired = gAuditFired
+    resetHooks()
+    check r.isErr and fired == 1
+    discard f.put("live", "13").get()
+    check f.flush(sync = true).get() == 13'u64
+    let wal = readFile(dir / "wal.cow")
+    let frames = convWalFrames(wal)
+    check frames.len == 11
+    check f.verify().isOk
+    # Move frame 1 after frame 13. The size, each checksum and the last frame
+    # stay correct, so only the order shows the damage.
+    let moved = frames[1 .. 9].join("") & frames[10] & frames[0]
+    check moved.len == wal.len
+    writeFile(dir / "wal.cow", moved)
+    let bad = f.verify()
+    check bad.isErr and bad.error.kind == cowCorrupt
+    writeFile(dir / "wal.cow", wal)
+    check f.verify().isOk
+
+  test "#C7 iterRecords with startOffset > 0 on a segment without a header changes nothing":
+    let dir = getTempDir() / ("nim_cow_conv7_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    proc failSyncAndTrunc(
+        op: FsFaultOp, path: string, extra: string, arg: int64
+    ): Result[void, CowError] {.gcsafe, raises: [].} =
+      if (op == ffSync or op == ffTruncate) and path.endsWith(".dat"):
+        return err(cowErr(cowIo, "injected " & $op & " failure on new segment"))
+      ok()
+    let cb = proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+    # Disk: a failed first append leaves a poisoned file with no tracked size.
+    block:
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      setFsFaultHook(failSyncAndTrunc)
+      check s.append(1'u64, "hello", sync = true).isErr
+      setFsFaultHook(nil)
+      let datP = dir / "seg_0000000000000001.dat"
+      let before = readFile(datP)
+      check before.len > 0
+      let r = s.iterRecords(1'u64, cb, startOffset = uint32(SegHeaderSize))
+      check r.isErr and r.error.kind == cowInvalidArg
+      check readFile(datP) == before
+      check s.append(1'u64, "blocked", sync = true).isErr
+      # A scan from offset 0 repairs the segment.
+      check s.iterRecords(1'u64, cb).get().truncatedTail
+      check s.readString(s.append(1'u64, "ok", sync = true).get()).get() == "ok"
+    # RAM: no public operation leaves fewer than `SegHeaderSize` bytes, so
+    # make that state directly.
+    block:
+      let s = openSegmentStore().get()
+      defer: s.close()
+      discard s.append(1'u64, "hello").get()
+      privateAccess(SegmentStore)
+      privateAccess(typeof(s.raw[]))
+      privateAccess(typeof(s.raw.ramData.data[0]))
+      privateAccess(typeof(s.raw.datSizes.data[0]))
+      proc ramLen(s: SegmentStore): int =
+        for i in 0 ..< s.raw.ramData.len:
+          if s.raw.ramData[i].segId == 1'u64:
+            return s.raw.ramData[i].buf.len
+        -1
+      for i in 0 ..< s.raw.ramData.len:
+        if s.raw.ramData[i].segId == 1'u64:
+          s.raw.ramData[i].buf.setLen(10)
+      for i in 0 ..< s.raw.datSizes.len:
+        if s.raw.datSizes[i].segId == 1'u64:
+          s.raw.datSizes[i].incarnation = 0'u64
+          s.raw.datSizes[i].size = 10'u64
+      s.raw.poisonedSegs.add(1'u64)
+      let r = s.iterRecords(1'u64, cb, startOffset = uint32(SegHeaderSize))
+      check r.isErr and r.error.kind == cowInvalidArg
+      check ramLen(s) == 10 and s.stats().poisonedSegments == 1
+      check s.iterRecords(1'u64, cb).get().truncatedTail
+      check ramLen(s) == 0 and s.stats().poisonedSegments == 0
+
+  test "#C8 deleteMeta stops the tracking before the unlink, so a concurrent verify never sees a missing file":
+    let dir = getTempDir() / ("nim_cow_conv8_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      gConvMetaStore = SegmentStore()
+      if dirExists(dir): removeDir(dir)
+    let s = openSegmentStore(dir, deleteData = true).get()
+    defer: s.close()
+    # 1. A failed unlink keeps the tracking.
+    s.writeMeta("m", "body").get()
+    let metaBytes = s.stats().metaBytes
+    armAuditFaults(dir, [(ffUnlink, "meta_m.meta")])
+    let failed = s.deleteMeta("m")
+    let fired = gAuditFired
+    resetHooks()
+    check failed.isErr and fired == 1
+    check s.listMeta().get() == @["m"] and s.stats().metaBytes == metaBytes
+    check s.verify().isOk
+    # 2. `verify` runs just after the unlink, before `deleteMeta` returns.
+    gConvMetaStore = s
+    gConvMetaVerify.setLen(0)
+    gConvMetaVerifyOk = 0
+    gTargetDir = dir
+    setFsTraceHook(convVerifyAfterMetaUnlink)
+    check s.deleteMeta("m").get()
+    setFsTraceHook(nil)
+    gConvMetaStore = SegmentStore()
+    check gConvMetaVerifyOk == 1 and gConvMetaVerify.len == 0
+    check s.listMeta().get().len == 0 and s.stats().metaBytes == 0'u64
+
+  test "#C9 a failed sync after the header write of a tail repair keeps the new identity, so a retry repairs the segment":
+    let dir = getTempDir() / ("nim_cow_conv9_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      if dirExists(dir): removeDir(dir)
+    let cb = proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+    block:
+      let s = openSegmentStore(dir, deleteData = true).get()
+      defer: s.close()
+      for i in 1 .. 3:
+        discard s.append(1'u64, "rec-" & $i, sync = true).get()
+      s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+      # The first sync of the `.dat` in the repair follows the header write.
+      armFault(dir, ffSync, after = 1, suffix = "seg_0000000000000001.dat")
+      let r = s.iterRecords(1'u64, cb)
+      let triggered = gFailTriggered
+      resetHooks()
+      check triggered and r.isErr and r.error.kind == cowIo
+      check s.stats().poisonedSegments == 1
+      check s.append(1'u64, "blocked").isErr
+      let retry = s.iterRecords(1'u64, cb)
+      check retry.isOk
+      if retry.isOk:
+        check retry.value.count == 3 and retry.value.truncatedTail
+      check s.stats().poisonedSegments == 0
+      check s.readString(s.append(1'u64, "after", sync = true).get()).get() == "after"
+      check s.verify().isOk
+    let re = openSegmentStore(dir).get()
+    defer: re.close()
+    check re.iterRecords(1'u64, cb).get().count == 4
+
+  test "#C10 a repair and an append between the identity check and the read give cowStaleHandle to a cursor and a read":
+    let dir = getTempDir() / ("nim_cow_conv10_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      resetHooks()
+      gConvReadStore = SegmentStore()
+      if dirExists(dir): removeDir(dir)
+    let datP = dir / "seg_0000000000000001.dat"
+    # 1. A cursor reads the place of a torn tail.
+    block:
+      let s = openSegmentStore(dir, deleteData = true).get()
+      defer: s.close()
+      for i in 1 .. 3:
+        discard s.append(1'u64, "c" & $i, sync = true).get()
+      let goodLen = s.segmentDataBytes(1'u64)
+      s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+      let tornLen = s.segmentDataBytes(1'u64)
+      let c = s.openSegmentCursor(1'u64).get()
+      check c.dataString() == "c1"
+      gConvReadStore = s
+      gConvReadFired = 0
+      # The new record fills the place of the torn tail exactly.
+      gConvReadPay = repeat('N', int(tornLen - goodLen) - SegRecordHeaderSize)
+      gConvReadAt = int64(goodLen)
+      setFsReadHook(convRepairOnRead)
+      check c.next() and c.dataString() == "c2"
+      check c.next() and c.dataString() == "c3"
+      check not c.next()
+      setFsReadHook(nil)
+      gConvReadStore = SegmentStore()
+      check gConvReadFired == 1
+      check c.status().isErr and c.status().error.kind == cowStaleHandle
+      c.close()
+      check gConvReadNewLoc.tailTruncCount == 1'u32
+      check s.readString(gConvReadNewLoc).get() == gConvReadPay
+    # 2. A read of a locator whose record a repair cuts and an append replaces
+    #    with a longer record.
+    block:
+      let s = openSegmentStore(dir, deleteData = true).get()
+      defer: s.close()
+      discard s.append(1'u64, "d1", sync = true).get()
+      let l2 = s.append(1'u64, "d2", sync = true).get()
+      # Damage the payload of the last record, so a scan cuts it.
+      var bytes = readFile(datP)
+      let p = int(l2.offset) + SegRecordHeaderSize
+      bytes[p] = char(uint8(bytes[p]) xor 0xFF'u8)
+      writeFile(datP, bytes)
+      gConvReadStore = s
+      gConvReadFired = 0
+      gConvReadPay = "a-longer-payload"
+      gConvReadAt = int64(l2.offset)
+      setFsReadHook(convRepairOnRead)
+      let rd = s.read(l2)
+      setFsReadHook(nil)
+      gConvReadStore = SegmentStore()
+      check gConvReadFired == 1
+      check rd.isErr and rd.error.kind == cowStaleHandle
+      check gConvReadNewLoc.offset == l2.offset
+      check s.readString(gConvReadNewLoc).get() == gConvReadPay

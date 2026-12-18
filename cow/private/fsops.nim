@@ -226,10 +226,17 @@ when defined(cowFaultHooks):
       path: string, totalLen: int
     ): int {.gcsafe, raises: [].}
 
+    FsReadHook* = proc(
+      path: string, offset: int64, length: int
+    ) {.gcsafe, raises: [].}
+      ## Runs just before each positional read. A test can change the file or
+      ## the store there, to put an event between the steps of a reader.
+
   var
     gFsFaultHook: FsFaultHook
     gFsTraceHook: FsTraceHook
     gFsPartialWriteHook: FsPartialWriteHook
+    gFsReadHook: FsReadHook
 
   proc setFsFaultHook*(h: FsFaultHook) {.gcsafe.} =
     {.cast(gcsafe).}:
@@ -242,6 +249,10 @@ when defined(cowFaultHooks):
   proc setFsPartialWriteHook*(h: FsPartialWriteHook) {.gcsafe.} =
     {.cast(gcsafe).}:
       gFsPartialWriteHook = h
+
+  proc setFsReadHook*(h: FsReadHook) {.gcsafe.} =
+    {.cast(gcsafe).}:
+      gFsReadHook = h
 
   proc checkFsPartialWrite(path: string, totalLen: int): int {.inline, gcsafe.} =
     {.cast(gcsafe).}:
@@ -555,6 +566,10 @@ proc osPreadUpTo*(
     return err(cowErr(cowInvalidArg, "invalid pread range"))
   if length == 0:
     return ok(0)
+  when defined(cowFaultHooks):
+    {.cast(gcsafe).}:
+      if not gFsReadHook.isNil:
+        gFsReadHook(f.osFilePath(), offset, length)
   when defined(posix):
     let dstArr = cast[ptr UncheckedArray[byte]](dst)
     var got = 0
@@ -855,6 +870,21 @@ type FileIdentity* = object
   dev*: uint64 ## Device (POSIX `st_dev`) or volume serial number (Windows).
   ino*: uint64 ## Inode (POSIX `st_ino`) or file index (Windows).
 
+func zeroExtendU64*[T: SomeInteger](x: T): uint64 {.inline.} =
+  ## Returns the bits of `x` as a `uint64`, with zero extension. Some
+  ## platforms declare a file identity field as a signed type. A plain
+  ## `uint64(x)` of a narrow negative value extends the sign, so the result
+  ## is not the unsigned value that the OS gives. This function first casts
+  ## `x` to the unsigned type of the same width, so that each bit stays.
+  when sizeof(T) == 8:
+    cast[uint64](x)
+  elif sizeof(T) == 4:
+    uint64(cast[uint32](x))
+  elif sizeof(T) == 2:
+    uint64(cast[uint16](x))
+  else:
+    uint64(cast[uint8](x))
+
 proc pathIdentity*(path: string): Result[Opt[FileIdentity], CowError] =
   ## Returns the identity of the file or directory at `path`, after symbolic
   ## links. Returns `Opt.none` if nothing exists at `path`. Two paths with the
@@ -867,7 +897,8 @@ proc pathIdentity*(path: string): Result[Opt[FileIdentity], CowError] =
       if e == ENOENT or e == ENOTDIR:
         return ok(Opt.none(FileIdentity))
       return err(cowErr(errnoToKind(e), "cannot stat `" & path & "` (errno=" & $e & ")"))
-    ok(Opt.some(FileIdentity(dev: uint64(st.st_dev), ino: uint64(st.st_ino))))
+    # macOS and OpenBSD declare `st_dev` as `int32` and `st_ino` as `int`.
+    ok(Opt.some(FileIdentity(dev: zeroExtendU64(st.st_dev), ino: zeroExtendU64(st.st_ino))))
   elif defined(windows):
     let share = FileShareRead or FileShareWrite or FileShareDelete
     let h = winCreateFileW(
@@ -883,9 +914,10 @@ proc pathIdentity*(path: string): Result[Opt[FileIdentity], CowError] =
     if getFileInformationByHandle(cast[int](h), addr info) == 0:
       let e = winGetLastError()
       return err(cowErr(winErrToKind(e), "cannot check file identity (winerr=" & $e & ")"))
+    # `winlean.DWORD` is `int32`.
     ok(Opt.some(FileIdentity(
-      dev: uint64(info.dwVolumeSerialNumber),
-      ino: (uint64(info.nFileIndexHigh) shl 32) or uint64(info.nFileIndexLow),
+      dev: zeroExtendU64(info.dwVolumeSerialNumber),
+      ino: (zeroExtendU64(info.nFileIndexHigh) shl 32) or zeroExtendU64(info.nFileIndexLow),
     )))
   else:
     err(cowErr(cowIo, "unsupported platform"))

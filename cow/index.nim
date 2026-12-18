@@ -317,7 +317,11 @@ template withColWriteLock(col: untyped, body: untyped) =
   ## there deadlocks on the same namespace, and can deadlock (AB-BA) with
   ## another thread on two namespaces.
   if gColWriteDepth > 0:
-    return typeof(result).err(nestedColWriteErr())
+    # Set only the error field, as `cowErrResult` does. `typeof(result).err`
+    # does not compile if the value type of `result` needs initialization
+    # (`{.requiresInit.}`, or `Opt` with a `range` that excludes 0).
+    result.eResultPrivate = nestedColWriteErr()
+    return
   locks.acquire(col.writeLock[])
   inc gColWriteDepth
   try:
@@ -756,7 +760,12 @@ proc openCollectionInternal[T](
           inc cat.nextGen
           cat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: cat.nextGen))
         sortCatalogEntries(cat.entries)
-        let pr = vol.put(catalogKey, cowEncode(cat))
+        # Commit at the epoch of the lock, as every other catalog write does.
+        # A `crash` or a snapshot install after the read above then returns
+        # `cowVersionMismatch`, and the catalog never lands on a new state.
+        var catBatch: WriteBatch
+        catBatch.put(catalogKey, cowEncode(cat))
+        let pr = col.commitLocked(catBatch, flushNow = false, sync = true)
         if pr.isErr:
           return err(pr.error)
       else:
@@ -772,7 +781,9 @@ proc openCollectionInternal[T](
           createdShadowPrefs.add(indexGenPrefix(idxBase, d.name, newGen))
           cat.entries.add(CatalogEntry(name: d.name, version: d.version, gen: newGen))
         sortCatalogEntries(cat.entries)
-        let pr = vol.put(catalogKey, cowEncode(cat))
+        var catBatch: WriteBatch
+        catBatch.put(catalogKey, cowEncode(cat))
+        let pr = col.commitLocked(catBatch, flushNow = false, sync = true)
         if pr.isErr:
           col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = false, sync = false)
           return err(pr.error)

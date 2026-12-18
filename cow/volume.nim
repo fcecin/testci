@@ -823,6 +823,10 @@ proc checkWalFileIo(
 ): Result[void, CowError] {.gcsafe.} =
   ## Pure disk verification touching only `walFile` (owned by `writeLock`) and
   ## local snapshots so callers can execute it with `st.lock` unlocked.
+  ##
+  ## With `forAppend = false`, an empty log (`walSize = 0`) with no `wal.cow`
+  ## is not an error. Then `walFile` stays closed, and the caller has no WAL
+  ## data to sync.
   if verifyExternal:
     let base = checkSnapshotBaseIo(snapPath(dirStr), snapBase)
     if base.isErr:
@@ -845,6 +849,8 @@ proc checkWalFileIo(
       let canCreate = forAppend and walSize == 0
       let fRes = openOsFile(path, if canCreate: omAppendCreate else: omAppendExisting)
       if fRes.isErr:
+        if not forAppend and walSize == 0 and fRes.error.kind == cowNotFound:
+          return ok()
         return err(fRes.error)
       walFile = fRes.value
       if canCreate:
@@ -2350,10 +2356,16 @@ proc recoverFromDiskLocked(
     # valid frame, so a torn tail is never exported or scrubbed.
     discard
   elif truncated:
-    let w = truncateWalLocked(st, wp, validWalLen, sync = true)
+    # Cut the torn tail on disk only. `swapInStateLocked` below sets the WAL
+    # size and the durable sequence after the directory sync. If that sync
+    # fails, `st` must not show the recovered frames as durable.
+    closeWalHandleLocked(st)
+    let w = truncateFileInPlace(wp, validWalLen, sync = true)
     if w.isErr:
-      if builtSeq != st.writtenFrameSeq:
-        st.walPoisoned = true
+      # The length of `wal.cow` is not known now. A failed `fsync` can also
+      # drop dirty pages of earlier frames (fsyncgate). Block WAL writes until
+      # `save()` or a reopen writes a new log.
+      st.walPoisoned = true
       return err(w.error)
   elif snapSeq > 0'u64 and builtFrameIndex.len == 0 and walFileLen > 0'i64:
     # Every WAL frame is older than the snapshot. Make the snapshot name
@@ -2387,6 +2399,10 @@ proc recoverFromDiskLocked(
     # directory first.
     let dr = fsyncDir(dirStr)
     if dr.isErr:
+      if truncated and (builtSeq != st.writtenFrameSeq or validWalLen != st.walSize):
+        # `wal.cow` is shorter now, and the live state does not agree with
+        # it. An append at the old offset would leave a gap in the log.
+        st.walPoisoned = true
       return err(dr.error)
     dirSynced = true
 
@@ -3186,14 +3202,21 @@ proc flushLocked(
         let checked = checkWalFileLocked(st, dirStr, forAppend = false)
         if checked.isErr:
           return err(checked.error)
-        let sr = osSync(st.walFile)
-        if sr.isErr:
-          # fsyncgate: on Linux, a failed fsync clears dirty-page writeback errors
-          # on the fd so a blind retry can falsely return 0. Poison WAL and close
-          # the handle so recovery must write a fresh file via save() or reopen.
-          st.walPoisoned = true
-          closeWalHandleLocked(st)
-          return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
+        if not st.walFile.open:
+          # The log is empty and `wal.cow` does not exist (for example after a
+          # forward `applySnapshot` whose directory sync failed). No WAL data
+          # needs a sync. Only the directory can hold changes that are not
+          # durable.
+          st.walDirSynced = false
+        else:
+          let sr = osSync(st.walFile)
+          if sr.isErr:
+            # fsyncgate: on Linux, a failed fsync clears dirty-page writeback errors
+            # on the fd so a blind retry can falsely return 0. Poison WAL and close
+            # the handle so recovery must write a fresh file via save() or reopen.
+            st.walPoisoned = true
+            closeWalHandleLocked(st)
+            return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
         # The frames are durable only after the directory sync below.
       elif st.verifyExternalChanges:
         let base = checkSnapshotBaseLocked(st, snapPath(dirStr))
@@ -3372,13 +3395,18 @@ proc flushUnderWriteLock(
         withLock st.lock:
           st.walDirSynced = walDirSynced
         return err(checked.error)
-      let sr = osSync(st.walFile)
-      if sr.isErr:
-        closeOsFile(st.walFile)
-        withLock st.lock:
-          st.walDirSynced = walDirSynced
-          st.walPoisoned = true
-        return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
+      if not st.walFile.open:
+        # The log is empty and `wal.cow` does not exist. No WAL data needs a
+        # sync. Only the directory can hold changes that are not durable.
+        walDirSynced = false
+      else:
+        let sr = osSync(st.walFile)
+        if sr.isErr:
+          closeOsFile(st.walFile)
+          withLock st.lock:
+            st.walDirSynced = walDirSynced
+            st.walPoisoned = true
+          return err(cowErr(sr.error.kind, "WAL sync failed: " & $sr.error))
       # The frames are durable only after the directory sync below.
       withLock st.lock:
         st.walDirSynced = walDirSynced
@@ -8492,6 +8520,10 @@ proc installSnapshotUnderWriteLock(
         raw.walPoisoned = true
         raw.walSynced = false
         raw.walDirSynced = false
+        # `swapInStateLocked` marked the image durable. But a power loss can
+        # remove the name `rollback.cow` and bring back the old history. No
+        # frame of the history in RAM is durable yet.
+        raw.syncedFrameSeq = 0'u64
       return err(
         cowErr(
           dr.error.kind,
@@ -8543,18 +8575,22 @@ proc installSnapshotUnderWriteLock(
     raw.lineageId = newLineage
     raw.walPoisoned = oldWalPoisoned
     raw.walDirSynced = false
+    # Until the directory sync below succeeds, a power loss can bring back the
+    # old snapshot with the old WAL. That state holds the frames up to
+    # `priorSynced` only. Other threads read `syncedFrameSeq` while the sync
+    # runs, so set it before `lock` is released.
+    raw.walSynced = false
+    raw.syncedFrameSeq = min(priorSynced, raw.writtenFrameSeq)
   # Sync the new name before the WAL shrinks, also with `sync = false`. If a
   # power loss keeps the empty WAL and the old snapshot, durable frames go.
   let dr = fsyncDir(dirStr)
   if dr.isErr:
-    # A power loss can still bring back the old snapshot with the old WAL.
-    # That state holds the frames up to `priorSynced` only.
-    withLock raw.lock:
-      raw.walSynced = false
-      raw.syncedFrameSeq = min(priorSynced, raw.writtenFrameSeq)
     return err(dr.error)
   withLock raw.lock:
     raw.walDirSynced = true
+    # The new snapshot name is durable now, and it holds every frame up to
+    # `builtSeq`.
+    markWalSyncedLocked(raw)
   let tw = truncateWalZeroUnderWriteLock(raw, wp, sync = sync)
   if tw.isErr:
     return err(tw.error)
@@ -9087,11 +9123,16 @@ type VolumeVerifyReport* = object
   walBytesVerified*: int64  ## Bytes of those frames.
 
 proc verifyWalPrefixIo(
-    f: OsFile, walSize: int64, lineage, baseSeq: uint64, outFrames: var int
+    f: OsFile, walSize: int64, lineage, baseSeq, writtenSeq: uint64, outFrames: var int
 ): Result[void, CowError] {.gcsafe.} =
   ## Streams every frame in `[0, walSize)` and checks its header CRC, its
   ## frame CRC32, its lineage, and that the frames after `baseSeq` (the
   ## snapshot sequence) follow each other, with a 64 KiB buffer.
+  ##
+  ## Frames at or below `baseSeq` can only come before the first frame after
+  ## `baseSeq`. The last frame must be `writtenSeq`, the last frame that the
+  ## volume wrote. Thus an older log of the same size and history, which a
+  ## recovery replays to a different state, fails with `cowCorrupt`.
   var prevSeq = baseSeq
   var hdr: array[WalHeaderSize, byte]
   var chunk = newSeq[byte](StreamBufCap)
@@ -9122,6 +9163,10 @@ proc verifyWalPrefixIo(
           cowErr(cowCorrupt, "WAL frame #" & $h.seqNo & " does not follow frame #" & $prevSeq)
         )
       prevSeq = h.seqNo
+    elif prevSeq > baseSeq:
+      return err(
+        cowErr(cowCorrupt, "stale WAL frame #" & $h.seqNo & " follows frame #" & $prevSeq)
+      )
     var c = walFrameCrcSeed(hdr)
     var off = payloadStart
     while off < frameEnd:
@@ -9135,6 +9180,13 @@ proc verifyWalPrefixIo(
       return err(cowErr(cowBitRot, "WAL frame #" & $h.seqNo & " checksum mismatch"))
     inc outFrames
     pos = frameEnd
+  if prevSeq != writtenSeq:
+    return err(
+      cowErr(
+        cowCorrupt,
+        "WAL ends at frame #" & $prevSeq & ", but the volume wrote frame #" & $writtenSeq,
+      )
+    )
   ok()
 
 proc verify*(v: Volume, checkDisk = true): Result[VolumeVerifyReport, CowError] =
@@ -9249,6 +9301,7 @@ proc verify*(v: Volume, checkDisk = true): Result[VolumeVerifyReport, CowError] 
   var lineage = 0'u64
   var snapLineage = 0'u64
   var baseSeq = 0'u64
+  var writtenSeq = 0'u64
   withLock raw.lock:
     if raw.closed:
       return err(cowErr(cowClosed, "volume is closed"))
@@ -9260,6 +9313,7 @@ proc verify*(v: Volume, checkDisk = true): Result[VolumeVerifyReport, CowError] 
     lineage = raw.lineageId
     snapLineage = raw.snapLineage
     baseSeq = raw.walBaseSeq
+    writtenSeq = raw.writtenFrameSeq
   let sp = if fromRollback: rollbackPath(dirStr) else: snapPath(dirStr)
   let sfRes = openOsFile(sp, omRead)
   if sfRes.isErr:
@@ -9303,7 +9357,7 @@ proc verify*(v: Volume, checkDisk = true): Result[VolumeVerifyReport, CowError] 
   if wszRes.value < walSize:
     return err(cowErr(cowCorrupt, "WAL is shorter than its tracked size at " & wp))
   var frames = 0
-  let wv = verifyWalPrefixIo(wf, walSize, lineage, baseSeq, frames)
+  let wv = verifyWalPrefixIo(wf, walSize, lineage, baseSeq, writtenSeq, frames)
   if wv.isErr:
     return err(wv.error)
   report.walFramesVerified = frames

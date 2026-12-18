@@ -1189,7 +1189,9 @@ proc coalescedOnClose(
     ctx: pointer, v: Volume
 ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
   let c = cast[ptr CoalescedFlushCtx](ctx)
-  if c.flushOnClose and v.tracksWal():
+  # A read-only volume has no writes to flush, and its `flush` returns
+  # `cowReadOnly`.
+  if c.flushOnClose and v.tracksWal() and not v.isReadOnly():
     let fr = v.flush(sync = c.sync)
     if fr.isErr:
       return err(fr.error)

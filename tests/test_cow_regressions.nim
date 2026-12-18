@@ -3976,3 +3976,276 @@ suite "Cold audit regressions: hooks, locks, replication and collections":
         joinThread(t1)
         joinThread(t2)
         check mixed == 0 and verifyErrs == 0
+
+# --- Convergence audit regressions ------------------------------------------
+
+from ../cow/private/fsops import zeroExtendU64, pathIdentity
+
+type
+  ConvOptRec = object
+    qty: Positive
+    note: Opt[string]
+
+  ConvReqRec {.requiresInit.} = object
+    qty: Positive
+    x: int
+
+var gC12CrashAt = 0
+var gC12Seen = 0
+
+proc c12CrashOnWrite(
+    ctx: pointer, v: Volume, ev: VolumeWriteEvent
+): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+  ## Counts writes, and crashes the volume at write number `gC12CrashAt`.
+  {.cast(gcsafe).}:
+    inc gC12Seen
+    if gC12CrashAt > 0 and gC12Seen == gC12CrashAt:
+      gC12CrashAt = 0
+      discard v.crash()
+  ok()
+
+when compileOption("threads"):
+  var gC11Go: Atomic[bool]
+  var gC11SyncCalls: Atomic[int]
+  var gC11SyncAllDone: Atomic[bool]
+  var gC11CloseStarted: Atomic[bool]
+
+  proc c11OnSync(ctx: pointer, s: SegmentStore, segId: uint64) {.nimcall, gcsafe, raises: [].} =
+    if gC11SyncCalls.fetchAdd(1) == 0:
+      # Let the other thread close the store, and wait until it is closing.
+      # Its close then waits for this callback.
+      gC11Go.store(true)
+      var spins = 0
+      while not s.isClosed() and spins < 10000:
+        sleep(1)
+        inc spins
+
+  proc c11OnClose(ctx: pointer, s: SegmentStore): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+    gC11CloseStarted.store(true)
+    # Keep `onClose` open until the `syncAll` of the other thread returns.
+    var spins = 0
+    while not gC11SyncAllDone.load() and spins < 10000:
+      sleep(1)
+      inc spins
+    ok()
+
+  proc c11Closer(storeId: uint32) {.thread.} =
+    var spins = 0
+    while not gC11Go.load() and spins < 10000:
+      sleep(1)
+      inc spins
+    let s = segmentStoreById(storeId).get()
+    discard s.closeChecked()
+
+suite "Convergence audit regressions: identities, verify, collections, segments, hooks":
+  test "#C1 file identity fields keep their bits when a platform declares them signed":
+    # macOS and OpenBSD declare `st_dev` as `int32`, Windows declares `DWORD`
+    # as `int32`, and `st_ino` can be `int`.
+    check zeroExtendU64(-1'i32) == 0xFFFF_FFFF'u64
+    check zeroExtendU64(int32(-2)) == 0xFFFF_FFFE'u64
+    check zeroExtendU64(-1'i64) == high(uint64)
+    check zeroExtendU64(-1) == high(uint64)
+    check zeroExtendU64(int16(-1)) == 0xFFFF'u64
+    check zeroExtendU64(int8(-1)) == 0xFF'u64
+    check zeroExtendU64(5'u32) == 5'u64
+    check zeroExtendU64(high(culong)) == uint64(high(culong))
+    # The file index of Windows: `nFileIndexHigh shl 32 or nFileIndexLow`.
+    check ((zeroExtendU64(int32(-2)) shl 32) or zeroExtendU64(int32(-1))) == 0xFFFF_FFFE_FFFF_FFFF'u64
+    let dir = caDir("ident")
+    createDir(dir)
+    defer: removeDir(dir)
+    let a = pathIdentity(dir).get()
+    let b = pathIdentity(dir / ".").get()
+    check a.isSome and b.isSome and a.get() == b.get()
+    check pathIdentity(dir / "missing").get().isNone
+
+  test "#C5 verify refuses an older wal.cow of the same size and history":
+    let dir = caDir("stalewal")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let v = openVolume(dir).get()
+    defer: v.close()
+    for i in 1 .. 3:
+      discard v.put("a" & $i, "v" & $i).get()
+      discard v.flush(sync = true).get()
+    let oldWal = readFile(dir / "wal.cow")
+    check v.save().get() == 3'u64
+    for i in 1 .. 3:
+      discard v.put("b" & $i, "w" & $i).get()
+      discard v.flush(sync = true).get()
+    let liveWal = readFile(dir / "wal.cow")
+    check liveWal.len == oldWal.len and liveWal != oldWal
+    check v.verify().isOk
+    # Every frame of the old log is valid and older than the snapshot. A
+    # recovery replays none of them, and loses frames 4 to 6.
+    writeFile(dir / "wal.cow", oldWal)
+    let r = v.verify()
+    check r.isErr and r.error.kind == cowCorrupt
+    writeFile(dir / "wal.cow", liveWal)
+    check v.verify().isOk
+
+  test "#C6 Collection.update compiles and runs for requiresInit records and Opt with range":
+    let vol = openVolume().get()
+    defer: vol.close()
+    let a = openCollection[ConvOptRec](vol, "opt").get()
+    a.put("k", ConvOptRec(qty: 2, note: Opt.some("n"))).get()
+    let r = a.update("k", proc(x: var ConvOptRec) {.gcsafe, raises: [].} = x.qty = 5)
+    check r.isOk and r.value.qty == 5 and a.get("k").get().note.get() == "n"
+    let b = openCollection[ConvReqRec](vol, "req").get()
+    b.put("k", ConvReqRec(qty: 3, x: 1)).get()
+    check b.update("k", proc(x: var ConvReqRec) {.gcsafe, raises: [].} = x.qty = 6).get().qty == 6
+    # A nested write returns its error through the same path.
+    var inner = cowIo
+    let r2 = a.update("k", proc(x: var ConvOptRec) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        inner = b.update("k", proc(y: var ConvReqRec) {.gcsafe, raises: [].} = y.qty = 7).error.kind
+      x.qty = 8)
+    check r2.isOk and r2.value.qty == 8 and inner == cowInvalidArg
+    check b.get("k").get().qty == 6
+
+  test "#C10 a scan never gives a locator of a record from a later repair, and records from before a wrap stay valid":
+    let dir = caDir("truncgen")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let datP = dir / "seg_0000000000000001.dat"
+    # 1. iterRecords: a repair and an append run in the callback of the scan.
+    block:
+      let s = openSegmentStore(dir, deleteData = true).get()
+      defer: s.close()
+      discard s.append(1'u64, "r1", sync = true).get()
+      discard s.append(1'u64, "r2", sync = true).get()
+      let goodLen = s.segmentDataBytes(1'u64)
+      s.crash(corruptSegId = 1'u64, corruptTail = true).get()
+      let tornLen = s.segmentDataBytes(1'u64)
+      # The new record fills the place of the torn tail exactly.
+      let newPay = repeat('N', int(tornLen - goodLen) - SegRecordHeaderSize)
+      var outer: seq[SegmentLoc]
+      var innerRepaired = false
+      var newLoc: SegmentLoc
+      let r = s.iterRecords(1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            outer.add(loc)
+            if outer.len == 1:
+              # The inner scan cuts the torn tail and adds 1 to `tailTruncCount`.
+              let ir = s.iterRecords(1'u64,
+                proc(l: SegmentLoc, d: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+              innerRepaired = ir.isOk and ir.value.truncatedTail
+              let ar = s.append(1'u64, newPay, sync = true)
+              if ar.isOk:
+                newLoc = ar.value
+          true)
+      check r.isOk and innerRepaired
+      check newLoc.tailTruncCount == 1'u32
+      check outer.len == 2
+      for loc in outer:
+        check s.read(loc).isOk
+      check s.readString(newLoc).get() == newPay
+    # 2. A repair at the `uint32` limit takes a new incarnation with count 0.
+    #    The records before it keep their higher `truncGen`, and they stay
+    #    valid for a scan, a cursor and a read.
+    block:
+      block:
+        let s0 = openSegmentStore(dir, deleteData = true).get()
+        discard s0.append(1'u64, "seed", sync = true).get()
+        s0.close()
+      let inc = 0x1234'u64
+      writeFile(datP, caSlot(inc xor 0x99'u64, 0'u32) & caSlot(inc, high(uint32)) &
+        caRecord("old-1", truncGen = high(uint32)) & caRecord("old-2", truncGen = high(uint32)))
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      let locs = caScan(s, 1'u64)
+      check locs.len == 2
+      for loc in locs:
+        check loc.tailTruncCount == 0'u32 and s.read(loc).isOk
+      let c = s.openSegmentCursor(1'u64).get()
+      check c.dataString() == "old-1" and c.next() and c.dataString() == "old-2"
+      check not c.next() and c.status().isOk
+      c.close()
+      if locs.len == 2:
+        let c2 = s.openSegmentCursor(1'u64, startOffset = locs[1].offset)
+        check c2.isOk
+        if c2.isOk:
+          check c2.value.dataString() == "old-2"
+          c2.value.close()
+      check s.readString(s.append(1'u64, "new", sync = true).get()).get() == "new"
+
+  when compileOption("threads"):
+    test "#C11 a syncAll that returns while another thread closes the store fires no onSync during the close":
+      for location in ["ram", "disk"]:
+        gC11Go.store(false)
+        gC11SyncCalls.store(0)
+        gC11SyncAllDone.store(false)
+        gC11CloseStarted.store(false)
+        let dir = caDir("c11_" & location)
+        if dirExists(dir): removeDir(dir)
+        defer:
+          if dirExists(dir): removeDir(dir)
+        let s = openSegmentStore(if location == "disk": dir else: "",
+          hooks = SegmentHooks(onSync: c11OnSync, onClose: c11OnClose)).get()
+        discard s.append(1'u64, "a", sync = false).get()
+        discard s.append(2'u64, "b", sync = false).get()
+        var t: Thread[uint32]
+        createThread(t, c11Closer, s.id())
+        let r = s.syncAll()
+        gC11SyncAllDone.store(true)
+        joinThread(t)
+        check r.isOk and r.value == 2
+        # `onSync` of segment 1 ran before the close. Segment 2 has no call.
+        check gC11SyncCalls.load() == 1
+        check gC11CloseStarted.load() and s.isClosed()
+
+  test "#C12 openCollection writes its catalog at the epoch of its lock":
+    for location in ["ram", "disk"]:
+      let dir = caDir("c12_" & location)
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gC12CrashAt = 0
+        if dirExists(dir): removeDir(dir)
+      let vol = openVolume(if location == "disk": dir else: "",
+        hooks = VolumeHooks(onWrite: c12CrashOnWrite)).get()
+      defer: vol.close()
+      for ns in ["dry", "c"]:
+        let col0 = openCollection[CaRec](vol, ns).get()
+        col0.put("p1", CaRec(name: "alpha")).get()
+        col0.put("p2", CaRec(name: "beta")).get()
+        # With no catalog, the next open builds the index and writes a catalog.
+        check vol.del(encodeString(ns) & "m\x00").get()
+      discard vol.flush(sync = true).get()
+      # Count the writes of one open. The last write is the catalog.
+      gC12Seen = 0
+      discard openCollection[CaRec](vol, "dry", [caNameIdx()], autoSyncIndexes = true).get()
+      let writes = gC12Seen
+      check writes >= 2
+      # A crash at the write before the catalog drops the new index entries.
+      gC12Seen = 0
+      gC12CrashAt = writes - 1
+      let r = openCollection[CaRec](vol, "c", [caNameIdx()], autoSyncIndexes = true)
+      check r.isErr and r.error.kind == cowVersionMismatch
+      check not vol.exists(encodeString("c") & "m\x00")
+      let col = openCollection[CaRec](vol, "c", [caNameIdx()], autoSyncIndexes = true).get()
+      check col.verifyCollection().isOk
+      check col.queryExact("name", "alpha").get().len == 1
+
+  test "#C13 coalescedFlush closes a read-only volume cleanly":
+    let dir = caDir("c13")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir).get()
+      discard v.put("a", "1").get()
+      discard v.flush().get()
+      v.close()
+    let ro = openVolume(dir, readOnly = true, hooks = coalescedFlush()).get()
+    check ro.readString("a").get() == "1"
+    check ro.closeChecked().isOk
+    # A writable volume still flushes its last writes on close.
+    let w = openVolume(dir, hooks = coalescedFlush(maxOps = 100)).get()
+    discard w.put("b", "2").get()
+    check w.closeChecked().isOk
+    let re = openVolume(dir).get()
+    defer: re.close()
+    check re.readString("b").get() == "2"
