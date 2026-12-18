@@ -812,7 +812,7 @@
     });
   }
 
-  // Chapter 9: Two-Ridge Replication TV + 1 button ("Cut link & compact")
+  // Chapter 10: Two-Ridge Replication TV + 1 button ("Cut link & compact")
   const repRoot = document.getElementById("repl-tv");
   if (repRoot) {
     const bars = [...repRoot.querySelectorAll(".story-bar")];

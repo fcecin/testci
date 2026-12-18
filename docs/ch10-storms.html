@@ -3,9 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Chapter 9: Storms, chaos engines, and replication · nim-cow</title>
+    <title>Chapter 10: Storms, chaos engines, and replication · nim-cow</title>
     <link rel="stylesheet" href="assets/book.css?v=2dfcd409" />
-    <link rel="prev" href="ch8-binary.html" />
+    <link rel="prev" href="ch9-hooks.html" />
     <link rel="next" href="epilogue.html" />
   </head>
   <body>
@@ -14,7 +14,7 @@
         <div class="top-nav-left">
           <a class="top-nav-brand" href="index.html">nim-cow</a>
           <span class="top-nav-sep" aria-hidden="true">·</span>
-          <span>Part III · Chapter 9</span>
+          <span>Part III · Chapter 10</span>
         </div>
         <div class="top-nav-right">
           <a href="contents.html">Contents</a>
@@ -26,13 +26,13 @@
       </nav>
 
       <div class="page-start">
-      <div class="chapter-break" id="ch-9">
-        <p class="chapter-num">Chapter 9</p>
+      <div class="chapter-break" id="ch-10">
+        <p class="chapter-num">Chapter 10</p>
         <h1 class="chapter-title">Storms, chaos engines, and replication</h1>
       </div>
 
       <div class="chapter-art">
-        <img src="assets/ch9-storm.png?v=bd30e9da" width="1080" height="607" alt="Night storm inside the barn test laboratory: Mateo in oilskins gripping the insulated wooden handle of a sparking knife switch, a five-armed riveted chaos engine shaking loose floorboards and skidding a milk pail, Clara in double-lens loupe goggles, trench coat, and gauntlets holding a stopwatch while guiding a drum chart recorder beneath a safe in a bell jar and six eggs, forked lightning over the twin ridge barn, and the cow wearing a sleek ocular visor hovering completely off the floor on her full-sized board in the doorway" />
+        <img src="assets/ch10-storm.png?v=bd30e9da" width="1080" height="607" alt="Night storm inside the barn test laboratory: Mateo in oilskins gripping the insulated wooden handle of a sparking knife switch, a five-armed riveted chaos engine shaking loose floorboards and skidding a milk pail, Clara in double-lens loupe goggles, trench coat, and gauntlets holding a stopwatch while guiding a drum chart recorder beneath a safe in a bell jar and six eggs, forked lightning over the twin ridge barn, and the cow wearing a sleek ocular visor hovering completely off the floor on her full-sized board in the doorway" />
       </div>
 
       <p>
@@ -85,26 +85,6 @@ withVolume(vol, "rehearsal", deleteData = true):
 after crash: eggs=true milk=false
 bit-rot caught: true</code></pre>
 
-      <h2 id="failed-fsyncs-and-hostile-directories">Failed fsyncs and hostile directories</h2>
-
-      <p>
-        Real storage fails in subtler ways than a clean torn tail. On Linux, once an <code>fsync</code> call
-        fails with <code>EIO</code>, the kernel may mark the dirty pages clean and evict them, so a second blind
-        <code>fsync</code> retry can falsely return success while data was silently lost. Both
-        <code>Volume</code> WAL writers and <code>SegmentStore</code> segment writers defend against this by
-        immediately <strong>poisoning</strong> the affected writer and closing its descriptor after a failed
-        <code>fsync</code>. Blind retries fail loudly with <code>cowIo</code>; once the underlying disk issue is
-        resolved, heal a poisoned <code>Volume</code> live with <code>vol.save()</code> (writing a fresh
-        <code>snapshot.cow</code> and resetting <code>wal.cow</code>) or reopen cleanly.
-      </p>
-
-      <p>
-        In hostile directories where external processes might replace or unlink files beneath <code>.lock</code>,
-        pass <code>verifyExternalChanges = true</code> to <code>openVolume</code> or <code>openSegmentStore</code>
-        to enable live per-operation file identity checks. For the full failure-mode matrix and recovery runbook,
-        see <a href="https://github.com/fcecin/nim-cow/blob/main/docs/POLICIES.md">POLICIES.md</a>.
-      </p>
-
       <h2 id="the-verification-and-chaos-lab">The verification and chaos lab</h2>
 
       <p>
@@ -145,7 +125,7 @@ bit-rot caught: true</code></pre>
         log shipping from Clara's primary volume to Sofia's standby follower volume on the far ridge takes two
         calls: <code>clara.exportFramesEx(sinceSeq = ...)</code> exports raw checksummed frames after the last
         sequence Sofia saw, and <code>sofia.applyFrames(batch.bytes)</code> verifies and applies them in order.
-        In production services, mount your shipper hook at <code>priority = -10</code> inside Chapter 8's
+        In production services, mount your shipper hook at <code>priority = -10</code> inside Chapter 9's
         <code>VolumeMux</code> so frames ship before compaction runs.
       </p>
 
@@ -249,7 +229,7 @@ rewound milk: 2</code></pre>
       </div>
 
       <nav class="chapter-nav" aria-label="Chapter navigation">
-        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 8</span><a href="ch8-binary.html">Core APIs, binary data, and hooks</a></div>
+        <div class="chapter-nav-prev"><span class="nav-label">← Chapter 9</span><a href="ch9-hooks.html">Quotas, hooks, and failure guards</a></div>
         <div class="chapter-nav-center"><a href="contents.html">Contents</a></div>
         <div class="chapter-nav-next"><span class="nav-label">Epilogue →</span><a href="epilogue.html">Memory in the open</a></div>
       </nav>
@@ -260,11 +240,11 @@ rewound milk: 2</code></pre>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="ch4-snapshots.html" title="Chapter 4: Snapshots, handles, and safe edits">4</a> <a href="ch5-threads.html" title="Chapter 5: Multiple threads and shared memory">5</a> <a href="ch6-indexes.html" title="Chapter 6: Typed records and secondary indexes">6</a> <a href="ch7-archives.html" title="Chapter 7: Cold archives bigger than RAM">7</a>
         <span class="trail-sep" aria-hidden="true">·</span>
-        <a href="ch8-binary.html" title="Chapter 8: Core APIs, binary data, and hooks">8</a> <span class="trail-current" aria-current="page" title="Chapter 9: Storms, chaos engines, and replication">9</span>
+        <a href="ch8-binary.html" title="Chapter 8: Core APIs and binary data">8</a> <a href="ch9-hooks.html" title="Chapter 9: Quotas, hooks, and failure guards">9</a> <span class="trail-current" aria-current="page" title="Chapter 10: Storms, chaos engines, and replication">10</span>
         <span class="trail-sep" aria-hidden="true">·</span>
         <a href="epilogue.html" title="Epilogue: Memory in the open">Epilogue</a>
       </div>
     </main>
-    <script src="assets/book.js?v=69b81ce0"></script>
+    <script src="assets/book.js?v=d8f3a66c"></script>
   </body>
 </html>
