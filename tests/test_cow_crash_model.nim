@@ -15,7 +15,7 @@
 ##    tails, and out-of-order un-fsynced subsets), and proves every crash image
 ##    reopens cleanly to a valid atomic prefix with zero corruption.
 
-import std/[os, tables, unittest]
+import std/[os, strutils, tables, unittest]
 when compileOption("threads"):
   import std/[atomics, typedthreads]
 import ../cow
@@ -755,6 +755,56 @@ when compileOption("threads"):
       doLink: bool
       doneOk: ptr Atomic[bool]
 
+    SegBarrierOp = enum
+      sboAppendSync
+      sboSyncSegment
+      sboSealIndex
+      sboWriteMeta
+      sboDropSegment
+      sboIterRepair
+
+    SegBarrierArg = object
+      storeId: uint32
+      op: SegBarrierOp
+      segId: uint64
+      doneOk: ptr Atomic[bool]
+
+    SegIterRaceCtx = object
+      storeId: uint32
+      inCb: Atomic[bool]
+      allowExitCb: Atomic[bool]
+      appendDone: Atomic[bool]
+
+    GcWorkerOp = enum
+      gwoPut
+      gwoPutBig4M
+      gwoDel
+      gwoBatch
+      gwoTxDisjoint
+      gwoTxConflict
+      gwoFlush
+
+    GcWorkerArg = object
+      volId: uint32
+      op: GcWorkerOp
+      idx: int
+      okFlag: ptr Atomic[bool]
+      errKind: ptr Atomic[int]
+      delExisted: ptr Atomic[bool]
+      flushSeq: ptr Atomic[uint64]
+
+    CloseFlushCtx = object
+      flushesBeforeCloseDone: Atomic[int]
+      flushesSeen: Atomic[int]
+      closeFlushOk: Atomic[bool]
+      closeDone: Atomic[bool]
+
+    DropReenterCtx = object
+      dropsSeen: Atomic[int]
+      writeMetaOk: Atomic[bool]
+      appendOk: Atomic[bool]
+      cascadeOk: Atomic[bool]
+
     CloseHookOrderCtx = object
       writesSeen: Atomic[int]
       flushesSeen: Atomic[int]
@@ -766,16 +816,233 @@ when compileOption("threads"):
     gBarrierActive: Atomic[bool]
     gBarrierEntered: Atomic[bool]
     gBarrierRelease: Atomic[bool]
+    gGcSyncCount: Atomic[int]
+    gGcFailOnSyncNum: Atomic[int]
+    gSegBarrierActive: Atomic[bool]
+    gSegBarrierEntered: Atomic[bool]
+    gSegBarrierRelease: Atomic[bool]
+    gSegBarrierFailAfter: Atomic[bool]
+    gSegBarrierMatchExt: Atomic[int] # 0=.dat sync, 1=.idx.tmp sync, 2=.meta.tmp sync, 3=.dat/.tomb unlink, 4=.dat truncate
 
   proc barrierFaultHook(
       op: FsFaultOp, path: string, extra: string, arg: int64
   ): Result[void, CowError] {.gcsafe, raises: [].} =
     if op == ffSync and path.len >= 7 and path[path.len - 7 .. ^1] == "wal.cow":
+      let n = gGcSyncCount.fetchAdd(1, moAcquireRelease) + 1
       if gBarrierActive.exchange(false, moAcquireRelease):
         gBarrierEntered.store(true, moRelease)
         while not gBarrierRelease.load(moAcquire):
           sleep(1)
+      let failAt = gGcFailOnSyncNum.load(moAcquire)
+      if failAt > 0 and n == failAt:
+        return err(cowErr(cowIo, "injected group-commit wal fsync error"))
     ok()
+
+  proc gcWorker(a: GcWorkerArg) {.thread, gcsafe.} =
+    let vr = volumeById(a.volId)
+    if vr.isErr:
+      return
+    let v = vr.value
+    case a.op
+    of gwoPut:
+      let r = v.put("gc_k_" & $a.idx, "gc_v_" & $a.idx)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoPutBig4M:
+      const BigLen = 4 * 1024 * 1024
+      var bigVal = newString(BigLen)
+      let fillCh = char(ord('A') + (a.idx mod 26))
+      for i in 0 ..< BigLen:
+        bigVal[i] = fillCh
+      let r = v.put("gc_big_" & $a.idx, bigVal)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoDel:
+      let k = if a.idx == 0: "del_me" else: "never_existed"
+      let r = v.del(k)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+        if not a.delExisted.isNil:
+          a.delExisted[].store(r.value, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoBatch:
+      var b: WriteBatch
+      b.put("gc_b1", "vb1")
+      b.clone("gc_b1", "gc_b2")
+      let r = v.commit(b, flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoTxDisjoint:
+      # Thread-local VolumeTx created and committed strictly on this worker thread.
+      let txRes = v.beginTx()
+      if txRes.isErr:
+        if not a.errKind.isNil:
+          a.errKind[].store(ord(txRes.error.kind), moRelease)
+        return
+      let tx = txRes.value
+      let rd = tx.readString("tx_src")
+      if rd.isErr or rd.value != "tx-ok":
+        tx.abort()
+        return
+      tx.put("gc_tx_key", "tx-committed")
+      let r = tx.commit(flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoTxConflict:
+      # Thread-local VolumeTx reading and mutating "shared" to test intra-group OCC conflicts.
+      let txRes = v.beginTx()
+      if txRes.isErr:
+        if not a.errKind.isNil:
+          a.errKind[].store(ord(txRes.error.kind), moRelease)
+        return
+      let tx = txRes.value
+      let rd = tx.readString("shared")
+      if rd.isErr or rd.value != "v1":
+        tx.abort()
+        return
+      tx.put("shared", "from-tx" & $a.idx)
+      let r = tx.commit(flushNow = true, sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+    of gwoFlush:
+      let r = v.flush(sync = true)
+      if r.isOk:
+        a.okFlag[].store(true, moRelease)
+        if not a.flushSeq.isNil:
+          a.flushSeq[].store(r.value, moRelease)
+      elif not a.errKind.isNil:
+        a.errKind[].store(ord(r.error.kind), moRelease)
+
+  proc closeFlushOnFlush(
+      ctx: pointer, v: Volume, ev: VolumeFlushEvent
+  ) {.nimcall, gcsafe, raises: [].} =
+    let c = cast[ptr CloseFlushCtx](ctx)
+    discard c.flushesSeen.fetchAdd(1, moAcquireRelease)
+    if not c.closeDone.load(moAcquire):
+      discard c.flushesBeforeCloseDone.fetchAdd(1, moAcquireRelease)
+
+  proc closeFlushOnClose(
+      ctx: pointer, v: Volume
+  ): Result[void, CowError] {.nimcall, gcsafe, raises: [].} =
+    let c = cast[ptr CloseFlushCtx](ctx)
+    let fr = v.flush(sync = true)
+    c.closeFlushOk.store(fr.isOk, moRelease)
+    c.closeDone.store(true, moRelease)
+    ok()
+
+  proc reenterOnDrop(
+      ctx: pointer, s: SegmentStore, segId: uint64, totalBytes: uint64
+  ) {.nimcall, gcsafe, raises: [].} =
+    let c = cast[ptr DropReenterCtx](ctx)
+    discard c.dropsSeen.fetchAdd(1, moAcquireRelease)
+    if segId == 1'u64:
+      let mr = s.writeMeta("after_drop", @[byte(42)], sync = true)
+      c.writeMetaOk.store(mr.isOk, moRelease)
+      let ar = s.append(3'u64, "from-ondrop", sync = false)
+      c.appendOk.store(ar.isOk, moRelease)
+      let dr = s.dropSegment(2'u64)
+      c.cascadeOk.store(dr.isOk, moRelease)
+
+  proc segBarrierFaultHook(
+      op: FsFaultOp, path: string, extra: string, arg: int64
+  ): Result[void, CowError] {.gcsafe, raises: [].} =
+    let extMode = gSegBarrierMatchExt.load(moAcquire)
+    let matched =
+      if extMode == 0:
+        op == ffSync and path.len >= 4 and path[path.len - 4 .. ^1] == ".dat"
+      elif extMode == 1:
+        op == ffSync and path.len >= 8 and path[path.len - 8 .. ^1] == ".idx.tmp"
+      elif extMode == 2:
+        op == ffSync and path.len >= 9 and path[path.len - 9 .. ^1] == ".meta.tmp"
+      elif extMode == 3:
+        op == ffUnlink and (
+          (path.len >= 4 and path[path.len - 4 .. ^1] == ".dat") or
+          path.contains(".dat.tomb.")
+        )
+      else:
+        op == ffTruncate and path.len >= 4 and path[path.len - 4 .. ^1] == ".dat"
+    if matched and gSegBarrierActive.exchange(false, moAcquireRelease):
+      gSegBarrierEntered.store(true, moRelease)
+      while not gSegBarrierRelease.load(moAcquire):
+        sleep(1)
+      if gSegBarrierFailAfter.load(moAcquire):
+        return err(cowErr(cowIo, "injected segment barrier sync error"))
+    ok()
+
+  proc segBarrierWriter(a: SegBarrierArg) {.thread, gcsafe.} =
+    let sr = segmentStoreById(a.storeId)
+    if sr.isErr:
+      return
+    let s = sr.value
+    case a.op
+    of sboAppendSync:
+      let r = s.append(a.segId, "stalled-append-payload", sync = true)
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+    of sboSyncSegment:
+      let r = s.syncSegment(a.segId)
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+    of sboSealIndex:
+      var idxPayload = @[byte(1), byte(2), byte(3), byte(4)]
+      let r = s.sealIndex(a.segId, idxPayload, sync = true)
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+    of sboWriteMeta:
+      var metaPayload = @[byte(9), byte(8), byte(7), byte(6)]
+      let r = s.writeMeta("manifest", metaPayload, sync = true)
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+    of sboDropSegment:
+      let r = s.dropSegment(a.segId, syncDir = false)
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+    of sboIterRepair:
+      let r = s.iterRecords(
+        a.segId,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+      )
+      if r.isOk:
+        a.doneOk[].store(true, moRelease)
+
+  proc segIterReenterWorker(ctx: ptr SegIterRaceCtx) {.thread, gcsafe.} =
+    let sr = segmentStoreById(ctx.storeId)
+    if sr.isErr:
+      return
+    let s = sr.value
+    discard s.iterRecords(
+      1'u64,
+      proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+        ctx.inCb.store(true, moRelease)
+        while not ctx.allowExitCb.load(moAcquire):
+          sleep(1)
+        # Re-enter writer path (`append`) while concurrent `crash()` / `closeChecked()`
+        # is draining `activeIters`: MUST NOT AB-BA deadlock on `writeLock`!
+        discard s.append(2'u64, "from-iter-cb")
+        ctx.appendDone.store(true, moRelease)
+        false
+    )
+
+  proc segCrashWorker(storeId: uint32) {.thread, gcsafe.} =
+    let sr = segmentStoreById(storeId)
+    if sr.isOk:
+      discard sr.value.crash()
+
+  proc segCloseWorker(storeId: uint32) {.thread, gcsafe.} =
+    let sr = segmentStoreById(storeId)
+    if sr.isOk:
+      discard sr.value.closeChecked()
 
   proc syncBarrierWriter(a: SyncBarrierArg) {.thread, gcsafe.} =
     let vr = volumeById(a.volId)
@@ -1101,3 +1368,1056 @@ when compileOption("threads"):
       check doneOk.load(moAcquire)
       check v.readString("k3").get() == "v3"
       check v.keys() == @["k3", "seed"]
+
+    test "SegmentStore readers complete unblocked during stalled append/syncSegment/sealIndex/writeMeta ffSync":
+      let dir = getTempDir() / ("nim_cow_seg_locksplit_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gSegBarrierRelease.store(true, moRelease)
+        gSegBarrierActive.store(false, moRelease)
+        gSegBarrierFailAfter.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      let loc1 = s.append(1'u64, "sealed-rec-payload", sync = true).get()
+      s.sealIndex(1'u64, @[byte(10), byte(20), byte(30), byte(40)], sync = true).get()
+      s.writeMeta("m1", @[byte(77), byte(88)], sync = true).get()
+      let loc2 = s.append(2'u64, "live-seg-seed", sync = false).get()
+
+      template verifyReadersUnblocked(opKind: SegBarrierOp, targetSeg: uint64, extMode: int) =
+        block:
+          let preSeg2Bytes = s.segmentDataBytes(2'u64)
+          gSegBarrierMatchExt.store(extMode, moRelease)
+          gSegBarrierFailAfter.store(false, moRelease)
+          gSegBarrierEntered.store(false, moRelease)
+          gSegBarrierRelease.store(false, moRelease)
+          gSegBarrierActive.store(true, moRelease)
+          setFsFaultHook(segBarrierFaultHook)
+
+          var doneOk: Atomic[bool]
+          doneOk.store(false, moRelease)
+          var thr: Thread[SegBarrierArg]
+          var joined = false
+          createThread(thr, segBarrierWriter, SegBarrierArg(
+            storeId: s.id, op: opKind, segId: targetSeg, doneOk: addr doneOk
+          ))
+          defer:
+            gSegBarrierRelease.store(true, moRelease)
+            if not joined:
+              joined = true
+              joinThread(thr)
+            setFsFaultHook(nil)
+
+          while not gSegBarrierEntered.load(moAcquire):
+            sleep(1)
+
+          # While writer is parked inside ffSync, EVERY read/metadata/index/stat
+          # operation MUST complete immediately without stalling!
+          check s.readString(loc1).get() == "sealed-rec-payload"
+          check s.readString(loc2).get() == "live-seg-seed"
+          check s.readIndex(1'u64).get() == @[byte(10), byte(20), byte(30), byte(40)]
+          check s.preadIndexBody(1'u64, 1'i64, 2).get() == @[byte(20), byte(30)]
+          check s.hasMeta("m1")
+          check s.readMeta("m1").get() == @[byte(77), byte(88)]
+          check s.hasIndex(1'u64)
+          check s.listSegments().len >= 2
+          check s.totalBytes() > 0'u64
+          if opKind == sboAppendSync:
+            # Uncommitted append MUST NOT bump segmentDataBytes before fsync completes!
+            check s.segmentDataBytes(2'u64) == preSeg2Bytes
+
+          gSegBarrierRelease.store(true, moRelease)
+          joined = true
+          joinThread(thr)
+          setFsFaultHook(nil)
+          check doneOk.load(moAcquire)
+
+      # 1. append(sync = true) stalled on .dat ffSync
+      verifyReadersUnblocked(sboAppendSync, 2'u64, 0)
+      # 2. syncSegment() stalled on .dat ffSync
+      discard s.append(2'u64, "unsynced-rec", sync = false).get()
+      verifyReadersUnblocked(sboSyncSegment, 2'u64, 0)
+      # 3. sealIndex() stalled on .idx.tmp ffSync
+      verifyReadersUnblocked(sboSealIndex, 2'u64, 1)
+      # 4. writeMeta() stalled on .meta.tmp ffSync
+      verifyReadersUnblocked(sboWriteMeta, 0'u64, 2)
+      check s.readMeta("manifest").get() == @[byte(9), byte(8), byte(7), byte(6)]
+      # 5. dropSegment() stalled on .dat / tombstone ffUnlink (readers on seg 1 & 2 stay unblocked!)
+      discard s.append(3'u64, "victim-to-drop", sync = false).get()
+      verifyReadersUnblocked(sboDropSegment, 3'u64, 3)
+      check not (3'u64 in s.listSegments())
+      # 6. iterRecords() tail repair stalled on .dat ffTruncate (POSIX runs ftruncate unlocked!)
+      when not defined(windows):
+        discard s.append(4'u64, "repair-target", sync = true).get()
+        s.crash(corruptTail = true, corruptSegId = 4'u64).get()
+        verifyReadersUnblocked(sboIterRepair, 4'u64, 4)
+        check s.append(4'u64, "after-repair", sync = true).isOk
+
+    test "SegmentStore verifyExternalChanges=true read of repaired segment succeeds during stalled and failed ffTruncate":
+      when not defined(windows):
+        let dir = getTempDir() / ("nim_cow_seg_verext_trunc_" & $getCurrentProcessId())
+        if dirExists(dir): removeDir(dir)
+        defer:
+          gSegBarrierRelease.store(true, moRelease)
+          gSegBarrierActive.store(false, moRelease)
+          gSegBarrierFailAfter.store(false, moRelease)
+          resetHooks()
+          if dirExists(dir): removeDir(dir)
+
+        let s = openSegmentStore(dir, verifyExternalChanges = true).get()
+        defer: s.close()
+        let loc4 = s.append(4'u64, "valid-prefix-payload", sync = true).get()
+        s.crash(corruptTail = true, corruptSegId = 4'u64).get()
+
+        # Case 1: Fail ffTruncate after stalling — reading loc4 DURING the stall AND
+        # AFTER ffTruncate fails must both succeed (no spurious cowCorrupt!).
+        gSegBarrierMatchExt.store(4, moRelease)
+        gSegBarrierFailAfter.store(true, moRelease)
+        gSegBarrierEntered.store(false, moRelease)
+        gSegBarrierRelease.store(false, moRelease)
+        gSegBarrierActive.store(true, moRelease)
+        setFsFaultHook(segBarrierFaultHook)
+
+        var doneOk: Atomic[bool]
+        doneOk.store(false, moRelease)
+        var thr: Thread[SegBarrierArg]
+        var joined = false
+        createThread(thr, segBarrierWriter, SegBarrierArg(
+          storeId: s.id, op: sboIterRepair, segId: 4'u64, doneOk: addr doneOk
+        ))
+        defer:
+          gSegBarrierRelease.store(true, moRelease)
+          if not joined:
+            joined = true
+            joinThread(thr)
+          setFsFaultHook(nil)
+
+        while not gSegBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        check s.readString(loc4).get() == "valid-prefix-payload"
+
+        gSegBarrierRelease.store(true, moRelease)
+        joined = true
+        joinThread(thr)
+        setFsFaultHook(nil)
+        gSegBarrierFailAfter.store(false, moRelease)
+        check not doneOk.load(moAcquire) # ffTruncate failed cleanly
+
+        # Reading loc4 after failed ffTruncate must STILL succeed (tracked size restored!).
+        check s.readString(loc4).get() == "valid-prefix-payload"
+
+        # Retry iterRecords cleanly -> truncates torn tail & unpoisons segment 4!
+        let rec = s.iterRecords(
+          4'u64,
+          proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+        ).get()
+        check rec.count == 1 and rec.truncatedTail
+        check s.readString(loc4).get() == "valid-prefix-payload"
+        check s.append(4'u64, "post-repair", sync = true).isOk
+
+    test "SegmentStore verifyExternalChanges=true read succeeds during live stalled append(sync=true) and after rollback":
+      let dir = getTempDir() / ("nim_cow_seg_verext_race_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gSegBarrierRelease.store(true, moRelease)
+        gSegBarrierActive.store(false, moRelease)
+        gSegBarrierFailAfter.store(false, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      let s = openSegmentStore(dir, verifyExternalChanges = true).get()
+      defer: s.close()
+      let locSeed = s.append(1'u64, "verify-ext-seed", sync = true).get()
+
+      # Part A: concurrent verifyExternalChanges=true read while append(sync=true)
+      # has grown .dat on disk and is parked inside ffSync -> MUST NOT report cowCorrupt!
+      block:
+        gSegBarrierMatchExt.store(0, moRelease)
+        gSegBarrierFailAfter.store(false, moRelease)
+        gSegBarrierEntered.store(false, moRelease)
+        gSegBarrierRelease.store(false, moRelease)
+        gSegBarrierActive.store(true, moRelease)
+        setFsFaultHook(segBarrierFaultHook)
+
+        var doneOk: Atomic[bool]
+        doneOk.store(false, moRelease)
+        var thr: Thread[SegBarrierArg]
+        var joined = false
+        createThread(thr, segBarrierWriter, SegBarrierArg(
+          storeId: s.id, op: sboAppendSync, segId: 1'u64, doneOk: addr doneOk
+        ))
+        defer:
+          gSegBarrierRelease.store(true, moRelease)
+          if not joined:
+            joined = true
+            joinThread(thr)
+          setFsFaultHook(nil)
+
+        while not gSegBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        check s.readString(locSeed).get() == "verify-ext-seed"
+
+        gSegBarrierRelease.store(true, moRelease)
+        joined = true
+        joinThread(thr)
+        setFsFaultHook(nil)
+        check doneOk.load(moAcquire)
+
+      # Part B: append(sync=true) fails on ffSync -> rolls back + poisons seg 1;
+      # concurrent read during stalled ffSync STILL succeeds cleanly without false cowCorrupt!
+      block:
+        gSegBarrierMatchExt.store(0, moRelease)
+        gSegBarrierFailAfter.store(true, moRelease)
+        gSegBarrierEntered.store(false, moRelease)
+        gSegBarrierRelease.store(false, moRelease)
+        gSegBarrierActive.store(true, moRelease)
+        setFsFaultHook(segBarrierFaultHook)
+
+        var doneOk: Atomic[bool]
+        doneOk.store(false, moRelease)
+        var thr: Thread[SegBarrierArg]
+        var joined = false
+        createThread(thr, segBarrierWriter, SegBarrierArg(
+          storeId: s.id, op: sboAppendSync, segId: 1'u64, doneOk: addr doneOk
+        ))
+        defer:
+          gSegBarrierRelease.store(true, moRelease)
+          if not joined:
+            joined = true
+            joinThread(thr)
+          setFsFaultHook(nil)
+
+        while not gSegBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        check s.readString(locSeed).get() == "verify-ext-seed"
+
+        gSegBarrierRelease.store(true, moRelease)
+        joined = true
+        joinThread(thr)
+        setFsFaultHook(nil)
+        check not doneOk.load(moAcquire)
+        # Segment 1 is poisoned after fsync failure, while existing committed record
+        # remains intact on disk at its rolled-back size.
+        check s.readString(locSeed).get() == "verify-ext-seed"
+
+    test "SegmentStore crash() and closeChecked() racing with iterRecords callback calling append() never deadlock":
+      let dir = getTempDir() / ("nim_cow_seg_iter_abba_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+
+      # Case 1: crash() waiting on activeIters while iterRecords callback calls append()
+      block:
+        let s = openSegmentStore(dir, deleteData = true).get()
+        defer: s.close()
+        discard s.append(1'u64, "rec1", sync = true).get()
+
+        var ctx = SegIterRaceCtx(storeId: s.id)
+        ctx.inCb.store(false, moRelease)
+        ctx.allowExitCb.store(false, moRelease)
+        ctx.appendDone.store(false, moRelease)
+
+        var iterThr: Thread[ptr SegIterRaceCtx]
+        var crashThr: Thread[uint32]
+        var iterStarted = false
+        var crashStarted = false
+        defer:
+          ctx.allowExitCb.store(true, moRelease)
+          if iterStarted:
+            joinThread(iterThr)
+          if crashStarted:
+            joinThread(crashThr)
+        createThread(iterThr, segIterReenterWorker, addr ctx)
+        iterStarted = true
+        while not ctx.inCb.load(moAcquire):
+          sleep(1)
+        createThread(crashThr, segCrashWorker, s.id)
+        crashStarted = true
+        sleep(20)
+        ctx.allowExitCb.store(true, moRelease)
+        joinThread(iterThr)
+        iterStarted = false
+        joinThread(crashThr)
+        crashStarted = false
+        check ctx.appendDone.load(moAcquire)
+
+      # Case 2: closeChecked() waiting on activeIters while iterRecords callback calls append()
+      block:
+        let s = openSegmentStore(dir, deleteData = true).get()
+        discard s.append(1'u64, "rec1", sync = true).get()
+
+        var ctx = SegIterRaceCtx(storeId: s.id)
+        ctx.inCb.store(false, moRelease)
+        ctx.allowExitCb.store(false, moRelease)
+        ctx.appendDone.store(false, moRelease)
+
+        var iterThr: Thread[ptr SegIterRaceCtx]
+        var closeThr: Thread[uint32]
+        var iterStarted = false
+        var closeStarted = false
+        defer:
+          ctx.allowExitCb.store(true, moRelease)
+          if iterStarted:
+            joinThread(iterThr)
+          if closeStarted:
+            joinThread(closeThr)
+        createThread(iterThr, segIterReenterWorker, addr ctx)
+        iterStarted = true
+        while not ctx.inCb.load(moAcquire):
+          sleep(1)
+        createThread(closeThr, segCloseWorker, s.id)
+        closeStarted = true
+        sleep(20)
+        ctx.allowExitCb.store(true, moRelease)
+        joinThread(iterThr)
+        iterStarted = false
+        joinThread(closeThr)
+        closeStarted = false
+        check ctx.appendDone.load(moAcquire)
+
+    test "Volume group commit coalesces 8 concurrent writers (put, del, commit, VolumeTx, flush) into 1 combined ffSync":
+      let dir = getTempDir() / ("nim_cow_gc_coalesce_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      block:
+        let v = openVolume(dir, syncOnWrite = true).get()
+        defer: v.close()
+        discard v.put("del_me", "to-delete").get()
+        discard v.put("tx_src", "tx-ok").get()
+        let baseSeq = v.stats().durableFrameSeq
+
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+
+        var leadOk: Atomic[bool]
+        leadOk.store(false, moRelease)
+        var leadThr: Thread[GcWorkerArg]
+        var joinedLead = false
+        createThread(leadThr, gcWorker, GcWorkerArg(
+          volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk
+        ))
+
+        var peerOk: array[8, Atomic[bool]]
+        var delExist0, delExist1: Atomic[bool]
+        var flushSeqOut: Atomic[uint64]
+        var peers: array[8, Thread[GcWorkerArg]]
+        var peersStarted = false
+        defer:
+          gBarrierRelease.store(true, moRelease)
+          if not joinedLead:
+            joinedLead = true
+            joinThread(leadThr)
+          if peersStarted:
+            for i in 0 ..< 8:
+              joinThread(peers[i])
+          setFsFaultHook(nil)
+
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        # Leader 0 is stalled inside ffSync #1. Enqueue 8 diverse writers concurrently!
+        for i in 0 ..< 8:
+          peerOk[i].store(false, moRelease)
+        delExist0.store(false, moRelease)
+        delExist1.store(true, moRelease)
+        flushSeqOut.store(0'u64, moRelease)
+        createThread(peers[0], gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 1, okFlag: addr peerOk[0]))
+        createThread(peers[1], gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 2, okFlag: addr peerOk[1]))
+        createThread(peers[2], gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 3, okFlag: addr peerOk[2]))
+        createThread(peers[3], gcWorker, GcWorkerArg(volId: v.id, op: gwoDel, idx: 0, okFlag: addr peerOk[3], delExisted: addr delExist0))
+        createThread(peers[4], gcWorker, GcWorkerArg(volId: v.id, op: gwoDel, idx: 1, okFlag: addr peerOk[4], delExisted: addr delExist1))
+        createThread(peers[5], gcWorker, GcWorkerArg(volId: v.id, op: gwoBatch, idx: 5, okFlag: addr peerOk[5]))
+        createThread(peers[6], gcWorker, GcWorkerArg(volId: v.id, op: gwoTxDisjoint, idx: 6, okFlag: addr peerOk[6]))
+        createThread(peers[7], gcWorker, GcWorkerArg(volId: v.id, op: gwoFlush, idx: 7, okFlag: addr peerOk[7], flushSeq: addr flushSeqOut))
+        peersStarted = true
+
+        # Deterministically wait until all 8 peers are actually queued in gcHead!
+        while v.groupCommitQueueLen() < 8:
+          sleep(1)
+
+        gBarrierRelease.store(true, moRelease)
+        joinedLead = true
+        joinThread(leadThr)
+        for i in 0 ..< 8:
+          joinThread(peers[i])
+        peersStarted = false
+        setFsFaultHook(nil)
+
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 8:
+          check peerOk[i].load(moAcquire)
+        check delExist0.load(moAcquire) == true
+        check delExist1.load(moAcquire) == false
+        # 1 ffSync for Leader 0 + 1 SINGLE combined ffSync for all 8 queued peers!
+        check gGcSyncCount.load(moAcquire) == 2
+        check v.stats().durableFrameSeq == baseSeq + 2'u64
+        check flushSeqOut.load(moAcquire) == baseSeq + 2'u64
+        check v.stats().liveSnapshots == 0
+        check not v.exists("del_me")
+        check v.readString("gc_k_0").get() == "gc_v_0"
+        check v.readString("gc_k_1").get() == "gc_v_1"
+        check v.readString("gc_k_2").get() == "gc_v_2"
+        check v.readString("gc_k_3").get() == "gc_v_3"
+        check v.readString("gc_b1").get() == "vb1"
+        check v.readString("gc_b2").get() == "vb1"
+        check v.readString("gc_tx_key").get() == "tx-committed"
+
+      # Reopen from disk to prove the single coalesced WAL frame replays cleanly!
+      let v2 = openVolume(dir).get()
+      defer: v2.close()
+      check not v2.exists("del_me")
+      check v2.readString("gc_k_0").get() == "gc_v_0"
+      check v2.readString("gc_k_1").get() == "gc_v_1"
+      check v2.readString("gc_k_2").get() == "gc_v_2"
+      check v2.readString("gc_k_3").get() == "gc_v_3"
+      check v2.readString("gc_b1").get() == "vb1"
+      check v2.readString("gc_b2").get() == "vb1"
+      check v2.readString("gc_tx_key").get() == "tx-committed"
+
+    test "Volume group commit fsyncgate failure poisons WAL and leaves zero ghost writes across all waiting writers":
+      let dir = getTempDir() / ("nim_cow_gc_fsyncgate_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      block:
+        let v = openVolume(dir, syncOnWrite = true).get()
+        defer: v.close()
+        discard v.put("keep", "intact").get()
+
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(2, moRelease) # Fail the combined group's ffSync #2!
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+
+        var leadOk: Atomic[bool]
+        leadOk.store(false, moRelease)
+        var leadThr: Thread[GcWorkerArg]
+        var joinedLead = false
+        var pOk: array[4, Atomic[bool]]
+        var pErr: array[4, Atomic[int]]
+        var peers: array[4, Thread[GcWorkerArg]]
+        var peersStarted = false
+        createThread(leadThr, gcWorker, GcWorkerArg(
+          volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk
+        ))
+        defer:
+          gBarrierRelease.store(true, moRelease)
+          if not joinedLead:
+            joinedLead = true
+            joinThread(leadThr)
+          if peersStarted:
+            for i in 0 ..< 4:
+              joinThread(peers[i])
+          setFsFaultHook(nil)
+          gGcFailOnSyncNum.store(0, moRelease)
+
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        for i in 0 ..< 4:
+          pOk[i].store(false, moRelease)
+          pErr[i].store(-1, moRelease)
+        createThread(peers[0], gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 11, okFlag: addr pOk[0], errKind: addr pErr[0]))
+        createThread(peers[1], gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 12, okFlag: addr pOk[1], errKind: addr pErr[1]))
+        createThread(peers[2], gcWorker, GcWorkerArg(volId: v.id, op: gwoBatch, idx: 13, okFlag: addr pOk[2], errKind: addr pErr[2]))
+        createThread(peers[3], gcWorker, GcWorkerArg(volId: v.id, op: gwoFlush, idx: 14, okFlag: addr pOk[3], errKind: addr pErr[3]))
+        peersStarted = true
+        while v.groupCommitQueueLen() < 4:
+          sleep(1)
+
+        gBarrierRelease.store(true, moRelease)
+        joinedLead = true
+        joinThread(leadThr)
+        for i in 0 ..< 4:
+          joinThread(peers[i])
+        peersStarted = false
+        setFsFaultHook(nil)
+        gGcFailOnSyncNum.store(0, moRelease)
+
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 4:
+          check not pOk[i].load(moAcquire)
+          check pErr[i].load(moAcquire) == ord(cowIo)
+        check v.stats().walPoisoned
+        check v.readString("keep").get() == "intact"
+        check v.readString("gc_k_0").get() == "gc_v_0"
+        check not v.exists("gc_k_11")
+        check not v.exists("gc_k_12")
+        check not v.exists("gc_b1")
+        check not v.exists("gc_b2")
+
+      let vReopen = openVolume(dir).get()
+      defer: vReopen.close()
+      check vReopen.readString("keep").get() == "intact"
+      check vReopen.readString("gc_k_0").get() == "gc_v_0"
+      check not vReopen.exists("gc_k_11")
+      check not vReopen.exists("gc_b1")
+
+    test "Volume group commit isolates intra-group maxKeys cowFull and VolumeTx cowVersionMismatch without aborting peers":
+      let dir = getTempDir() / ("nim_cow_gc_isolate_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      let v = openVolume(dir, maxKeys = 3'u64, syncOnWrite = true).get()
+      defer: v.close()
+      discard v.put("shared", "v1").get() # 1 / 3 keys
+
+      gGcSyncCount.store(0, moRelease)
+      gGcFailOnSyncNum.store(0, moRelease)
+      gBarrierEntered.store(false, moRelease)
+      gBarrierRelease.store(false, moRelease)
+      gBarrierActive.store(true, moRelease)
+      setFsFaultHook(barrierFaultHook)
+
+      # Leader 0 inserts key 2 / 3 ("gc_k_0") and stalls in ffSync #1.
+      var leadOk: Atomic[bool]
+      leadOk.store(false, moRelease)
+      var leadThr: Thread[GcWorkerArg]
+      var joinedLead = false
+      var pOk: array[4, Atomic[bool]]
+      var pErr: array[4, Atomic[int]]
+      var peers: array[4, Thread[GcWorkerArg]]
+      var peersStarted = false
+      createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        if not joinedLead:
+          joinedLead = true
+          joinThread(leadThr)
+        if peersStarted:
+          for i in 0 ..< 4:
+            joinThread(peers[i])
+        setFsFaultHook(nil)
+
+      while not gBarrierEntered.load(moAcquire):
+        sleep(1)
+
+      # Queue 4 peers (all VolumeTxs created & committed thread-locally!):
+      # - 2 new-key puts ("gc_k_1", "gc_k_2"): exactly 1 fills slot 3/3, 1 gets cowFull!
+      # - 2 conflicting VolumeTxs on "shared": exactly 1 commits, 1 gets cowVersionMismatch!
+      for i in 0 ..< 4:
+        pOk[i].store(false, moRelease)
+        pErr[i].store(-1, moRelease)
+      createThread(peers[0], gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 1, okFlag: addr pOk[0], errKind: addr pErr[0]))
+      createThread(peers[1], gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 2, okFlag: addr pOk[1], errKind: addr pErr[1]))
+      createThread(peers[2], gcWorker, GcWorkerArg(volId: v.id, op: gwoTxConflict, idx: 1, okFlag: addr pOk[2], errKind: addr pErr[2]))
+      createThread(peers[3], gcWorker, GcWorkerArg(volId: v.id, op: gwoTxConflict, idx: 2, okFlag: addr pOk[3], errKind: addr pErr[3]))
+      peersStarted = true
+      while v.groupCommitQueueLen() < 4:
+        sleep(1)
+
+      gBarrierRelease.store(true, moRelease)
+      joinedLead = true
+      joinThread(leadThr)
+      for i in 0 ..< 4:
+        joinThread(peers[i])
+      peersStarted = false
+      setFsFaultHook(nil)
+
+      check leadOk.load(moAcquire)
+      check gGcSyncCount.load(moAcquire) == 2
+      let putOkCount = (if pOk[0].load(moAcquire): 1 else: 0) + (if pOk[1].load(moAcquire): 1 else: 0)
+      let putFullCount = (if pErr[0].load(moAcquire) == ord(cowFull): 1 else: 0) +
+                         (if pErr[1].load(moAcquire) == ord(cowFull): 1 else: 0)
+      check putOkCount == 1
+      check putFullCount == 1
+
+      let txOkCount = (if pOk[2].load(moAcquire): 1 else: 0) + (if pOk[3].load(moAcquire): 1 else: 0)
+      let txConflictCount = (if pErr[2].load(moAcquire) == ord(cowVersionMismatch): 1 else: 0) +
+                            (if pErr[3].load(moAcquire) == ord(cowVersionMismatch): 1 else: 0)
+      check txOkCount == 1
+      check txConflictCount == 1
+      check v.stats().liveKeys == 3
+      check v.stats().liveSnapshots == 0
+      let sharedVal = v.readString("shared").get()
+      check sharedVal == "from-tx1" or sharedVal == "from-tx2"
+
+    test "Volume group commit drains every follower onWrite and leader onFlush before racing close() onClose":
+      let dir = getTempDir() / ("nim_cow_gc_close_order_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      var hctx: CloseHookOrderCtx
+      let v = openVolume(
+        dir,
+        syncOnWrite = true,
+        hooks = VolumeHooks(
+          ctx: addr hctx,
+          onWrite: orderOnWrite,
+          onFlush: orderOnFlush,
+          onClose: orderOnClose,
+        ),
+      ).get()
+
+      gGcSyncCount.store(0, moRelease)
+      gGcFailOnSyncNum.store(0, moRelease)
+      gBarrierEntered.store(false, moRelease)
+      gBarrierRelease.store(false, moRelease)
+      gBarrierActive.store(true, moRelease)
+      setFsFaultHook(barrierFaultHook)
+
+      var leadOk: Atomic[bool]
+      leadOk.store(false, moRelease)
+      var leadThr: Thread[GcWorkerArg]
+      var joinedLead = false
+      var pOk: array[3, Atomic[bool]]
+      var peers: array[3, Thread[GcWorkerArg]]
+      var peersStarted = false
+      var closerThr: Thread[uint32]
+      var closerStarted = false
+      createThread(leadThr, gcWorker, GcWorkerArg(volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk))
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        if not joinedLead:
+          joinedLead = true
+          joinThread(leadThr)
+        if peersStarted:
+          for i in 0 ..< 3:
+            joinThread(peers[i])
+        if closerStarted:
+          joinThread(closerThr)
+        setFsFaultHook(nil)
+
+      while not gBarrierEntered.load(moAcquire):
+        sleep(1)
+
+      for i in 0 ..< 3:
+        pOk[i].store(false, moRelease)
+        createThread(peers[i], gcWorker, GcWorkerArg(
+          volId: v.id, op: gwoPut, idx: i + 1, okFlag: addr pOk[i]
+        ))
+      peersStarted = true
+      while v.groupCommitQueueLen() < 3:
+        sleep(1)
+
+      # Release Leader 0 and race close() while peers commit!
+      createThread(closerThr, syncBarrierCloser, v.id)
+      closerStarted = true
+      sleep(5)
+      gBarrierRelease.store(true, moRelease)
+      joinedLead = true
+      joinThread(leadThr)
+      for i in 0 ..< 3:
+        joinThread(peers[i])
+      peersStarted = false
+      joinThread(closerThr)
+      closerStarted = false
+      setFsFaultHook(nil)
+
+      check leadOk.load(moAcquire)
+      check hctx.closeSeen.load(moAcquire)
+      check not hctx.sawWriteAfterClose.load(moAcquire)
+      check not hctx.sawFlushAfterClose.load(moAcquire)
+      let committedCount = 1 +
+        (if pOk[0].load(moAcquire): 1 else: 0) +
+        (if pOk[1].load(moAcquire): 1 else: 0) +
+        (if pOk[2].load(moAcquire): 1 else: 0)
+      check hctx.writesSeen.load(moAcquire) == committedCount
+
+      # Also verify empty commit(flushNow = false) on closed syncOnWrite volume returns cowClosed!
+      var emptyBatch: WriteBatch
+      let closedEmpty = v.commit(emptyBatch, flushNow = false)
+      check closedEmpty.isErr and closedEmpty.error.kind == cowClosed
+
+    test "Volume onClose flush(sync = true) delivers final onFlush synchronously even when external writers race":
+      let dir = getTempDir() / ("nim_cow_onclose_flush_race_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+
+      for round in 0 ..< 5:
+        var ctx: CloseFlushCtx
+        let v = openVolume(
+          dir,
+          deleteData = true,
+          syncOnWrite = false,
+          hooks = VolumeHooks(
+            ctx: addr ctx,
+            onFlush: closeFlushOnFlush,
+            onClose: closeFlushOnClose,
+          ),
+        ).get()
+        discard v.put("buffered", "must-flush-on-close").get()
+
+        # Spawn external writers hammering flush(sync = true) while close() runs onClose -> flush(sync = true).
+        var pOk: array[4, Atomic[bool]]
+        var peers: array[4, Thread[GcWorkerArg]]
+        for i in 0 ..< 4:
+          pOk[i].store(false, moRelease)
+          createThread(peers[i], gcWorker, GcWorkerArg(
+            volId: v.id, op: gwoFlush, idx: i, okFlag: addr pOk[i]
+          ))
+        let cr = v.closeChecked(flushFirst = false)
+        for i in 0 ..< 4:
+          joinThread(peers[i])
+        check cr.isOk
+        check ctx.closeFlushOk.load(moAcquire)
+        # Either an external flusher flushed before close, or onClose flushed synchronously;
+        # in all cases onFlush MUST have fired strictly before onClose completed!
+        check ctx.flushesBeforeCloseDone.load(moAcquire) >= 1
+        check ctx.flushesSeen.load(moAcquire) == ctx.flushesBeforeCloseDone.load(moAcquire)
+
+    test "SegmentStore onDrop hook runs outside writeLock so re-entrant writeMeta, append, and cascading dropSegment never deadlock":
+      let dir = getTempDir() / ("nim_cow_seg_ondrop_reenter_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+
+      for useDisk in [false, true]:
+        var ctx: DropReenterCtx
+        let s = openSegmentStore(
+          dir = if useDisk: dir else: "",
+          deleteData = useDisk,
+          hooks = SegmentHooks(ctx: addr ctx, onDrop: reenterOnDrop),
+        ).get()
+        defer: s.close()
+        discard s.append(1'u64, "seg1", sync = false).get()
+        discard s.append(2'u64, "seg2", sync = false).get()
+        s.dropSegment(1'u64).get()
+        check ctx.dropsSeen.load(moAcquire) == 2
+        check ctx.writeMetaOk.load(moAcquire)
+        check ctx.appendOk.load(moAcquire)
+        check ctx.cascadeOk.load(moAcquire)
+        check s.readMeta("after_drop").get() == @[byte(42)]
+        check s.listSegments() == @[3'u64]
+
+    test "Volume group commit prevents speculative gckDel dirty-read on fsyncgate EIO and walPoisoned":
+      let dir = getTempDir() / ("nim_cow_gc_del_eio_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      block:
+        let v = openVolume(dir, syncOnWrite = true).get()
+        defer: v.close()
+        discard v.put("del_me", "still-alive").get()
+
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(2, moRelease) # Fail combined group's ffSync #2 with EIO!
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+
+        var leadOk: Atomic[bool]
+        leadOk.store(false, moRelease)
+        var leadThr: Thread[GcWorkerArg]
+        var joinedLead = false
+        var pOk: array[3, Atomic[bool]]
+        var pErr: array[3, Atomic[int]]
+        var pExisted: array[3, Atomic[bool]]
+        var peers: array[3, Thread[GcWorkerArg]]
+        var peersStarted = false
+        createThread(leadThr, gcWorker, GcWorkerArg(
+          volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk
+        ))
+        defer:
+          gBarrierRelease.store(true, moRelease)
+          if not joinedLead:
+            joinedLead = true
+            joinThread(leadThr)
+          if peersStarted:
+            for i in 0 ..< 3:
+              joinThread(peers[i])
+          setFsFaultHook(nil)
+          gGcFailOnSyncNum.store(0, moRelease)
+
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        for i in 0 ..< 3:
+          pOk[i].store(false, moRelease)
+          pErr[i].store(-1, moRelease)
+          pExisted[i].store(true, moRelease)
+        # Two concurrent del("del_me") + one del("never_existed") coalesced in one group!
+        createThread(peers[0], gcWorker, GcWorkerArg(
+          volId: v.id, op: gwoDel, idx: 0, okFlag: addr pOk[0], errKind: addr pErr[0], delExisted: addr pExisted[0]
+        ))
+        createThread(peers[1], gcWorker, GcWorkerArg(
+          volId: v.id, op: gwoDel, idx: 0, okFlag: addr pOk[1], errKind: addr pErr[1], delExisted: addr pExisted[1]
+        ))
+        createThread(peers[2], gcWorker, GcWorkerArg(
+          volId: v.id, op: gwoDel, idx: 1, okFlag: addr pOk[2], errKind: addr pErr[2], delExisted: addr pExisted[2]
+        ))
+        peersStarted = true
+        while v.groupCommitQueueLen() < 3:
+          sleep(1)
+
+        gBarrierRelease.store(true, moRelease)
+        joinedLead = true
+        joinThread(leadThr)
+        for i in 0 ..< 3:
+          joinThread(peers[i])
+        peersStarted = false
+        setFsFaultHook(nil)
+        gGcFailOnSyncNum.store(0, moRelease)
+
+        check leadOk.load(moAcquire)
+        # BOTH concurrent del("del_me") peers MUST fail with cowIo (zero dirty-read ok(false))!
+        check not pOk[0].load(moAcquire)
+        check pErr[0].load(moAcquire) == ord(cowIo)
+        check not pOk[1].load(moAcquire)
+        check pErr[1].load(moAcquire) == ord(cowIo)
+        # Genuinely absent key still returns ok(false)!
+        check pOk[2].load(moAcquire)
+        check pExisted[2].load(moAcquire) == false
+        check v.stats().walPoisoned
+        check v.readString("del_me").get() == "still-alive"
+
+        # Pre-existing walPoisoned: del("del_me") and put fail with cowIo; del("never_existed") -> ok(false).
+        let dLive = v.del("del_me")
+        check dLive.isErr and dLive.error.kind == cowIo
+        let dMiss = v.del("never_existed")
+        check dMiss.isOk and dMiss.value == false
+        let pAfter = v.put("after_poison", "nope")
+        check pAfter.isErr and pAfter.error.kind == cowIo
+
+      let vReopen = openVolume(dir).get()
+      defer: vReopen.close()
+      check vReopen.readString("del_me").get() == "still-alive"
+      check not vReopen.exists("after_poison")
+
+    test "Volume group commit splits >16 MiB queued payload cleanly into multiple WAL frames":
+      let dir = getTempDir() / ("nim_cow_gc_split16m_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        gBarrierRelease.store(true, moRelease)
+        gBarrierActive.store(false, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      block:
+        let v = openVolume(dir, syncOnWrite = true).get()
+        defer: v.close()
+        let baseSeq = v.stats().durableFrameSeq
+
+        gGcSyncCount.store(0, moRelease)
+        gGcFailOnSyncNum.store(0, moRelease)
+        gBarrierEntered.store(false, moRelease)
+        gBarrierRelease.store(false, moRelease)
+        gBarrierActive.store(true, moRelease)
+        setFsFaultHook(barrierFaultHook)
+
+        var leadOk: Atomic[bool]
+        leadOk.store(false, moRelease)
+        var leadThr: Thread[GcWorkerArg]
+        var joinedLead = false
+        var pOk: array[5, Atomic[bool]]
+        var peers: array[5, Thread[GcWorkerArg]]
+        var peersStarted = false
+        createThread(leadThr, gcWorker, GcWorkerArg(
+          volId: v.id, op: gwoPut, idx: 0, okFlag: addr leadOk
+        ))
+        defer:
+          gBarrierRelease.store(true, moRelease)
+          if not joinedLead:
+            joinedLead = true
+            joinThread(leadThr)
+          if peersStarted:
+            for i in 0 ..< 5:
+              joinThread(peers[i])
+          setFsFaultHook(nil)
+
+        while not gBarrierEntered.load(moAcquire):
+          sleep(1)
+
+        # Queue 5 x 4 MiB = 20 MiB (> GroupCommitMaxPayloadBytes = 16 MiB) behind Leader 0!
+        for i in 0 ..< 5:
+          pOk[i].store(false, moRelease)
+          createThread(peers[i], gcWorker, GcWorkerArg(
+            volId: v.id, op: gwoPutBig4M, idx: i, okFlag: addr pOk[i]
+          ))
+        peersStarted = true
+        while v.groupCommitQueueLen() < 5:
+          sleep(1)
+
+        gBarrierRelease.store(true, moRelease)
+        joinedLead = true
+        joinThread(leadThr)
+        for i in 0 ..< 5:
+          joinThread(peers[i])
+        peersStarted = false
+        setFsFaultHook(nil)
+
+        check leadOk.load(moAcquire)
+        for i in 0 ..< 5:
+          check pOk[i].load(moAcquire)
+        # 1 ffSync for Leader 0 + 2 split batches for the 20 MiB followers = 3 ffSyncs total!
+        check gGcSyncCount.load(moAcquire) == 3
+        check v.stats().durableFrameSeq == baseSeq + 3'u64
+
+      let vReopen = openVolume(dir).get()
+      defer: vReopen.close()
+      check vReopen.readString("gc_k_0").get() == "gc_v_0"
+      for i in 0 ..< 5:
+        let s = vReopen.readString("gc_big_" & $i).get()
+        check s.len == 4 * 1024 * 1024
+        let ch = char(ord('A') + (i mod 26))
+        check s[0] == ch and s[s.len - 1] == ch
+
+suite "SegmentStore fsyncgate poisoned recovery re-dirty verification":
+  test "iterRecords re-dirties unconfirmed range above syncedBytes via ffWrite strictly before ffSync":
+    proc runRedirtyTest() =
+      let dir = getTempDir() / ("nim_cow_seg_redirty_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+      let loc1 = s.append(1'u64, "synced-prefix-record", sync = true).get()
+      let loc2 = s.append(1'u64, "unsynced-after-watermark", sync = false).get()
+
+      # Fail syncSegment() with ffSync EIO -> poisons segment 1!
+      armFault(dir, ffSync, after = 1, kind = cowIo)
+      let badSync = s.syncSegment(1'u64)
+      resetHooks()
+      check badSync.isErr and badSync.error.kind == cowIo
+      check s.syncSegment(1'u64).isErr # blind retry refused while poisoned
+
+      # 1. If the re-dirty ffWrite inside iterRecords fails, segment 1 MUST stay poisoned!
+      armFault(dir, ffWrite, after = 1, kind = cowIo)
+      let failRec = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+      )
+      resetHooks()
+      check failRec.isErr and failRec.error.kind == cowIo
+      check s.syncSegment(1'u64).isErr # STILL poisoned!
+
+      # 2. On clean iterRecords recovery, verify ffWrite (re-dirtying unconfirmed bytes)
+      #    runs strictly BEFORE ffSync, and then syncSegment succeeds cleanly!
+      gTargetDir = dir
+      gTrace.setLen(0)
+      setFsTraceHook(testTraceHook)
+      let okRec = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+      )
+      setFsTraceHook(nil)
+      check okRec.isOk and okRec.value.count == 2
+      var writeIdx = -1
+      var syncIdx = -1
+      for idx, ev in gTrace:
+        if ev.relPath.endsWith(".dat"):
+          if ev.op == ffWrite and writeIdx < 0:
+            writeIdx = idx
+          elif ev.op == ffSync and syncIdx < 0:
+            syncIdx = idx
+      check writeIdx >= 0
+      check syncIdx > writeIdx
+      check s.syncSegment(1'u64).isOk
+      check s.readString(loc1).get() == "synced-prefix-record"
+      check s.readString(loc2).get() == "unsynced-after-watermark"
+    runRedirtyTest()
+
+  test "failed ffTruncate during iterRecords never resurrects failed-rollback ghost writes or bricks brand-new segments":
+    proc runFailedTruncateRecoveryTest() =
+      let dir = getTempDir() / ("nim_cow_seg_failtrunc_rec_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        resetHooks()
+        if dirExists(dir): removeDir(dir)
+
+      let s = openSegmentStore(dir).get()
+      defer: s.close()
+
+      # Case 1: Existing segment fails append sync AND rollback truncate -> uncommitted ghost record on disk.
+      let loc1 = s.append(1'u64, "committed-rec", sync = true).get()
+      # Arm hook that fails BOTH the append ffSync and its rollback ffTruncate!
+      proc failSyncAndTruncHook(
+          op: FsFaultOp, path: string, extra: string, arg: int64
+      ): Result[void, CowError] {.gcsafe, raises: [].} =
+        if op in {ffSync, ffTruncate} and path.endsWith(".dat"):
+          return err(cowErr(cowIo, "injected sync+truncate EIO"))
+        ok()
+      setFsFaultHook(failSyncAndTruncHook)
+      let badAppend = s.append(1'u64, "ghost-must-never-commit", sync = true)
+      setFsFaultHook(nil)
+      check badAppend.isErr and badAppend.error.kind == cowIo
+
+      # First iterRecords fails its ffTruncate -> MUST NOT promote ghost bytes into datSizes!
+      armFault(dir, ffTruncate, after = 1, kind = cowIo)
+      let failRec1 = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+      )
+      resetHooks()
+      check failRec1.isErr and failRec1.error.kind == cowIo
+
+      # Second iterRecords succeeds -> MUST deliver ONLY "committed-rec" (0 ghost records)!
+      var seen1: seq[string]
+      let okRec1 = s.iterRecords(
+        1'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} =
+          seen1.add(cowString(data))
+          true
+      ).get()
+      check seen1 == @["committed-rec"]
+      check okRec1.count == 1 and okRec1.truncatedTail
+      check s.readString(loc1).get() == "committed-rec"
+
+      # Case 2: Brand-new segment 2 fails first append sync AND rollback truncate!
+      setFsFaultHook(failSyncAndTruncHook)
+      let badFirst = s.append(2'u64, "uncommitted-first", sync = true)
+      setFsFaultHook(nil)
+      check badFirst.isErr and badFirst.error.kind == cowIo
+      check not (2'u64 in s.listSegments())
+
+      # First iterRecords fails its ffTruncate -> MUST NOT fabricate phantom datSizes entry!
+      armFault(dir, ffTruncate, after = 1, kind = cowIo)
+      let failRec2 = s.iterRecords(
+        2'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+      )
+      resetHooks()
+      check failRec2.isErr and failRec2.error.kind == cowIo
+      check not (2'u64 in s.listSegments())
+
+      # Second iterRecords succeeds cleanly (NOT bricked with cowCorrupt!) and allows fresh appends!
+      let okRec2 = s.iterRecords(
+        2'u64,
+        proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
+      ).get()
+      check okRec2.count == 0 and okRec2.validBytes == 0'i64 and okRec2.truncatedTail
+      let loc2 = s.append(2'u64, "fresh-after-heal", sync = true).get()
+      check s.readString(loc2).get() == "fresh-after-heal"
+    runFailedTruncateRecoveryTest()

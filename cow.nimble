@@ -23,6 +23,7 @@ const tests = [
   "test_cow_sugar",
   "test_cow_crash_model",
   "test_cow_sigkill",
+  "test_cow_fuzz_mt",
   "test_cow_regressions",
 ]
 

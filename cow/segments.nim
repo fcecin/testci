@@ -60,6 +60,7 @@ type
     size: uint64
     incarnation: uint64
     truncGen: uint64
+    syncedBytes: uint64
     synced: bool
 
   RamSegEntry = object
@@ -116,7 +117,8 @@ type
     id: uint32
     dir: CBytes
     dirLock: DirLock
-    lock: Lock
+    writeLock: Lock ## Outer lock serializing writers, disk sync/seal/meta/drop I/O, crash, and close teardown.
+    lock: Lock      ## Inner state lock protecting in-memory sizes, read-FD LRU, and lifecycle state.
     closeCond: Cond
     closeState: SegCloseState
     closingTid: int
@@ -127,12 +129,14 @@ type
     closeErrMsg: CBytes
     handleRefs: Atomic[int]
     closed: bool
-    # Disk mode handles (bounded FDs, raw OS descriptors, 100% libc storage)
+    # Disk mode handles (write* fields owned exclusively by `writeLock`)
     writeSegId: uint64
     writeFile: OsFile
     writeSize: uint64
     writeIncarnation: uint64
     writeDirSynced: bool
+    inFlightAppendSegId: uint64
+    inFlightAppendTargetSize: uint64
     poisonedSegs: CVec[uint64]
     pendingDrops: CVec[uint64]
     verifyExternalChanges: bool
@@ -140,6 +144,8 @@ type
     maxOpenReadFds: int
     activeReads: int
     activeIters: int
+    when defined(windows):
+      winReadDrainWaiters: int
     # Sorted O(log S) size & incarnation accounting across disk and RAM modes
     datSizes: CVec[SegSizeEntry]
     idxSizes: CVec[SegSizeEntry]
@@ -350,18 +356,28 @@ func isCowMetaFilename(name, ext: string): bool =
   let inner = name[5 ..< (name.len - ext.len)]
   validateAndNormMetaName(inner).isOk
 
+func isCowTombFile(name: string): bool =
+  let idx = name.find(".tomb.")
+  if idx < 0:
+    return false
+  let base = name[0 ..< idx]
+  var id: uint64
+  parseSegFilename(base, ".dat", id) or parseSegFilename(base, ".idx", id)
+
 func isCowStoreFile(name: string): bool =
   var id: uint64
   parseSegFilename(name, ".dat", id) or
     parseSegFilename(name, ".idx", id) or
     parseSegFilename(name, ".idx.tmp", id) or
     parseSegFilename(name, ".drop", id) or
+    isCowTombFile(name) or
     isCowMetaFilename(name, ".meta") or
     isCowMetaFilename(name, ".meta.tmp")
 
 func isCowTempFile(name: string): bool =
   var id: uint64
   parseSegFilename(name, ".idx.tmp", id) or
+    isCowTombFile(name) or
     isCowMetaFilename(name, ".meta.tmp")
 
 # --- Libc sorted CVec O(log S) lookup helpers (zero Nim GC heap) -------------
@@ -501,13 +517,39 @@ proc setSizeEntryLocked(
       if incarnation != 0'u64:
         if vec[lo].incarnation != incarnation:
           vec[lo].truncGen = 0'u64
+          vec[lo].syncedBytes = 0'u64
         vec[lo].incarnation = incarnation
+      if synced:
+        vec[lo].syncedBytes = newSize
+      elif vec[lo].syncedBytes > newSize:
+        vec[lo].syncedBytes = newSize
     else:
       vec.reserve(vec.len + 1)
       if lo < vec.len:
         moveMem(addr vec.data[lo + 1], addr vec.data[lo], (vec.len - lo) * sizeof(SegSizeEntry))
-      vec.data[lo] = SegSizeEntry(segId: segId, size: newSize, incarnation: incarnation, synced: synced)
+      vec.data[lo] = SegSizeEntry(
+        segId: segId,
+        size: newSize,
+        incarnation: incarnation,
+        syncedBytes: if synced: newSize else: 0'u64,
+        synced: synced,
+      )
       inc vec.len
+
+proc restoreSizeEntryLocked(
+    vec: var CVec[SegSizeEntry], trackedBytes: var uint64, entry: SegSizeEntry
+) {.inline, gcsafe.} =
+  if entry.size == 0'u64:
+    return
+  let lo = lowerBoundSize(vec, entry.segId)
+  if lo < vec.len and vec[lo].segId == entry.segId:
+    return
+  vec.reserve(vec.len + 1)
+  if lo < vec.len:
+    moveMem(addr vec.data[lo + 1], addr vec.data[lo], (vec.len - lo) * sizeof(SegSizeEntry))
+  vec.data[lo] = entry
+  inc vec.len
+  trackedBytes += entry.size
 
 proc bumpDatTruncGenLocked(st: ptr SegmentStoreState, segId: uint64) {.inline, gcsafe.} =
   inc st.nextTruncGen
@@ -576,14 +618,16 @@ proc verifyDataFile(
 
 proc closeWriteLocked(st: ptr SegmentStoreState) {.gcsafe.}
 
-proc checkSegmentDiskLocked(
+proc checkSegmentDiskUnderWriteLock(
     st: ptr SegmentStoreState,
     path: string,
     expected: SegSizeEntry,
     sync: bool,
     verifyExternal = true,
-): Result[void, CowError] =
-  # Always sync the verified descriptor. A rotated segment must still exist.
+): Result[void, CowError] {.gcsafe.} =
+  ## Verifies and optionally `osSync`s `path` while holding `st.writeLock` with
+  ## `st.lock` UNLOCKED so concurrent `SegmentStore.read()` calls never stall on
+  ## `fsync()`. Acquires `st.lock` only on fsyncgate poisoning.
   let active = st.writeFile.open and st.writeSegId == expected.segId
   var f = st.writeFile
   if not active:
@@ -597,7 +641,12 @@ proc checkSegmentDiskLocked(
   if verifyExternal:
     let verified = verifyDataFile(f, path, expected)
     if verified.isErr:
+      if active:
+        closeWriteLocked(st)
       return err(verified.error)
+    when defined(windows):
+      if active:
+        discard st.writeFile.seekAppendEnd()
   if sync:
     let sr = osSync(f)
     if sr.isErr:
@@ -606,7 +655,8 @@ proc checkSegmentDiskLocked(
       # its active write handle so recovery/reopen or dropSegment is required.
       if active:
         closeWriteLocked(st)
-      markSegPoisonedLocked(st, expected.segId)
+      withLock st.lock:
+        markSegPoisonedLocked(st, expected.segId)
       return err(sr.error)
   ok()
 
@@ -783,6 +833,7 @@ proc destroySegState(raw: ptr SegmentStoreState) {.gcsafe.} =
     freeCBytes(raw.dir)
   deinitCond(raw.closeCond)
   deinitLock(raw.lock)
+  deinitLock(raw.writeLock)
   cFree(raw)
   destroySegmentHooks(hooksToDestroy)
 
@@ -830,6 +881,37 @@ proc tryEnterSegHookLocked(
   inc st.activeHookCalls
   true
 
+proc isSegClosedForCallerLocked(st: ptr SegmentStoreState): bool {.inline, gcsafe.} =
+  if st.closed:
+    return true
+  when compileOption("threads"):
+    if st.closeState == scsClosing and
+        getThreadId() != st.closingTid and not tlsInHookRaw(st):
+      return true
+  false
+
+when defined(windows):
+  proc waitWinReadDrainLocked(st: ptr SegmentStoreState) {.inline, gcsafe.} =
+    while not st.closed and st.winReadDrainWaiters > 0:
+      wait(st.closeCond, st.lock)
+
+  proc beginWinReadDrainUnderWriteLock(st: ptr SegmentStoreState) {.inline, gcsafe.} =
+    ## Caller holds `st.writeLock` and NOT `st.lock`. Blocks new Windows readers
+    ## and waits for all in-flight `activeReads` to finish without yielding
+    ## `writeLock` (safe because readers never acquire `writeLock` or run hooks).
+    ## Returns with `st.lock` HELD.
+    acquire(st.lock)
+    inc st.winReadDrainWaiters
+    while not st.closed and st.activeReads > 0:
+      wait(st.closeCond, st.lock)
+
+  proc endWinReadDrainLocked(st: ptr SegmentStoreState) {.inline, gcsafe.} =
+    ## Pairs with `beginWinReadDrainUnderWriteLock` and releases `st.lock`.
+    dec st.winReadDrainWaiters
+    if st.winReadDrainWaiters == 0:
+      broadcast(st.closeCond)
+    release(st.lock)
+
 proc reserveSegHookLocked(
     st: ptr SegmentStoreState, allowDuringClosing: bool
 ): bool {.inline, gcsafe.} =
@@ -845,7 +927,7 @@ proc finishSegHook(raw: ptr SegmentStoreState) {.inline, gcsafe.} =
   tlsPopHookRaw()
   withLock raw.lock:
     dec raw.activeHookCalls
-    if raw.closeState == scsClosing:
+    if raw.closeState != scsOpen:
       broadcast(raw.closeCond)
   dropSegStoreRef(raw)
 
@@ -1363,6 +1445,7 @@ proc openSegmentStore*(
   # Keep handleRefs = 0 until validation & recovery finish so `segmentStoreById`
   # can never hand out a handle to a half-opened store!
   raw.handleRefs.store(0, moRelaxed)
+  initLock(raw.writeLock)
   initLock(raw.lock)
   initCond(raw.closeCond)
   discard allocAndRegisterSegStore(raw)
@@ -1418,16 +1501,26 @@ proc openSegmentStore*(
     let ar = raw.hooks.onAttach(raw.hooks.ctx, store)
     if ar.isErr:
       unregisterSegStore(raw.id)
+      withLock raw.writeLock:
+        withLock raw.lock:
+          raw.closed = true
+          if raw.closeState == scsOpen:
+            raw.closeState = scsClosing
+            when compileOption("threads"):
+              raw.closingTid = getThreadId()
+          raw.hooksClosingDone = true
+          broadcast(raw.closeCond)
       withLock raw.lock:
-        raw.closed = true
-        raw.closeState = scsClosed
-        raw.hooksClosingDone = true
+        let myDepth = tlsCountHookRaw(raw)
         let myIterDepth = tlsCountIterRaw(raw)
-        while raw.activeReads > 0 or raw.activeIters > myIterDepth:
+        while raw.activeHookCalls > myDepth or raw.activeReads > 0 or raw.activeIters > myIterDepth:
           wait(raw.closeCond, raw.lock)
-        closeAllFdsLocked(raw)
-        releaseDirLock(raw.dirLock)
-        broadcast(raw.closeCond)
+      withLock raw.writeLock:
+        withLock raw.lock:
+          closeAllFdsLocked(raw)
+          releaseDirLock(raw.dirLock)
+          raw.closeState = scsClosed
+          broadcast(raw.closeCond)
       return err(ar.error)
     var closedInAttach = false
     withLock raw.lock:
@@ -1462,27 +1555,41 @@ proc closeChecked*(s: SegmentStore): Result[void, CowError] {.gcsafe.} =
   defer:
     dropSegStoreRef(raw)
   var runOnClose = false
-  withLock raw.lock:
-    if raw.closeState == scsClosed:
-      if raw.closeHadErr:
-        return err(cowErr(raw.closeErrKind, raw.closeErrMsg.toString()))
-      return ok()
-    if raw.closeState == scsClosing:
-      when compileOption("threads"):
-        if getThreadId() == raw.closingTid or tlsInHookRaw(raw):
+  var waitForClose = false
+  withLock raw.writeLock:
+    withLock raw.lock:
+      if raw.closeState == scsClosed:
+        if raw.closeHadErr:
+          return err(cowErr(raw.closeErrKind, raw.closeErrMsg.toString()))
+        return ok()
+      if raw.closeState == scsClosing:
+        when compileOption("threads"):
+          if getThreadId() == raw.closingTid or tlsInHookRaw(raw) or tlsCountIterRaw(raw) > 0:
+            return ok()
+          waitForClose = true
+        else:
+          if raw.closeHadErr:
+            return err(cowErr(raw.closeErrKind, raw.closeErrMsg.toString()))
           return ok()
-        while raw.closeState != scsClosed:
-          wait(raw.closeCond, raw.lock)
+      else:
+        raw.closeState = scsClosing
+        when compileOption("threads"):
+          raw.closingTid = getThreadId()
+        runOnClose = not raw.hooks.onClose.isNil
+        broadcast(raw.closeCond)
+
+  if waitForClose:
+    withLock raw.lock:
+      while raw.closeState != scsClosed:
+        wait(raw.closeCond, raw.lock)
       if raw.closeHadErr:
         return err(cowErr(raw.closeErrKind, raw.closeErrMsg.toString()))
       return ok()
-    raw.closeState = scsClosing
-    when compileOption("threads"):
-      raw.closingTid = getThreadId()
+
+  withLock raw.lock:
     let myDepth = tlsCountHookRaw(raw)
     while raw.activeHookCalls > myDepth:
       wait(raw.closeCond, raw.lock)
-    runOnClose = not raw.hooks.onClose.isNil
 
   var closeErr: CowError
   var hadErr = false
@@ -1492,22 +1599,27 @@ proc closeChecked*(s: SegmentStore): Result[void, CowError] {.gcsafe.} =
       closeErr = cr.error
       hadErr = true
 
+  withLock raw.writeLock:
+    withLock raw.lock:
+      raw.hooksClosingDone = true
+      if hadErr:
+        raw.closeHadErr = true
+        raw.closeErrKind = closeErr.kind
+        freeCBytes(raw.closeErrMsg)
+        raw.closeErrMsg = initCBytes(closeErr.msg)
+      raw.closed = true
+      broadcast(raw.closeCond)
+
   withLock raw.lock:
-    raw.hooksClosingDone = true
     let myDepth = tlsCountHookRaw(raw)
-    while raw.activeHookCalls > myDepth:
-      wait(raw.closeCond, raw.lock)
-    if hadErr:
-      raw.closeHadErr = true
-      raw.closeErrKind = closeErr.kind
-      freeCBytes(raw.closeErrMsg)
-      raw.closeErrMsg = initCBytes(closeErr.msg)
-    raw.closed = true
     let myIterDepth = tlsCountIterRaw(raw)
-    while raw.activeReads > 0 or raw.activeIters > myIterDepth:
+    while raw.activeHookCalls > myDepth or raw.activeReads > 0 or raw.activeIters > myIterDepth:
       wait(raw.closeCond, raw.lock)
-    closeAllFdsLocked(raw)
-    releaseDirLock(raw.dirLock)
+
+  withLock raw.writeLock:
+    withLock raw.lock:
+      closeAllFdsLocked(raw)
+      releaseDirLock(raw.dirLock)
 
   unregisterSegStore(raw.id)
   withLock raw.lock:
@@ -1528,12 +1640,20 @@ proc closeSegRawFromDestroy(raw: ptr SegmentStoreState) {.gcsafe.} =
 
 # --- Append & sync (checked raw OS descriptors, rollback & poison guard) -----
 
-proc ensureWriteOpenLocked(
-    st: ptr SegmentStoreState, segId: uint64, isNewFile: var bool
-): Result[void, CowError] =
+proc ensureWriteOpenUnderWriteLock(
+    st: ptr SegmentStoreState,
+    dirStr: string,
+    verifyExt: bool,
+    hasTracked: bool,
+    trackedSize: uint64,
+    trackedInc: uint64,
+    segId: uint64,
+    isNewFile: var bool,
+): Result[void, CowError] {.gcsafe.} =
+  ## Opens or reuses `st.writeFile` for `segId` under `st.writeLock` with
+  ## `st.lock` UNLOCKED so concurrent `SegmentStore.read()` calls never stall.
   isNewFile = false
-  let dirStr = st.dir.toString()
-  if st.verifyExternalChanges:
+  if verifyExt:
     let dropEx = fileExistsStrict(dropMarkerPath(dirStr, segId))
     if dropEx.isErr:
       return err(dropEx.error)
@@ -1544,21 +1664,13 @@ proc ensureWriteOpenLocked(
           "segment " & $segId & " has a pending drop marker; retry dropSegment before appending",
         )
       )
-  elif isSegPendingDropLocked(st, segId):
-    return err(
-      cowErr(
-        cowIo,
-        "segment " & $segId & " has a pending drop marker; retry dropSegment before appending",
-      )
-    )
   if st.writeFile.open and st.writeSegId == segId:
     return ok()
   closeWriteLocked(st)
   let path = datPath(dirStr, segId)
-  let idx = findSizeIdx(st.datSizes, segId)
-  let fRes = openOsFile(path, if idx >= 0: omAppendExisting else: omAppendCreate)
+  let fRes = openOsFile(path, if hasTracked: omAppendExisting else: omAppendCreate)
   if fRes.isErr:
-    if idx >= 0:
+    if hasTracked:
       return err(trackedDataError(fRes.error, path))
     return err(fRes.error)
   var f = fRes.value
@@ -1568,9 +1680,9 @@ proc ensureWriteOpenLocked(
     return err(szRes.error)
   let sz = uint64(max(0'i64, szRes.value))
   var segInc = 0'u64
-  if idx >= 0:
-    segInc = st.datSizes[idx].incarnation
-    st.writeSize = st.datSizes[idx].size
+  if hasTracked:
+    segInc = trackedInc
+    st.writeSize = trackedSize
   elif sz == 0'u64:
     segInc = nextSegIncarnation()
     st.writeSize = 0'u64
@@ -1584,23 +1696,27 @@ proc ensureWriteOpenLocked(
   st.writeDirSynced = false
   ok()
 
-proc rollbackSegAppendLocked(
-    st: ptr SegmentStoreState, segId: uint64, preSize: uint64
+proc rollbackSegAppendUnderWriteLock(
+    st: ptr SegmentStoreState, dirStr: string, segId: uint64, preSize: uint64
 ) {.gcsafe.} =
+  ## Rolls back a failed disk append under `st.writeLock` with `st.lock` UNLOCKED,
+  ## acquiring `st.lock` only if rollback/sync fails and requires segment poisoning.
   if st.writeFile.open:
     if osTruncate(st.writeFile, int64(preSize)).isOk:
       if osSync(st.writeFile).isOk:
         return
       # fsyncgate: never retry fsync on a fresh fd after an osSync error!
-      markSegPoisonedLocked(st, segId)
       closeWriteLocked(st)
-      let sIdx = findSizeIdx(st.datSizes, segId)
-      if sIdx >= 0:
-        st.datSizes[sIdx].synced = false
+      withLock st.lock:
+        markSegPoisonedLocked(st, segId)
+        let sIdx = findSizeIdx(st.datSizes, segId)
+        if sIdx >= 0:
+          st.datSizes[sIdx].synced = false
       return
     closeWriteLocked(st)
-  if truncateFileInPlace(datPath(st.dir.toString(), segId), int64(preSize), sync = true).isErr:
-    markSegPoisonedLocked(st, segId)
+  if truncateFileInPlace(datPath(dirStr, segId), int64(preSize), sync = true).isErr:
+    withLock st.lock:
+      markSegPoisonedLocked(st, segId)
 
 proc append*(
     s: SegmentStore, segId: uint64, data: openArray[byte], sync = false
@@ -1608,85 +1724,122 @@ proc append*(
   ## Appends one CRC32-framed record to segment `segId` and returns its 24-byte
   ## `SegmentLoc`. Rolls back partial writes cleanly on `ENOSPC` / I/O error
   ## (and poisons the segment against subsequent appends if rollback fails).
+  ##
+  ## Disk I/O (`write`, `fsync`, `fsyncDir`) runs under the outer `writeLock`
+  ## with the inner state lock unlocked so concurrent `read()` calls never stall.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   if uint64(data.len) > uint64(high(uint32)) - uint64(SegHeaderSize) - uint64(SegRecordHeaderSize):
     return err(cowErr(cowFull, "record exceeds maximum 4GB segment limit"))
+  let payloadLen = uint32(data.len)
+  let crc = computeRecordCrc(payloadLen, data)
+  let recHdr = buildRecordHeader(payloadLen, crc)
   var outLoc: SegmentLoc
   var appEv: SegmentAppendEvent
   var reservedAppendHook = false
-  withLock s.raw.lock:
-    if s.raw.closeState != scsOpen:
-      return err(cowErr(cowClosed, "segment store is closed"))
-    if isSegPoisonedLocked(s.raw, segId):
-      return err(
-        cowErr(
-          cowIo,
-          "segment " & $segId & " is poisoned after a failed rollback; reopen store to recover",
-        )
-      )
-    let dirStr = s.raw.dir.toString()
-    # Refuse appending to an already-sealed segment!
-    var isSealed = false
-    if dirStr.len == 0:
-      isSealed = findRamSegIdx(s.raw.ramIdx, segId) >= 0
-    elif s.raw.verifyExternalChanges:
-      let sealRes = sealedOnDiskLocked(s.raw, dirStr, segId)
-      if sealRes.isErr:
-        return err(sealRes.error)
-      isSealed = sealRes.value
-    else:
-      isSealed = findSizeIdx(s.raw.idxSizes, segId) >= 0
-    if isSealed:
-      return err(cowErr(cowInvalidArg, "cannot append to sealed segment " & $segId))
+  withLock s.raw.writeLock:
+    var isDisk = false
+    var dirStr = ""
+    var verifyExt = false
+    var hasTracked = false
+    var trackedSize = 0'u64
+    var trackedInc = 0'u64
+    var inFlightSet = false
+    defer:
+      if inFlightSet:
+        withLock s.raw.lock:
+          s.raw.inFlightAppendTargetSize = 0'u64
 
-    let payloadLen = uint32(data.len)
-    let crc = computeRecordCrc(payloadLen, data)
-    let recHdr = buildRecordHeader(payloadLen, crc)
-
-    if dirStr.len == 0:
-      var idx = findRamSegIdx(s.raw.ramData, segId)
-      let curLen = if idx < 0: SegHeaderSize else: s.raw.ramData[idx].buf.len
-      if uint64(curLen) + uint64(SegRecordHeaderSize) + uint64(data.len) > uint64(high(uint32)):
-        return err(cowErr(cowFull, "segment exceeds 4GB limit; rotate to a new segment"))
-      var segInc = 0'u64
-      if idx < 0:
-        segInc = nextSegIncarnation()
-        var entry = RamSegEntry(segId: segId)
-        let hdr = makeDataHeader(segInc)
-        entry.buf.addBytes(hdr)
-        idx = insertRamSegLocked(s.raw.ramData, entry)
-      else:
-        let sIdx = findSizeIdx(s.raw.datSizes, segId)
-        if sIdx >= 0 and s.raw.datSizes[sIdx].incarnation != 0'u64:
-          segInc = s.raw.datSizes[sIdx].incarnation
-        elif s.raw.ramData[idx].buf.len >= SegHeaderSize:
-          let pr = parseDataHeader(
-            s.raw.ramData[idx].buf.data.toOpenArray(0, SegHeaderSize - 1),
-            "segment " & $segId,
+    withLock s.raw.lock:
+      if s.raw.closeState != scsOpen:
+        return err(cowErr(cowClosed, "segment store is closed"))
+      if isSegPoisonedLocked(s.raw, segId):
+        return err(
+          cowErr(
+            cowIo,
+            "segment " & $segId & " is poisoned after a failed rollback; reopen store to recover",
           )
-          if pr.isOk:
-            segInc = pr.value
-      let off = uint32(curLen)
-      s.raw.ramData[idx].buf.addBytes(recHdr)
-      if data.len > 0:
-        s.raw.ramData[idx].buf.addBytes(data)
-      let nextLen = uint64(s.raw.ramData[idx].buf.len)
-      setDatSizeLocked(s.raw, segId, nextLen, segInc, synced = sync)
-      outLoc = SegmentLoc(segId: segId, offset: off, len: payloadLen, incarnation: segInc)
-      if not s.raw.hooks.onAppend.isNil and reserveSegHookLocked(s.raw, allowDuringClosing = false):
-        reservedAppendHook = true
-        appEv = SegmentAppendEvent(
-          segId: segId,
-          loc: outLoc,
-          segDataBytes: nextLen,
-          totalBytes: s.raw.trackedBytes,
-          segmentCount: s.raw.datSizes.len,
-          synced: sync,
         )
-    else:
+      dirStr = s.raw.dir.toString()
+      if dirStr.len == 0:
+        if findRamSegIdx(s.raw.ramIdx, segId) >= 0:
+          return err(cowErr(cowInvalidArg, "cannot append to sealed segment " & $segId))
+        var idx = findRamSegIdx(s.raw.ramData, segId)
+        let curLen = if idx < 0: SegHeaderSize else: s.raw.ramData[idx].buf.len
+        if uint64(curLen) + uint64(SegRecordHeaderSize) + uint64(data.len) > uint64(high(uint32)):
+          return err(cowErr(cowFull, "segment exceeds 4GB limit; rotate to a new segment"))
+        var segInc = 0'u64
+        if idx < 0:
+          segInc = nextSegIncarnation()
+          var entry = RamSegEntry(segId: segId)
+          let hdr = makeDataHeader(segInc)
+          entry.buf.addBytes(hdr)
+          idx = insertRamSegLocked(s.raw.ramData, entry)
+        else:
+          let sIdx = findSizeIdx(s.raw.datSizes, segId)
+          if sIdx >= 0 and s.raw.datSizes[sIdx].incarnation != 0'u64:
+            segInc = s.raw.datSizes[sIdx].incarnation
+          elif s.raw.ramData[idx].buf.len >= SegHeaderSize:
+            let pr = parseDataHeader(
+              s.raw.ramData[idx].buf.data.toOpenArray(0, SegHeaderSize - 1),
+              "segment " & $segId,
+            )
+            if pr.isOk:
+              segInc = pr.value
+        let off = uint32(curLen)
+        s.raw.ramData[idx].buf.addBytes(recHdr)
+        if data.len > 0:
+          s.raw.ramData[idx].buf.addBytes(data)
+        let nextLen = uint64(s.raw.ramData[idx].buf.len)
+        setDatSizeLocked(s.raw, segId, nextLen, segInc, synced = sync)
+        outLoc = SegmentLoc(segId: segId, offset: off, len: payloadLen, incarnation: segInc)
+        if not s.raw.hooks.onAppend.isNil and reserveSegHookLocked(s.raw, allowDuringClosing = false):
+          reservedAppendHook = true
+          appEv = SegmentAppendEvent(
+            segId: segId,
+            loc: outLoc,
+            segDataBytes: nextLen,
+            totalBytes: s.raw.trackedBytes,
+            segmentCount: s.raw.datSizes.len,
+            synced: sync,
+          )
+      else:
+        verifyExt = s.raw.verifyExternalChanges
+        if findSizeIdx(s.raw.idxSizes, segId) >= 0:
+          return err(cowErr(cowInvalidArg, "cannot append to sealed segment " & $segId))
+        if not verifyExt and isSegPendingDropLocked(s.raw, segId):
+          return err(
+            cowErr(
+              cowIo,
+              "segment " & $segId & " has a pending drop marker; retry dropSegment before appending",
+            )
+          )
+        let szIdx = findSizeIdx(s.raw.datSizes, segId)
+        if szIdx >= 0:
+          hasTracked = true
+          trackedSize = s.raw.datSizes[szIdx].size
+          trackedInc = s.raw.datSizes[szIdx].incarnation
+        let targetSize =
+          if hasTracked: trackedSize + uint64(SegRecordHeaderSize) + uint64(data.len)
+          else: uint64(SegHeaderSize) + uint64(SegRecordHeaderSize) + uint64(data.len)
+        if targetSize > uint64(high(uint32)):
+          return err(cowErr(cowFull, "segment exceeds 4GB limit; rotate to a new segment"))
+        s.raw.inFlightAppendSegId = segId
+        s.raw.inFlightAppendTargetSize = targetSize
+        inFlightSet = true
+        isDisk = true
+
+    if isDisk:
+      if verifyExt:
+        let exRes = fileExistsStrict(idxPath(dirStr, segId))
+        if exRes.isErr:
+          return err(exRes.error)
+        if exRes.value:
+          return err(cowErr(cowInvalidArg, "cannot append to sealed segment " & $segId))
       var isNewFile = false
-      let oRes = ensureWriteOpenLocked(s.raw, segId, isNewFile)
+      let oRes = ensureWriteOpenUnderWriteLock(
+        s.raw, dirStr, verifyExt, hasTracked, trackedSize, trackedInc, segId, isNewFile
+      )
       if oRes.isErr:
         return err(oRes.error)
       var preSize: uint64
@@ -1709,7 +1862,7 @@ proc append*(
             copyMem(addr stackNew[SegHeaderSize + SegRecordHeaderSize], unsafeAddr data[0], data.len)
           let w = osWriteAll(s.raw.writeFile, stackNew.toOpenArray(0, int(totalNew) - 1))
           if w.isErr:
-            rollbackSegAppendLocked(s.raw, segId, 0'u64)
+            rollbackSegAppendUnderWriteLock(s.raw, dirStr, segId, 0'u64)
             closeWriteLocked(s.raw)
             return err(w.error)
         else:
@@ -1719,11 +1872,11 @@ proc append*(
           copyMem(addr combined[SegHeaderSize + SegRecordHeaderSize], unsafeAddr data[0], data.len)
           let w = osWriteAll(s.raw.writeFile, combined)
           if w.isErr:
-            rollbackSegAppendLocked(s.raw, segId, 0'u64)
+            rollbackSegAppendUnderWriteLock(s.raw, dirStr, segId, 0'u64)
             closeWriteLocked(s.raw)
             return err(w.error)
       else:
-        if s.raw.verifyExternalChanges:
+        if verifyExt:
           let expected = SegSizeEntry(segId: segId, size: s.raw.writeSize,
                                       incarnation: s.raw.writeIncarnation)
           let verified = verifyDataFile(s.raw.writeFile, datPath(dirStr, segId), expected)
@@ -1748,16 +1901,16 @@ proc append*(
             copyMem(addr stackRec[SegRecordHeaderSize], unsafeAddr data[0], data.len)
           let w = osWriteAll(s.raw.writeFile, stackRec.toOpenArray(0, SegRecordHeaderSize + data.len - 1))
           if w.isErr:
-            rollbackSegAppendLocked(s.raw, segId, preSize)
+            rollbackSegAppendUnderWriteLock(s.raw, dirStr, segId, preSize)
             return err(w.error)
         else:
           let w1 = osWriteAll(s.raw.writeFile, recHdr)
           if w1.isErr:
-            rollbackSegAppendLocked(s.raw, segId, preSize)
+            rollbackSegAppendUnderWriteLock(s.raw, dirStr, segId, preSize)
             return err(w1.error)
           let w2 = osWriteAll(s.raw.writeFile, data)
           if w2.isErr:
-            rollbackSegAppendLocked(s.raw, segId, preSize)
+            rollbackSegAppendUnderWriteLock(s.raw, dirStr, segId, preSize)
             return err(w2.error)
       if sync:
         let sr = osSync(s.raw.writeFile)
@@ -1765,35 +1918,39 @@ proc append*(
           # fsyncgate (Linux): after an fsync error, dirty pages from earlier
           # unflushed appends (or the newly written 20-byte header) may have been
           # evicted and the fd error cleared. Always poison & close the writer.
-          rollbackSegAppendLocked(s.raw, segId, preSize)
-          markSegPoisonedLocked(s.raw, segId)
+          rollbackSegAppendUnderWriteLock(s.raw, dirStr, segId, preSize)
           closeWriteLocked(s.raw)
-          let sIdx = findSizeIdx(s.raw.datSizes, segId)
-          if sIdx >= 0:
-            s.raw.datSizes[sIdx].synced = false
+          withLock s.raw.lock:
+            markSegPoisonedLocked(s.raw, segId)
+            let sIdx = findSizeIdx(s.raw.datSizes, segId)
+            if sIdx >= 0:
+              s.raw.datSizes[sIdx].synced = false
           return err(cowErr(sr.error.kind, "segment append sync failed: " & $sr.error))
         if not s.raw.writeDirSynced:
           let dr = fsyncDir(dirStr)
           if dr.isErr:
-            rollbackSegAppendLocked(s.raw, segId, preSize)
+            rollbackSegAppendUnderWriteLock(s.raw, dirStr, segId, preSize)
             if isNewFile:
               closeWriteLocked(s.raw)
             return err(dr.error)
           s.raw.writeDirSynced = true
       s.raw.writeSize = nextWriteSize
       let segInc = s.raw.writeIncarnation
-      setDatSizeLocked(s.raw, segId, s.raw.writeSize, segInc, synced = sync)
-      outLoc = SegmentLoc(segId: segId, offset: off, len: payloadLen, incarnation: segInc)
-      if not s.raw.hooks.onAppend.isNil and reserveSegHookLocked(s.raw, allowDuringClosing = false):
-        reservedAppendHook = true
-        appEv = SegmentAppendEvent(
-          segId: segId,
-          loc: outLoc,
-          segDataBytes: s.raw.writeSize,
-          totalBytes: s.raw.trackedBytes,
-          segmentCount: s.raw.datSizes.len,
-          synced: sync,
-        )
+      withLock s.raw.lock:
+        s.raw.inFlightAppendTargetSize = 0'u64
+        inFlightSet = false
+        setDatSizeLocked(s.raw, segId, s.raw.writeSize, segInc, synced = sync)
+        outLoc = SegmentLoc(segId: segId, offset: off, len: payloadLen, incarnation: segInc)
+        if not s.raw.hooks.onAppend.isNil and reserveSegHookLocked(s.raw, allowDuringClosing = false):
+          reservedAppendHook = true
+          appEv = SegmentAppendEvent(
+            segId: segId,
+            loc: outLoc,
+            segDataBytes: s.raw.writeSize,
+            totalBytes: s.raw.trackedBytes,
+            segmentCount: s.raw.datSizes.len,
+            synced: sync,
+          )
   if reservedAppendHook:
     let hr = fireAppendHookReserved(s, appEv)
     if hr.isErr:
@@ -1818,25 +1975,41 @@ proc syncSegment*(s: SegmentStore, segId: uint64): Result[void, CowError] =
   ## Flushes & fsyncs segment `segId` (whether active or rotated, on both POSIX
   ## and Windows) and syncs its directory entry. Unknown or dropped IDs are
   ## harmless, but a missing or changed file for a tracked ID is an error.
+  ##
+  ## Runs `osSync` and `fsyncDir` under `writeLock` with the inner state lock
+  ## unlocked so concurrent `read()` calls never stall on `fsync()`.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   var reservedSyncHook = false
-  withLock s.raw.lock:
-    if s.raw.closed:
-      return err(cowErr(cowClosed, "segment store is closed"))
-    if isSegPoisonedLocked(s.raw, segId):
-      return err(cowErr(cowIo, "recover segment " & $segId & " before syncing"))
-    let i = findSizeIdx(s.raw.datSizes, segId)
-    if i < 0:
-      return ok()
-    let dirStr = s.raw.dir.toString()
-    if dirStr.len > 0:
-      let sr = checkSegmentDiskLocked(
+  withLock s.raw.writeLock:
+    var dirStr = ""
+    var expected: SegSizeEntry
+    var verifyExt = false
+    var isDisk = false
+    withLock s.raw.lock:
+      if isSegClosedForCallerLocked(s.raw):
+        return err(cowErr(cowClosed, "segment store is closed"))
+      if isSegPoisonedLocked(s.raw, segId):
+        return err(cowErr(cowIo, "recover segment " & $segId & " before syncing"))
+      let i = findSizeIdx(s.raw.datSizes, segId)
+      if i < 0:
+        return ok()
+      dirStr = s.raw.dir.toString()
+      if dirStr.len == 0:
+        s.raw.datSizes[i].synced = true
+        if not s.raw.hooks.onSync.isNil:
+          reservedSyncHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+      else:
+        expected = s.raw.datSizes[i]
+        verifyExt = s.raw.verifyExternalChanges
+        isDisk = true
+    if isDisk:
+      let sr = checkSegmentDiskUnderWriteLock(
         s.raw,
         datPath(dirStr, segId),
-        s.raw.datSizes[i],
+        expected,
         sync = true,
-        verifyExternal = s.raw.verifyExternalChanges,
+        verifyExternal = verifyExt,
       )
       if sr.isErr:
         return err(sr.error)
@@ -1845,9 +2018,13 @@ proc syncSegment*(s: SegmentStore, segId: uint64): Result[void, CowError] =
         return err(dr.error)
       if s.raw.writeFile.open and s.raw.writeSegId == segId:
         s.raw.writeDirSynced = true
-    s.raw.datSizes[i].synced = true
-    if not s.raw.hooks.onSync.isNil:
-      reservedSyncHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+      withLock s.raw.lock:
+        let i = findSizeIdx(s.raw.datSizes, segId)
+        if i >= 0:
+          s.raw.datSizes[i].synced = true
+          s.raw.datSizes[i].syncedBytes = s.raw.datSizes[i].size
+        if not s.raw.hooks.onSync.isNil:
+          reservedSyncHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
   if reservedSyncHook:
     fireSyncHookReserved(s, segId)
   ok()
@@ -1926,74 +2103,79 @@ proc readRawRecord(
     dropSegStoreRef(raw)
 
   var rawRec: seq[byte]
-  var readBox: ptr ReadFdBox = nil
-  var tracked: SegSizeEntry
-  var readPath = ""
-  var isDisk = false
-  var isSealedSnap = false
-  var verifyExt = false
+  for readAttempt in 0 ..< 2:
+    var readBox: ptr ReadFdBox = nil
+    var tracked: SegSizeEntry
+    var readPath = ""
+    var isDisk = false
+    var isSealedSnap = false
+    var verifyExt = false
 
-  withLock raw.lock:
-    if raw.closed:
-      return err(cowErr(cowClosed, "segment store is closed"))
-    let szIdx = findSizeIdx(raw.datSizes, loc.segId)
-    if szIdx < 0:
-      return err(cowErr(cowNotFound, "segment not found: " & $loc.segId))
-    if loc.incarnation != 0'u64:
-      let liveInc = raw.datSizes[szIdx].incarnation
-      if liveInc == 0'u64:
-        return err(cowErr(cowCorrupt, "invalid segment header for segment " & $loc.segId))
-      if liveInc != loc.incarnation:
-        return err(
-          cowErr(
-            cowStaleHandle,
-            "segment " & $loc.segId & " incarnation mismatch (segment was dropped and recreated)",
-          )
-        )
-    let dirStr = raw.dir.toString()
-    if dirStr.len == 0:
-      let idx = findRamSegIdx(raw.ramData, loc.segId)
-      if idx < 0:
+    withLock raw.lock:
+      when defined(windows):
+        waitWinReadDrainLocked(raw)
+      if raw.closed:
+        return err(cowErr(cowClosed, "segment store is closed"))
+      let szIdx = findSizeIdx(raw.datSizes, loc.segId)
+      if szIdx < 0:
         return err(cowErr(cowNotFound, "segment not found: " & $loc.segId))
-      let segLen = uint64(raw.ramData[idx].buf.len)
-      if endNeed64 > segLen:
-        let isSealed = findRamSegIdx(raw.ramIdx, loc.segId) >= 0
-        if isSealed and uint64(loc.offset) + uint64(SegRecordHeaderSize) <= segLen:
-          var hLen, hCrc: uint32
-          if parseRecordHeader(
-            raw.ramData[idx].buf.data.toOpenArray(
-              int(loc.offset), int(loc.offset) + SegRecordHeaderSize - 1
-            ),
-            hLen,
-            hCrc,
-          ) and hLen == loc.len:
-            return err(cowErr(cowCorrupt, "sealed segment truncated before requested record"))
-        return err(cowErr(cowInvalidArg, "record out of segment bounds"))
-      rawRec = newSeq[byte](int(totalNeed64))
-      copyMem(addr rawRec[0], addr raw.ramData[idx].buf.data[int(loc.offset)], int(totalNeed64))
-    else:
-      let boxRes = acquireReadFdLocked(raw, loc.segId)
-      if boxRes.isErr:
-        return err(boxRes.error)
-      readBox = boxRes.value
-      tracked = raw.datSizes[szIdx]
-      verifyExt = raw.verifyExternalChanges
-      if verifyExt:
-        readPath = datPath(dirStr, loc.segId)
-      if endNeed64 > tracked.size:
+      if loc.incarnation != 0'u64:
+        let liveInc = raw.datSizes[szIdx].incarnation
+        if liveInc == 0'u64:
+          return err(cowErr(cowCorrupt, "invalid segment header for segment " & $loc.segId))
+        if liveInc != loc.incarnation:
+          return err(
+            cowErr(
+              cowStaleHandle,
+              "segment " & $loc.segId & " incarnation mismatch (segment was dropped and recreated)",
+            )
+          )
+      let dirStr = raw.dir.toString()
+      if dirStr.len == 0:
+        let idx = findRamSegIdx(raw.ramData, loc.segId)
+        if idx < 0:
+          return err(cowErr(cowNotFound, "segment not found: " & $loc.segId))
+        let segLen = uint64(raw.ramData[idx].buf.len)
+        if endNeed64 > segLen:
+          let isSealed = findRamSegIdx(raw.ramIdx, loc.segId) >= 0
+          if isSealed and uint64(loc.offset) + uint64(SegRecordHeaderSize) <= segLen:
+            var hLen, hCrc: uint32
+            if parseRecordHeader(
+              raw.ramData[idx].buf.data.toOpenArray(
+                int(loc.offset), int(loc.offset) + SegRecordHeaderSize - 1
+              ),
+              hLen,
+              hCrc,
+            ) and hLen == loc.len:
+              return err(cowErr(cowCorrupt, "sealed segment truncated before requested record"))
+          return err(cowErr(cowInvalidArg, "record out of segment bounds"))
+        rawRec = newSeq[byte](int(totalNeed64))
+        copyMem(addr rawRec[0], addr raw.ramData[idx].buf.data[int(loc.offset)], int(totalNeed64))
+      else:
+        let boxRes = acquireReadFdLocked(raw, loc.segId)
+        if boxRes.isErr:
+          return err(boxRes.error)
+        readBox = boxRes.value
+        tracked = raw.datSizes[szIdx]
+        verifyExt = raw.verifyExternalChanges
         if verifyExt:
-          let sealRes = sealedOnDiskLocked(raw, dirStr, loc.segId)
-          if sealRes.isErr:
-            inc raw.activeReads
-            releaseReadFdLocked(raw, readBox)
-            return err(sealRes.error)
-          isSealedSnap = sealRes.value
-        else:
-          isSealedSnap = findSizeIdx(raw.idxSizes, loc.segId) >= 0
-      inc raw.activeReads
-      isDisk = true
+          readPath = datPath(dirStr, loc.segId)
+        if endNeed64 > tracked.size:
+          if verifyExt:
+            let sealRes = sealedOnDiskLocked(raw, dirStr, loc.segId)
+            if sealRes.isErr:
+              inc raw.activeReads
+              releaseReadFdLocked(raw, readBox)
+              return err(sealRes.error)
+            isSealedSnap = sealRes.value
+          else:
+            isSealedSnap = findSizeIdx(raw.idxSizes, loc.segId) >= 0
+        inc raw.activeReads
+        isDisk = true
 
-  if isDisk:
+    if not isDisk:
+      break
+
     # Unlocked phase: multiple threads run pread (and optional verifyDataFile) concurrently!
     var invalidateBox = false
     var diskErr: CowError
@@ -2032,6 +2214,10 @@ proc readRawRecord(
           hasDiskErr = true
           invalidateBox = true
 
+    # Remap concurrent drop/close/incarnation/repair errors outside `withLock` so
+    # `diskErr` is never overwritten inside `try...finally` (avoids Nim ORC
+    # `=sink` elision leaks and keeps error string allocation off `raw.lock`).
+    var remapErrKind = 0'u8 # 0=keep diskErr, 1=closed, 2=notFound, 3=staleHandle, 4=retryAfterRepair
     withLock raw.lock:
       if not hasDiskErr and checkGrown:
         # Distinguish a legitimate concurrent `append()` from external file tampering!
@@ -2042,36 +2228,64 @@ proc readRawRecord(
           discard
         elif raw.datSizes[curIdx].incarnation != tracked.incarnation:
           discard
+        elif raw.inFlightAppendTargetSize > 0'u64 and
+            raw.inFlightAppendSegId == loc.segId and
+            uint64(grownSize) <= raw.inFlightAppendTargetSize:
+          # Legitimate unlocked disk append in flight on this segment.
+          discard
         elif uint64(grownSize) > raw.datSizes[curIdx].size:
           # Re-check current size under lock so a concurrent `append()` that
-          # failed and rolled back to `datSizes[curIdx].size` is not misreported
-          # as external file tampering.
+          # failed and rolled back (or was immediately followed by a smaller live
+          # append) is not misreported as external file tampering.
+          let minExpected = raw.datSizes[curIdx].size
+          let maxExpected =
+            if raw.inFlightAppendTargetSize > 0'u64 and raw.inFlightAppendSegId == loc.segId:
+              raw.inFlightAppendTargetSize
+            else:
+              minExpected
           let recheck = osFileSize(readBox.file, readPath)
           if recheck.isErr:
             diskErr = trackedDataError(recheck.error, readPath)
             hasDiskErr = true
             invalidateBox = true
-          elif recheck.value < 0'i64 or uint64(recheck.value) != raw.datSizes[curIdx].size:
+          elif recheck.value < 0'i64 or
+              uint64(recheck.value) < minExpected or
+              uint64(recheck.value) > maxExpected:
             diskErr = cowErr(cowCorrupt, "segment size changed in " & readPath)
             hasDiskErr = true
             invalidateBox = true
       elif hasDiskErr and invalidateBox:
-        # If the segment was legitimately dropped or recreated concurrently while
-        # we were unlocked, report `cowNotFound`/`cowStaleHandle` instead of `cowCorrupt`.
+        # If the segment was legitimately dropped, recreated, or tail-repaired
+        # concurrently while we were unlocked, remap cleanly instead of `cowCorrupt`.
         if raw.closed:
-          diskErr = cowErr(cowClosed, "segment store is closed")
+          remapErrKind = 1'u8
         else:
           let curIdx = findSizeIdx(raw.datSizes, loc.segId)
           if curIdx < 0:
-            diskErr = cowErr(cowNotFound, "segment not found: " & $loc.segId)
+            remapErrKind = 2'u8
           elif raw.datSizes[curIdx].incarnation != tracked.incarnation:
-            diskErr = cowErr(
-              cowStaleHandle,
-              "segment " & $loc.segId & " incarnation mismatch (segment was dropped and recreated)",
-            )
+            remapErrKind = 3'u8
+          elif raw.datSizes[curIdx].truncGen != tracked.truncGen:
+            remapErrKind = 4'u8
       releaseReadFdLocked(raw, readBox, invalidate = invalidateBox)
 
-    if hasDiskErr:
+    if not hasDiskErr:
+      break
+    if remapErrKind == 4'u8 and readAttempt == 0:
+      continue
+    case remapErrKind
+    of 1'u8:
+      return err(cowErr(cowClosed, "segment store is closed"))
+    of 2'u8:
+      return err(cowErr(cowNotFound, "segment not found: " & $loc.segId))
+    of 3'u8:
+      return err(
+        cowErr(
+          cowStaleHandle,
+          "segment " & $loc.segId & " incarnation mismatch (segment was dropped and recreated)",
+        )
+      )
+    else:
       return err(diskErr)
 
   var storedLen, storedCrc: uint32
@@ -2129,40 +2343,51 @@ proc sealIndex*(
   ## Seals an existing segment by fsyncing & closing its `.dat` file (even if its
   ## write handle was rotated away!) and atomically writing its CRC32-protected
   ## `.idx` sidecar (`tmp -> fsync -> rename -> fsyncDir`).
+  ##
+  ## Disk I/O (`osSync`, temp write, rename, `fsyncDir`) runs under `writeLock`
+  ## with the inner state lock unlocked so concurrent `read()` calls never stall.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   let framed = encodeTaggedFrame(SegIdxMagic, idxData)
-  var didSeal = false
   var reservedSealHook = false
   var sealRes: Result[void, CowError] = ok()
-  withLock s.raw.lock:
-    if s.raw.closed:
-      return err(cowErr(cowClosed, "segment store is closed"))
-    if isSegPoisonedLocked(s.raw, segId):
-      return err(
-        cowErr(
-          cowIo,
-          "cannot seal poisoned segment " & $segId & " after a failed rollback; reopen store to recover",
+  withLock s.raw.writeLock:
+    var dirStr = ""
+    var expected: SegSizeEntry
+    var isDisk = false
+    withLock s.raw.lock:
+      if isSegClosedForCallerLocked(s.raw):
+        return err(cowErr(cowClosed, "segment store is closed"))
+      if isSegPoisonedLocked(s.raw, segId):
+        return err(
+          cowErr(
+            cowIo,
+            "cannot seal poisoned segment " & $segId & " after a failed rollback; reopen store to recover",
+          )
         )
-      )
-    let dataIdx = findSizeIdx(s.raw.datSizes, segId)
-    if dataIdx < 0:
-      return err(cowErr(cowNotFound, "segment not found: " & $segId))
-    if s.raw.datSizes[dataIdx].incarnation == 0'u64:
-      return err(cowErr(cowCorrupt, "invalid segment header for segment " & $segId))
-    let dirStr = s.raw.dir.toString()
-    if dirStr.len == 0:
-      let idx = findRamSegIdx(s.raw.ramIdx, segId)
-      if idx >= 0:
-        s.raw.ramIdx[idx].buf.clear()
-        s.raw.ramIdx[idx].buf.addBytes(framed)
+      let dataIdx = findSizeIdx(s.raw.datSizes, segId)
+      if dataIdx < 0:
+        return err(cowErr(cowNotFound, "segment not found: " & $segId))
+      if s.raw.datSizes[dataIdx].incarnation == 0'u64:
+        return err(cowErr(cowCorrupt, "invalid segment header for segment " & $segId))
+      dirStr = s.raw.dir.toString()
+      if dirStr.len == 0:
+        let idx = findRamSegIdx(s.raw.ramIdx, segId)
+        if idx >= 0:
+          s.raw.ramIdx[idx].buf.clear()
+          s.raw.ramIdx[idx].buf.addBytes(framed)
+        else:
+          var entry = RamSegEntry(segId: segId)
+          entry.buf.addBytes(framed)
+          discard insertRamSegLocked(s.raw.ramIdx, entry)
+        setIdxSizeLocked(s.raw, segId, uint64(framed.len))
+        s.raw.datSizes[dataIdx].synced = sync
+        if not s.raw.hooks.onSealIndex.isNil:
+          reservedSealHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
       else:
-        var entry = RamSegEntry(segId: segId)
-        entry.buf.addBytes(framed)
-        discard insertRamSegLocked(s.raw.ramIdx, entry)
-      setIdxSizeLocked(s.raw, segId, uint64(framed.len))
-      didSeal = true
-    else:
+        expected = s.raw.datSizes[dataIdx]
+        isDisk = true
+    if isDisk:
       let dropEx = fileExistsStrict(dropMarkerPath(dirStr, segId))
       if dropEx.isErr:
         return err(dropEx.error)
@@ -2173,7 +2398,9 @@ proc sealIndex*(
             "segment " & $segId & " has a pending drop marker; retry dropSegment",
           )
         )
-      let checked = checkSegmentDiskLocked(s.raw, datPath(dirStr, segId), s.raw.datSizes[dataIdx], sync)
+      let checked = checkSegmentDiskUnderWriteLock(
+        s.raw, datPath(dirStr, segId), expected, sync = sync, verifyExternal = true
+      )
       if checked.isErr:
         return checked
       if s.raw.writeFile.open and s.raw.writeSegId == segId:
@@ -2186,22 +2413,44 @@ proc sealIndex*(
       if wr.isErr:
         discard unlinkFileSafe(tmpIdx)
         return wr
-      let rn = renameFileAtomic(tmpIdx, dstIdx)
-      if rn.isErr:
-        discard unlinkFileSafe(tmpIdx)
-        return rn
-      # Update tracked index size immediately once rename makes `.idx` live on disk
-      # so trailing `fsyncDir` EIO cannot desync `segmentBytes` / `totalBytes`.
-      setIdxSizeLocked(s.raw, segId, uint64(framed.len))
-      didSeal = true
+      when defined(windows):
+        # On Windows NTFS, MoveFileExW(..., MOVEFILE_REPLACE_EXISTING) fails with
+        # ERROR_ACCESS_DENIED if any concurrent reader holds a HANDLE to `dstIdx`.
+        # Keep the slow temp write+fsync unlocked on `s.raw.lock`, then drain
+        # in-flight pure readers under `writeLock` via `winReadDrainWaiters` for
+        # only the fast atomic rename + tracked size update (zero livelock/rewrite).
+        block winRenameIdx:
+          beginWinReadDrainUnderWriteLock(s.raw)
+          defer:
+            endWinReadDrainLocked(s.raw)
+          if s.raw.closed:
+            discard unlinkFileSafe(tmpIdx)
+            return err(cowErr(cowClosed, "segment store is closed"))
+          let rn = renameFileAtomic(tmpIdx, dstIdx)
+          if rn.isErr:
+            return rn
+          setIdxSizeLocked(s.raw, segId, uint64(framed.len))
+      else:
+        let rn = renameFileAtomic(tmpIdx, dstIdx)
+        if rn.isErr:
+          return rn
+        # Update tracked index size immediately once rename makes `.idx` live on disk
+        # so trailing `fsyncDir` EIO cannot desync `segmentBytes` / `totalBytes`.
+        withLock s.raw.lock:
+          setIdxSizeLocked(s.raw, segId, uint64(framed.len))
       if sync:
         let dr = fsyncDir(dirStr)
         if dr.isErr:
           sealRes = dr
-    if didSeal:
-      s.raw.datSizes[dataIdx].synced = sync and sealRes.isOk
-      if not s.raw.hooks.onSealIndex.isNil:
-        reservedSealHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+      withLock s.raw.lock:
+        let dataIdx = findSizeIdx(s.raw.datSizes, segId)
+        if dataIdx >= 0:
+          let didSync = sync and sealRes.isOk
+          s.raw.datSizes[dataIdx].synced = didSync
+          if didSync:
+            s.raw.datSizes[dataIdx].syncedBytes = s.raw.datSizes[dataIdx].size
+        if not s.raw.hooks.onSealIndex.isNil:
+          reservedSealHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
   if reservedSealHook:
     fireSealIndexHookReserved(s, segId, uint64(framed.len))
   sealRes
@@ -2216,28 +2465,45 @@ proc hasIndex*(s: SegmentStore, segId: uint64): bool =
     return findSizeIdx(s.raw.idxSizes, segId) >= 0
 
 proc readIndex*(s: SegmentStore, segId: uint64): Result[seq[byte], CowError] =
-  ## Reads and CRC32-verifies the entire `.idx` sidecar for `segId`.
+  ## Reads and CRC32-verifies the entire `.idx` sidecar for `segId` (disk I/O
+  ## and CRC32 run unlocked via `activeReads` pinning).
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
-  var raw: seq[byte]
-  withLock s.raw.lock:
-    if s.raw.closed:
+  let raw = s.raw
+  retainSegStoreRef(raw)
+  defer:
+    dropSegStoreRef(raw)
+  var rawBytes: seq[byte]
+  var dirStr = ""
+  var isDisk = false
+  withLock raw.lock:
+    when defined(windows):
+      waitWinReadDrainLocked(raw)
+    if raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    let dirStr = s.raw.dir.toString()
+    dirStr = raw.dir.toString()
     if dirStr.len == 0:
-      let idx = findRamSegIdx(s.raw.ramIdx, segId)
+      let idx = findRamSegIdx(raw.ramIdx, segId)
       if idx < 0:
         return err(cowErr(cowNotFound, "segment index not found: " & $segId))
-      raw = s.raw.ramIdx[idx].buf.toSeq()
+      rawBytes = raw.ramIdx[idx].buf.toSeq()
     else:
-      let path = idxPath(dirStr, segId)
-      let r = readAllBytesEx(path)
-      if r.isErr:
-        return err(r.error)
-      if not r.value.exists:
-        return err(cowErr(cowNotFound, "segment index not found: " & $segId))
-      raw = r.value.data
-  decodeTaggedFrame(SegIdxMagic, "segment index", raw)
+      inc raw.activeReads
+      isDisk = true
+  if isDisk:
+    defer:
+      withLock raw.lock:
+        dec raw.activeReads
+        if raw.activeReads == 0:
+          broadcast(raw.closeCond)
+    let path = idxPath(dirStr, segId)
+    let r = readAllBytesEx(path)
+    if r.isErr:
+      return err(r.error)
+    if not r.value.exists:
+      return err(cowErr(cowNotFound, "segment index not found: " & $segId))
+    rawBytes = r.value.data
+  decodeTaggedFrame(SegIdxMagic, "segment index", rawBytes)
 
 proc preadIndexBody*(
     s: SegmentStore, segId: uint64, bodyOffset: int64, length: int
@@ -2245,59 +2511,73 @@ proc preadIndexBody*(
   ## Targeted range read inside the body of `seg_<id>.idx` (offsets are
   ## relative to the start of the decoded `.idx` body, excluding the 8-byte
   ## frame header and 4-byte trailing CRC). Does NOT verify the whole-file CRC
-  ## (call `readIndex` for full checksum verification).
+  ## (call `readIndex` for full checksum verification). Disk I/O runs unlocked.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   if bodyOffset < 0'i64 or length < 0 or bodyOffset > high(int64) - int64(SegTaggedHeaderSize):
     return err(cowErr(cowInvalidArg, "invalid preadIndexBody range"))
 
+  let raw = s.raw
+  retainSegStoreRef(raw)
+  defer:
+    dropSegStoreRef(raw)
   let fileOff = int64(SegTaggedHeaderSize) + bodyOffset
-  withLock s.raw.lock:
-    if s.raw.closed:
+  var dirStr = ""
+  withLock raw.lock:
+    when defined(windows):
+      waitWinReadDrainLocked(raw)
+    if raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    let dirStr = s.raw.dir.toString()
+    dirStr = raw.dir.toString()
     if dirStr.len == 0:
-      let idx = findRamSegIdx(s.raw.ramIdx, segId)
+      let idx = findRamSegIdx(raw.ramIdx, segId)
       if idx < 0:
         return err(cowErr(cowNotFound, "segment index not found: " & $segId))
-      let bodyEnd = int64(s.raw.ramIdx[idx].buf.len) - 4'i64
+      let bodyEnd = int64(raw.ramIdx[idx].buf.len) - 4'i64
       if fileOff > bodyEnd:
         return err(cowErr(cowInvalidArg, "preadIndexBody out of bounds"))
       let avail = int(min(int64(length), bodyEnd - fileOff))
       var sliceBuf = newSeq[byte](avail)
       if avail > 0:
-        copyMem(addr sliceBuf[0], addr s.raw.ramIdx[idx].buf.data[int(fileOff)], avail)
+        copyMem(addr sliceBuf[0], addr raw.ramIdx[idx].buf.data[int(fileOff)], avail)
       return ok(sliceBuf)
+    inc raw.activeReads
 
-    let path = idxPath(dirStr, segId)
-    var fRes = openOsFile(path, omRead)
-    if fRes.isErr:
-      if fRes.error.kind == cowNotFound:
-        return err(cowErr(cowNotFound, "segment index not found: " & $segId))
-      return err(fRes.error)
-    var f = fRes.value
-    defer: closeOsFile(f)
-    let szRes = osFileSize(f)
-    if szRes.isErr:
-      return err(szRes.error)
-    let bodyEnd = szRes.value - 4'i64
-    if fileOff > bodyEnd:
-      return err(cowErr(cowInvalidArg, "preadIndexBody out of bounds"))
-    let want = int(min(int64(length), bodyEnd - fileOff))
-    var outBuf = newSeq[byte](want)
-    if want > 0:
-      let pr = osPreadExact(f, addr outBuf[0], want, fileOff)
-      if pr.isErr:
-        return err(pr.error)
-    return ok(outBuf)
+  defer:
+    withLock raw.lock:
+      dec raw.activeReads
+      if raw.activeReads == 0:
+        broadcast(raw.closeCond)
+
+  let path = idxPath(dirStr, segId)
+  var fRes = openOsFile(path, omRead)
+  if fRes.isErr:
+    if fRes.error.kind == cowNotFound:
+      return err(cowErr(cowNotFound, "segment index not found: " & $segId))
+    return err(fRes.error)
+  var f = fRes.value
+  defer: closeOsFile(f)
+  let szRes = osFileSize(f)
+  if szRes.isErr:
+    return err(szRes.error)
+  let bodyEnd = szRes.value - 4'i64
+  if fileOff > bodyEnd:
+    return err(cowErr(cowInvalidArg, "preadIndexBody out of bounds"))
+  let want = int(min(int64(length), bodyEnd - fileOff))
+  var outBuf = newSeq[byte](want)
+  if want > 0:
+    let pr = osPreadExact(f, addr outBuf[0], want, fileOff)
+    if pr.isErr:
+      return err(pr.error)
+  ok(outBuf)
 
 proc writeMeta*(
     s: SegmentStore, name: string, data: openArray[byte], sync = true
 ): Result[void, CowError] =
   ## Atomically persists a named CRC32-framed metadata/manifest blob
   ## (`meta_<name>.meta`) via `meta_<name>.meta.tmp -> fsync -> rename -> fsyncDir`.
-  ## Names are case-insensitive ASCII (normalized to lowercase) and reject path
-  ## traversal and Windows reserved device names.
+  ## Disk I/O runs under `writeLock` with the inner state lock unlocked so
+  ## concurrent `read()` calls never stall on metadata `fsync()`.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   let normRes = validateAndNormMetaName(name)
@@ -2305,23 +2585,49 @@ proc writeMeta*(
     return err(normRes.error)
   let norm = normRes.value
   let framed = encodeTaggedFrame(SegMetaMagic, data)
-  withLock s.raw.lock:
-    if s.raw.closed:
-      return err(cowErr(cowClosed, "segment store is closed"))
-    let dirStr = s.raw.dir.toString()
-    if dirStr.len == 0:
-      let idx = findRamMetaIdx(s.raw.ramMeta, norm)
-      if idx >= 0:
-        s.raw.ramMeta[idx].buf.clear()
-        s.raw.ramMeta[idx].buf.addBytes(framed)
-      else:
-        var entry = RamMetaEntry(name: initCBytes(norm))
-        entry.buf.addBytes(framed)
-        s.raw.ramMeta.add(entry)
+  withLock s.raw.writeLock:
+    var dirStr = ""
+    withLock s.raw.lock:
+      if isSegClosedForCallerLocked(s.raw):
+        return err(cowErr(cowClosed, "segment store is closed"))
+      dirStr = s.raw.dir.toString()
+      if dirStr.len == 0:
+        let idx = findRamMetaIdx(s.raw.ramMeta, norm)
+        if idx >= 0:
+          s.raw.ramMeta[idx].buf.clear()
+          s.raw.ramMeta[idx].buf.addBytes(framed)
+        else:
+          var entry = RamMetaEntry(name: initCBytes(norm))
+          entry.buf.addBytes(framed)
+          s.raw.ramMeta.add(entry)
+        return ok()
+    when defined(windows):
+      # Keep slow temp write+fsync unlocked on `s.raw.lock`, then drain pure
+      # readers under `writeLock` via `winReadDrainWaiters` for only the fast
+      # MoveFileExW rename (zero NTFS ERROR_ACCESS_DENIED, zero livelock).
+      let tmpMeta = metaTmpPath(dirStr, norm)
+      let dstMeta = metaPath(dirStr, norm)
+      let wr = writeAllBytes(tmpMeta, framed, sync = true)
+      if wr.isErr:
+        discard unlinkFileSafe(tmpMeta)
+        return wr
+      block winRenameMeta:
+        beginWinReadDrainUnderWriteLock(s.raw)
+        defer:
+          endWinReadDrainLocked(s.raw)
+        if s.raw.closed:
+          discard unlinkFileSafe(tmpMeta)
+          return err(cowErr(cowClosed, "segment store is closed"))
+        let rn = renameFileAtomic(tmpMeta, dstMeta)
+        if rn.isErr:
+          return rn
+      if sync:
+        return fsyncDir(dirStr)
       return ok()
-    return atomicWriteFile(
-      metaTmpPath(dirStr, norm), metaPath(dirStr, norm), framed, sync = sync
-    )
+    else:
+      return atomicWriteFile(
+        metaTmpPath(dirStr, norm), metaPath(dirStr, norm), framed, sync = sync
+      )
 
 proc hasMeta*(s: SegmentStore, name: string): bool =
   ## Returns `true` if metadata blob `meta_<name>.meta` exists.
@@ -2331,51 +2637,117 @@ proc hasMeta*(s: SegmentStore, name: string): bool =
   if normRes.isErr:
     return false
   let norm = normRes.value
-  withLock s.raw.lock:
-    if s.raw.closed:
+  let raw = s.raw
+  retainSegStoreRef(raw)
+  defer:
+    dropSegStoreRef(raw)
+  var dirStr = ""
+  withLock raw.lock:
+    when defined(windows):
+      waitWinReadDrainLocked(raw)
+    if raw.closed:
       return false
-    let dirStr = s.raw.dir.toString()
+    dirStr = raw.dir.toString()
     if dirStr.len == 0:
-      return findRamMetaIdx(s.raw.ramMeta, norm) >= 0
-    return fileExists(metaPath(dirStr, norm))
+      return findRamMetaIdx(raw.ramMeta, norm) >= 0
+    inc raw.activeReads
+  defer:
+    withLock raw.lock:
+      dec raw.activeReads
+      if raw.activeReads == 0:
+        broadcast(raw.closeCond)
+  fileExists(metaPath(dirStr, norm))
 
 proc readMeta*(s: SegmentStore, name: string): Result[seq[byte], CowError] =
-  ## Reads and CRC32-verifies a named metadata/manifest blob (`meta_<name>.meta`).
+  ## Reads and CRC32-verifies a named metadata/manifest blob (`meta_<name>.meta`)
+  ## with disk I/O and CRC32 executed unlocked via `activeReads` pinning.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   let normRes = validateAndNormMetaName(name)
   if normRes.isErr:
     return err(normRes.error)
   let norm = normRes.value
-  var raw: seq[byte]
-  withLock s.raw.lock:
-    if s.raw.closed:
+  let raw = s.raw
+  retainSegStoreRef(raw)
+  defer:
+    dropSegStoreRef(raw)
+  var rawBytes: seq[byte]
+  var dirStr = ""
+  var isDisk = false
+  withLock raw.lock:
+    when defined(windows):
+      waitWinReadDrainLocked(raw)
+    if raw.closed:
       return err(cowErr(cowClosed, "segment store is closed"))
-    let dirStr = s.raw.dir.toString()
+    dirStr = raw.dir.toString()
     if dirStr.len == 0:
-      let idx = findRamMetaIdx(s.raw.ramMeta, norm)
+      let idx = findRamMetaIdx(raw.ramMeta, norm)
       if idx < 0:
         return err(cowErr(cowNotFound, "metadata not found: " & name))
-      raw = s.raw.ramMeta[idx].buf.toSeq()
+      rawBytes = raw.ramMeta[idx].buf.toSeq()
     else:
-      let path = metaPath(dirStr, norm)
-      let r = readAllBytesEx(path)
-      if r.isErr:
-        return err(r.error)
-      if not r.value.exists:
-        return err(cowErr(cowNotFound, "metadata not found: " & name))
-      raw = r.value.data
-  decodeTaggedFrame(SegMetaMagic, "segment metadata", raw)
+      inc raw.activeReads
+      isDisk = true
+  if isDisk:
+    defer:
+      withLock raw.lock:
+        dec raw.activeReads
+        if raw.activeReads == 0:
+          broadcast(raw.closeCond)
+    let path = metaPath(dirStr, norm)
+    let r = readAllBytesEx(path)
+    if r.isErr:
+      return err(r.error)
+    if not r.value.exists:
+      return err(cowErr(cowNotFound, "metadata not found: " & name))
+    rawBytes = r.value.data
+  decodeTaggedFrame(SegMetaMagic, "segment metadata", rawBytes)
 
 # --- Streaming recovery scan & O(1) crash-safe segment drop ------------------
 
-proc finishSegRecoveryLocked(
+proc reDirtySegmentRange(
+    scanned, tf: OsFile, fromOff, validBytes: int64
+): Result[void, CowError] {.gcsafe.} =
+  ## Re-writes `[fromOff ..< validBytes)` in 64 KiB chunks back to `tf` via
+  ## `osPwriteAll` so Linux clean-page amnesia after a failed `fsync` can never
+  ## let a fresh `osSync` return 0 without flushing unconfirmed bytes to media.
+  if validBytes <= fromOff:
+    return ok()
+  const ChunkSize = 64 * 1024
+  var buf = newSeq[byte](int(min(int64(ChunkSize), validBytes - fromOff)))
+  var off = fromOff
+  while off < validBytes:
+    let n = int(min(int64(buf.len), validBytes - off))
+    let rd = osPreadExact(scanned, addr buf[0], n, off)
+    if rd.isErr:
+      return err(rd.error)
+    let wr = osPwriteAll(tf, buf.toOpenArray(0, n - 1), off)
+    if wr.isErr:
+      return err(wr.error)
+    off += int64(n)
+  ok()
+
+proc finishSegRecoveryUnderWriteLock(
     st: ptr SegmentStoreState, path: string, scanned: OsFile,
     expected: SegSizeEntry, validBytes: int64
 ): Result[void, CowError] {.gcsafe.} =
+  ## Caller MUST hold `st.writeLock` with `st.lock` UNLOCKED.
   ## A callback can replace a path even with a copy of the original header.
   ## Keep the scan handle alive and verify the file before touching its tail.
+  ##
+  ## * Poisoned segments re-dirty `[syncedBytes ..< validBytes)` via `osPwriteAll`
+  ##   before `osSync` (true Linux fsyncgate immunity).
+  ## * On POSIX, `osPwriteAll`, `osTruncate`, and `osSync` all execute outside
+  ##   `st.lock` so unrelated `read()` calls experience 0 ms stall.
+  ## * On Windows, only the fast `osTruncate` uses `beginWinReadDrainUnderWriteLock`.
   let segId = expected.segId
+  var wasPoisoned = false
+  var syncedWatermark = 0'u64
+  withLock st.lock:
+    wasPoisoned = isSegPoisonedLocked(st, segId)
+    let dIdx = findSizeIdx(st.datSizes, segId)
+    if dIdx >= 0:
+      syncedWatermark = st.datSizes[dIdx].syncedBytes
   let tfRes = openOsFile(path, omReadWrite)
   if tfRes.isErr:
     return err(trackedDataError(tfRes.error, path))
@@ -2390,22 +2762,70 @@ proc finishSegRecoveryLocked(
     let vr = verifyDataFile(tf, path, expected)
     if vr.isErr:
       return err(vr.error)
+  if wasPoisoned and validBytes > int64(syncedWatermark):
+    let rw = reDirtySegmentRange(scanned, tf, int64(syncedWatermark), validBytes)
+    if rw.isErr:
+      return err(rw.error)
   if size.value > validBytes:
     if st.writeFile.open and st.writeSegId == segId:
       closeWriteLocked(st)
-    closeReadForSegLocked(st, segId)
-    let tr = osTruncate(tf, validBytes)
-    if tr.isErr:
-      return err(tr.error)
-    # The size has changed even if sync fails. Leave the segment poisoned
-    # on failure so a later scan can retry the sync.
-    setDatSizeLocked(st, segId, uint64(validBytes), expected.incarnation)
-    bumpDatTruncGenLocked(st, segId)
+    when defined(windows):
+      beginWinReadDrainUnderWriteLock(st)
+      var drainHeld = true
+      defer:
+        if drainHeld:
+          endWinReadDrainLocked(st)
+      closeReadForSegLocked(st, segId)
+      let tr = osTruncate(tf, validBytes)
+      if tr.isErr:
+        return err(tr.error)
+      setDatSizeLocked(st, segId, uint64(validBytes), expected.incarnation)
+      bumpDatTruncGenLocked(st, segId)
+      endWinReadDrainLocked(st)
+      drainHeld = false
+    else:
+      var prevHasDat = false
+      var prevDat: SegSizeEntry
+      withLock st.lock:
+        let prevIdx = findSizeIdx(st.datSizes, segId)
+        if prevIdx >= 0:
+          prevHasDat = true
+          prevDat = st.datSizes[prevIdx]
+        closeReadForSegLocked(st, segId)
+        # Publish the reduced size and keep the segment poisoned BEFORE running
+        # `ftruncate` unlocked so readers never read past `validBytes`, unrelated
+        # readers experience 0 ms stall, and concurrent `verifyExternalChanges`
+        # readers see the legitimate in-flight upper size bound (`size.value`).
+        setDatSizeLocked(st, segId, uint64(validBytes), expected.incarnation)
+        bumpDatTruncGenLocked(st, segId)
+        markSegPoisonedLocked(st, segId)
+        st.inFlightAppendSegId = segId
+        st.inFlightAppendTargetSize = uint64(size.value)
+      let tr = osTruncate(tf, validBytes)
+      withLock st.lock:
+        st.inFlightAppendSegId = 0'u64
+        st.inFlightAppendTargetSize = 0'u64
+        if tr.isErr and prevHasDat:
+          # Physical file was not truncated: restore the exact pre-existing
+          # `datSizes` entry without fabricating a phantom entry for a failed
+          # first append or promoting an uncommitted failed-rollback tail.
+          setDatSizeLocked(st, segId, prevDat.size, prevDat.incarnation, synced = prevDat.synced)
+          let curIdx = findSizeIdx(st.datSizes, segId)
+          if curIdx >= 0:
+            st.datSizes[curIdx].syncedBytes = prevDat.syncedBytes
+          bumpDatTruncGenLocked(st, segId)
+      if tr.isErr:
+        return err(tr.error)
   let sr = osSync(tf)
   if sr.isErr:
-    markSegPoisonedLocked(st, segId)
+    withLock st.lock:
+      markSegPoisonedLocked(st, segId)
     return err(sr.error)
-  clearSegPoisonedLocked(st, segId)
+  withLock st.lock:
+    let dIdx = findSizeIdx(st.datSizes, segId)
+    if dIdx >= 0 and uint64(validBytes) > st.datSizes[dIdx].syncedBytes:
+      st.datSizes[dIdx].syncedBytes = uint64(validBytes)
+    clearSegPoisonedLocked(st, segId)
   ok()
 
 proc iterRecords*(
@@ -2450,80 +2870,82 @@ proc iterRecords*(
   var fileLen = 0'i64
   var path = ""
 
-  withLock raw.lock:
-    if raw.closed:
-      return err(cowErr(cowClosed, "segment store is closed"))
-    dirStr = raw.dir.toString()
-    if dirStr.len == 0:
-      let sIdx0 = findSizeIdx(raw.datSizes, segId)
+  block iterSetup:
+    acquire(raw.writeLock)
+    defer:
+      release(raw.writeLock)
+    # Disk setup under `raw.writeLock` (brief `raw.lock` reads only; disk I/O
+    # and any header-less recovery run outside `raw.lock` on all platforms).
+    var sIdx0 = -1
+    var poisoned = false
+    var knownSealed = false
+    withLock raw.lock:
+      if isSegClosedForCallerLocked(raw):
+        return err(cowErr(cowClosed, "segment store is closed"))
+      dirStr = raw.dir.toString()
+      if dirStr.len == 0:
+        let sIdxRam = findSizeIdx(raw.datSizes, segId)
+        if sIdxRam >= 0:
+          startTruncGen = raw.datSizes[sIdxRam].truncGen
+        isRam = true
+        isSealed = findRamSegIdx(raw.ramIdx, segId) >= 0
+        let idx = findRamSegIdx(raw.ramData, segId)
+        if idx >= 0:
+          hasRamSeg = true
+          ramSnap = raw.ramData[idx].buf.toSeq()
+        break iterSetup
+      if raw.writeFile.open and raw.writeSegId == segId:
+        closeWriteLocked(raw)
+      discard closeReadForSegLocked(raw, segId)
+      sIdx0 = findSizeIdx(raw.datSizes, segId)
       if sIdx0 >= 0:
         startTruncGen = raw.datSizes[sIdx0].truncGen
-      isRam = true
-      isSealed = findRamSegIdx(raw.ramIdx, segId) >= 0
-      let idx = findRamSegIdx(raw.ramData, segId)
-      if idx >= 0:
-        hasRamSeg = true
-        ramSnap = raw.ramData[idx].buf.toSeq()
-    else:
-      when defined(windows):
-        # Drain all active unlocked readers (including LRU-evicted boxes) before
-        # sampling `datSizes` / `isSealed` or truncating on Windows.
-        while not raw.closed:
-          if raw.writeFile.open and raw.writeSegId == segId:
-            closeWriteLocked(raw)
-          discard closeReadForSegLocked(raw, segId)
-          if raw.activeReads == 0:
-            break
-          wait(raw.closeCond, raw.lock)
-        if raw.closed:
-          return err(cowErr(cowClosed, "segment store is closed"))
-      else:
-        if raw.writeFile.open and raw.writeSegId == segId:
-          closeWriteLocked(raw)
-        discard closeReadForSegLocked(raw, segId)
-      let sIdx0 = findSizeIdx(raw.datSizes, segId)
-      if sIdx0 >= 0:
-        startTruncGen = raw.datSizes[sIdx0].truncGen
-      let poisoned = isSegPoisonedLocked(raw, segId)
+        scanned = raw.datSizes[sIdx0]
+        fileLen = int64(scanned.size)
+      poisoned = isSegPoisonedLocked(raw, segId)
       if sIdx0 < 0 and not poisoned:
         return ok((0, 0'i64, false))
-      let sealRes = sealedOnDiskLocked(raw, dirStr, segId)
+      knownSealed = findSizeIdx(raw.idxSizes, segId) >= 0
+    if knownSealed:
+      isSealed = true
+    else:
+      let sealRes = fileExistsStrict(idxPath(dirStr, segId))
       if sealRes.isErr:
         return err(sealRes.error)
       isSealed = sealRes.value
-      path = datPath(dirStr, segId)
-      let fRes = openOsFile(path, omRead)
-      if fRes.isErr:
-        if sIdx0 < 0 and fRes.error.kind == cowNotFound:
-          return ok((0, 0'i64, false))
-        return err(trackedDataError(fRes.error, path))
-      f = fRes.value
-      if sIdx0 >= 0:
-        scanned = raw.datSizes[sIdx0]
-        fileLen = int64(scanned.size)
-      if fileLen < SegHeaderSize:
-        # A crash or a failed first append (including an atomic header+record
-        # write whose rollback truncate failed) can leave uncommitted bytes
-        # without a committed `datSizes` entry. No records can be delivered, so
-        # finish recovery under this lock.
-        let sz = osFileSize(f)
-        if sz.isErr:
-          return err(sz.error)
-        let poisonedNewFirstAppend = sIdx0 < 0 and poisoned and not isSealed
-        if isSealed or (not poisonedNewFirstAppend and sz.value >= SegHeaderSize) or
-            (sIdx0 >= 0 and sz.value != fileLen):
-          return err(cowErr(cowCorrupt, "unexpected segment header size in " & path))
-        scanned.size = uint64(sz.value)
-        let repair = finishSegRecoveryLocked(raw, path, f, scanned, 0)
-        if repair.isErr:
-          return err(repair.error)
-        return ok((0, 0'i64, sz.value > 0))
-      # Scan only the committed prefix. A failed rollback can leave bytes
-      # beyond it, and a callback can append while the scan is in progress.
-      let vr = verifyDataFile(f, path, scanned, allowExtraTail = poisoned and not isSealed)
-      if vr.isErr:
-        return err(vr.error)
-      scanned.size = uint64(vr.value)
+    path = datPath(dirStr, segId)
+    let fRes = openOsFile(path, omRead)
+    if fRes.isErr:
+      if sIdx0 < 0 and fRes.error.kind == cowNotFound:
+        return ok((0, 0'i64, false))
+      return err(trackedDataError(fRes.error, path))
+    f = fRes.value
+    if fileLen < SegHeaderSize:
+      # A crash or a failed first append (including an atomic header+record
+      # write whose rollback truncate failed) can leave uncommitted bytes
+      # without a committed `datSizes` entry. No records can be delivered, so
+      # finish recovery under `writeLock`.
+      let sz = osFileSize(f)
+      if sz.isErr:
+        return err(sz.error)
+      let poisonedNewFirstAppend = sIdx0 < 0 and poisoned and not isSealed
+      if isSealed or (not poisonedNewFirstAppend and sz.value >= SegHeaderSize) or
+          (sIdx0 >= 0 and sz.value != fileLen):
+        return err(cowErr(cowCorrupt, "unexpected segment header size in " & path))
+      scanned.size = uint64(sz.value)
+      let repair = finishSegRecoveryUnderWriteLock(raw, path, f, scanned, 0)
+      if repair.isErr:
+        return err(repair.error)
+      return ok((0, 0'i64, sz.value > 0))
+    # Scan only the committed prefix. A failed rollback can leave bytes
+    # beyond it, and a callback can append while the scan is in progress.
+    let vr = verifyDataFile(f, path, scanned, allowExtraTail = poisoned and not isSealed)
+    if vr.isErr:
+      return err(vr.error)
+    scanned.size = uint64(vr.value)
+    withLock raw.lock:
+      if isSegClosedForCallerLocked(raw):
+        return err(cowErr(cowClosed, "segment store is closed"))
       inc raw.activeIters
       tlsPushIterRaw(raw)
       hasIterRef = true
@@ -2545,7 +2967,7 @@ proc iterRecords*(
       if ramSnap.len > 0:
         truncated = true
         withLock raw.lock:
-          if not raw.closed and findRamSegIdx(raw.ramIdx, segId) < 0:
+          if not isSegClosedForCallerLocked(raw) and findRamSegIdx(raw.ramIdx, segId) < 0:
             let idx = findRamSegIdx(raw.ramData, segId)
             let sIdx = findSizeIdx(raw.datSizes, segId)
             if idx >= 0 and raw.ramData[idx].buf.len == origLen and
@@ -2605,7 +3027,7 @@ proc iterRecords*(
       if corruptMiddle and not allowTruncateCorruptMid:
         return err(cowErr(cowCorrupt, "corrupted record in middle of segment " & $segId & " at byte " & $validBytes))
       withLock raw.lock:
-        if not raw.closed and findRamSegIdx(raw.ramIdx, segId) < 0:
+        if not isSegClosedForCallerLocked(raw) and findRamSegIdx(raw.ramIdx, segId) < 0:
           let idx = findRamSegIdx(raw.ramData, segId)
           let sIdx = findSizeIdx(raw.datSizes, segId)
           if idx >= 0 and raw.ramData[idx].buf.len == origLen and
@@ -2617,7 +3039,7 @@ proc iterRecords*(
             clearSegPoisonedLocked(raw, segId)
     elif not stoppedEarly and not isSealed:
       withLock raw.lock:
-        if not raw.closed and isSegPoisonedLocked(raw, segId):
+        if not isSegClosedForCallerLocked(raw) and isSegPoisonedLocked(raw, segId):
           let idx = findRamSegIdx(raw.ramData, segId)
           let sIdx = findSizeIdx(raw.datSizes, segId)
           if idx >= 0 and raw.ramData[idx].buf.len == origLen and
@@ -2724,44 +3146,63 @@ proc iterRecords*(
       return err(cowErr(cowCorrupt, "corrupted record in middle of segment " & $segId & " at byte " & $validBytes))
 
   if not stoppedEarly and not isSealed:
-    withLock raw.lock:
-      if not raw.closed and (truncated or isSegPoisonedLocked(raw, segId)):
-        # Skip recovery if another operation already dropped, sealed, repaired
-        # or appended to this segment, even if it grew back to the same size.
-        let i = findSizeIdx(raw.datSizes, segId)
-        if i >= 0 and raw.datSizes[i].size == uint64(fileLen) and
-            raw.datSizes[i].incarnation == diskInc and
-            raw.datSizes[i].truncGen == startTruncGen:
-          let sealed = sealedOnDiskLocked(raw, dirStr, segId)
-          if sealed.isErr:
-            return err(sealed.error)
-          if not sealed.value:
-            let repair = finishSegRecoveryLocked(raw, path, f, scanned, validBytes)
-            if repair.isErr:
-              return err(repair.error)
-            truncated = scanned.size > uint64(validBytes)
+    withLock raw.writeLock:
+      var needRepair = false
+      var knownSealed = false
+      withLock raw.lock:
+        if not isSegClosedForCallerLocked(raw) and (truncated or isSegPoisonedLocked(raw, segId)):
+          # Skip recovery if another operation already dropped, sealed, repaired
+          # or appended to this segment, even if it grew back to the same size.
+          let i = findSizeIdx(raw.datSizes, segId)
+          if i >= 0 and raw.datSizes[i].size == uint64(fileLen) and
+              raw.datSizes[i].incarnation == diskInc and
+              raw.datSizes[i].truncGen == startTruncGen:
+            needRepair = true
+            knownSealed = findSizeIdx(raw.idxSizes, segId) >= 0
+      if needRepair and not knownSealed:
+        let sealed = fileExistsStrict(idxPath(dirStr, segId))
+        if sealed.isErr:
+          return err(sealed.error)
+        if not sealed.value:
+          let repair = finishSegRecoveryUnderWriteLock(raw, path, f, scanned, validBytes)
+          if repair.isErr:
+            return err(repair.error)
+          truncated = scanned.size > uint64(validBytes)
   ok((count, validBytes, truncated))
 
 proc dropSegment*(
     s: SegmentStore, segId: uint64, syncDir = false
 ): Result[void, CowError] =
   ## Crash-atomic segment deletion: closes any open handles on `segId`, writes
-  ## a `seg_<id>.drop` marker BEFORE unlinking `.idx` and `.dat` (so a crash
+  ## a `seg_<id>.drop` marker BEFORE removing `.idx` and `.dat` (so a crash
   ## mid-drop completes deletion on reopen instead of exposing a sealed segment
   ## as unsealed writable), removes the marker (propagating any unlink error so
   ## a stale marker can never silently delete a reused segment ID), and
-  ## optionally syncs the directory.
+  ## optionally syncs the directory. All unlinks and `fsyncDir` execute outside
+  ## the inner state lock (`lock`), so unrelated concurrent `read()` calls never
+  ## stall even when deleting multi-gigabyte segments.
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   var didDrop = false
   var reservedDropHook = false
   var totalAfter = 0'u64
   var dropRes: Result[void, CowError] = ok()
+
+  var dirStr = ""
+  var isRam = false
+  acquire(s.raw.writeLock)
+  var writeLockHeld = true
+  defer:
+    if writeLockHeld:
+      release(s.raw.writeLock)
   withLock s.raw.lock:
-    if s.raw.closed:
+    if isSegClosedForCallerLocked(s.raw):
       return err(cowErr(cowClosed, "segment store is closed"))
-    let dirStr = s.raw.dir.toString()
-    if dirStr.len == 0:
+    dirStr = s.raw.dir.toString()
+    isRam = dirStr.len == 0
+
+  if isRam:
+    withLock s.raw.lock:
       let existed =
         findRamSegIdx(s.raw.ramData, segId) >= 0 or
         findRamSegIdx(s.raw.ramIdx, segId) >= 0
@@ -2772,82 +3213,177 @@ proc dropSegment*(
       clearSegPoisonedLocked(s.raw, segId)
       didDrop = existed
       totalAfter = s.raw.trackedBytes
-    else:
-      when defined(windows):
-        # Drain all active unlocked readers and external iterRecords scans
-        # (including LRU-evicted boxes) and re-close handles after each wake
-        # before unlinking on Windows.
-        let myIterDepth = tlsCountIterRaw(s.raw)
-        while not s.raw.closed:
-          if s.raw.writeFile.open and s.raw.writeSegId == segId:
-            closeWriteLocked(s.raw)
-          discard closeReadForSegLocked(s.raw, segId)
-          if s.raw.activeReads == 0 and s.raw.activeIters <= myIterDepth:
-            break
-          wait(s.raw.closeCond, s.raw.lock)
-        if s.raw.closed:
-          return err(cowErr(cowClosed, "segment store is closed"))
-      else:
+      if didDrop and not s.raw.hooks.onDrop.isNil:
+        reservedDropHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+  else:
+    let dp = datPath(dirStr, segId)
+    let ip = idxPath(dirStr, segId)
+    let mp = dropMarkerPath(dirStr, segId)
+    # Step A (`writeLock` only; `lock` unlocked): check files & persist `.drop` marker.
+    let dpEx = fileExistsStrict(dp)
+    if dpEx.isErr:
+      return err(dpEx.error)
+    let ipEx = fileExistsStrict(ip)
+    if ipEx.isErr:
+      return err(ipEx.error)
+    let mpEx = fileExistsStrict(mp)
+    if mpEx.isErr:
+      return err(mpEx.error)
+    let hasFiles = dpEx.value or ipEx.value
+    let hadMarker = mpEx.value
+    if hadMarker:
+      withLock s.raw.lock:
+        markSegPendingDropLocked(s.raw, segId)
+    if hasFiles and not hadMarker:
+      var empty: array[0, byte]
+      let mw = writeAllBytes(mp, empty, sync = false)
+      if mw.isErr:
+        return mw
+      withLock s.raw.lock:
+        markSegPendingDropLocked(s.raw, segId)
+      if syncDir:
+        let dr0 = fsyncDir(dirStr)
+        if dr0.isErr:
+          # Nothing unlinked yet: clean up marker before returning error!
+          if unlinkFileSafe(mp, syncDir = false).isOk:
+            withLock s.raw.lock:
+              clearSegPendingDropLocked(s.raw, segId)
+          return dr0
+    # Step B1 (brief `lock`, plus Windows NTFS tombstone rename under pure-reader
+    # drain): close write handle, detach read FDs, and untrack `idxSizes`/`datSizes`.
+    # On Windows, renaming `.idx`/`.dat` to unique `.tomb.<seq>` names frees the
+    # live filenames IMMEDIATELY even while concurrent `iterRecords` handles stay
+    # open (`FILE_SHARE_DELETE`), eliminating all iterator-wait deadlocks and
+    # NTFS delete-pending reuse conflicts. All `unlink()`/`DeleteFileW()` calls
+    # then run in Step B2 completely OUTSIDE `s.raw.lock` (0 ms reader stall).
+    when defined(windows):
+      let tombSuffix = ".tomb." & $nextSegIncarnation()
+      let tombIp = ip & tombSuffix
+      let tombDp = dp & tombSuffix
+      var movedIdx = false
+      var movedDat = false
+      var stepB1Err: CowError
+      var hasStepB1Err = false
+      block dropStepB1Win:
+        beginWinReadDrainUnderWriteLock(s.raw)
+        defer:
+          endWinReadDrainLocked(s.raw)
         if s.raw.writeFile.open and s.raw.writeSegId == segId:
           closeWriteLocked(s.raw)
         discard closeReadForSegLocked(s.raw, segId)
-      let dp = datPath(dirStr, segId)
-      let ip = idxPath(dirStr, segId)
-      let dpEx = fileExistsStrict(dp)
-      if dpEx.isErr:
-        return err(dpEx.error)
-      let ipEx = fileExistsStrict(ip)
-      if ipEx.isErr:
-        return err(ipEx.error)
-      let mp = dropMarkerPath(dirStr, segId)
-      let mpEx = fileExistsStrict(mp)
-      if mpEx.isErr:
-        return err(mpEx.error)
-      let hasFiles = dpEx.value or ipEx.value
-      let hadMarker = mpEx.value
-      if hadMarker:
-        markSegPendingDropLocked(s.raw, segId)
-      if hasFiles and not hadMarker:
-        var empty: array[0, byte]
-        let mw = writeAllBytes(mp, empty, sync = false)
-        if mw.isErr:
-          return mw
-        markSegPendingDropLocked(s.raw, segId)
-        if syncDir:
-          let dr0 = fsyncDir(dirStr)
-          if dr0.isErr:
-            # Nothing unlinked yet: clean up marker before returning error!
+        let mi = winRenameToTombstone(ip, tombIp)
+        if mi.isErr:
+          if not hadMarker:
             if unlinkFileSafe(mp, syncDir = false).isOk:
               clearSegPendingDropLocked(s.raw, segId)
-            return dr0
-      # Unlink .idx and .idx.tmp BEFORE .dat, then remove the .drop marker.
-      let r1 = unlinkFileSafe(ip, syncDir = false)
-      if r1.isErr:
-        if not hadMarker:
-          if unlinkFileSafe(mp, syncDir = false).isOk:
-            clearSegPendingDropLocked(s.raw, segId)
-        return r1
-      setIdxSizeLocked(s.raw, segId, 0'u64)
+          stepB1Err = mi.error
+          hasStepB1Err = true
+          break dropStepB1Win
+        movedIdx = mi.value
+        setIdxSizeLocked(s.raw, segId, 0'u64)
+        let md = winRenameToTombstone(dp, tombDp)
+        if md.isErr:
+          stepB1Err = md.error
+          hasStepB1Err = true
+          break dropStepB1Win
+        movedDat = md.value
+        setDatSizeLocked(s.raw, segId, 0'u64)
+        clearSegPoisonedLocked(s.raw, segId)
+        didDrop = hasFiles
+        totalAfter = s.raw.trackedBytes
+      if hasStepB1Err:
+        if movedIdx:
+          discard unlinkFileSafe(tombIp, syncDir = false)
+        return err(stepB1Err)
+      # Step B2 (`writeLock` only; `lock` unlocked): delete tombstones, temp, and marker.
+      if movedIdx:
+        discard unlinkFileSafe(tombIp, syncDir = false)
+      if movedDat:
+        discard unlinkFileSafe(tombDp, syncDir = false)
       let r2 = unlinkFileSafe(idxTmpPath(dirStr, segId), syncDir = false)
       if r2.isErr:
+        dropRes = r2
+      elif hasFiles or hadMarker:
+        let r4 = unlinkFileSafe(mp, syncDir = false)
+        if r4.isErr:
+          dropRes = r4
+        else:
+          withLock s.raw.lock:
+            clearSegPendingDropLocked(s.raw, segId)
+    else:
+      var savedHasDat = false
+      var savedDat: SegSizeEntry
+      var savedHasIdx = false
+      var savedIdx: SegSizeEntry
+      var savedWasPoisoned = false
+      withLock s.raw.lock:
+        let dIdx = findSizeIdx(s.raw.datSizes, segId)
+        if dIdx >= 0:
+          savedHasDat = true
+          savedDat = s.raw.datSizes[dIdx]
+        let iIdx = findSizeIdx(s.raw.idxSizes, segId)
+        if iIdx >= 0:
+          savedHasIdx = true
+          savedIdx = s.raw.idxSizes[iIdx]
+        savedWasPoisoned = isSegPoisonedLocked(s.raw, segId)
+        if s.raw.writeFile.open and s.raw.writeSegId == segId:
+          closeWriteLocked(s.raw)
+        discard closeReadForSegLocked(s.raw, segId)
+        setIdxSizeLocked(s.raw, segId, 0'u64)
+        setDatSizeLocked(s.raw, segId, 0'u64)
+        clearSegPoisonedLocked(s.raw, segId)
+        didDrop = hasFiles
+        totalAfter = s.raw.trackedBytes
+      # Step B2 (`writeLock` only; `lock` unlocked): unlink `.idx`, `.idx.tmp`, `.dat`, `.drop`.
+      let r1 = unlinkFileSafe(ip, syncDir = false)
+      if r1.isErr:
+        var clearedMarker = false
+        if not hadMarker:
+          clearedMarker = unlinkFileSafe(mp, syncDir = false).isOk
+        withLock s.raw.lock:
+          if clearedMarker:
+            clearSegPendingDropLocked(s.raw, segId)
+          if savedHasIdx:
+            restoreSizeEntryLocked(s.raw.idxSizes, s.raw.trackedBytes, savedIdx)
+          if savedHasDat:
+            restoreSizeEntryLocked(s.raw.datSizes, s.raw.trackedBytes, savedDat)
+          if savedWasPoisoned:
+            markSegPoisonedLocked(s.raw, segId)
+        return r1
+      let r2 = unlinkFileSafe(idxTmpPath(dirStr, segId), syncDir = false)
+      if r2.isErr:
+        withLock s.raw.lock:
+          if savedHasDat:
+            restoreSizeEntryLocked(s.raw.datSizes, s.raw.trackedBytes, savedDat)
+          if savedWasPoisoned:
+            markSegPoisonedLocked(s.raw, segId)
         return r2
       let r3 = unlinkFileSafe(dp, syncDir = false)
       if r3.isErr:
+        withLock s.raw.lock:
+          if savedHasDat:
+            restoreSizeEntryLocked(s.raw.datSizes, s.raw.trackedBytes, savedDat)
+          if savedWasPoisoned:
+            markSegPoisonedLocked(s.raw, segId)
         return r3
-      setDatSizeLocked(s.raw, segId, 0'u64)
-      clearSegPoisonedLocked(s.raw, segId)
-      didDrop = hasFiles
-      totalAfter = s.raw.trackedBytes
       if hasFiles or hadMarker:
         let r4 = unlinkFileSafe(mp, syncDir = false)
         if r4.isErr:
           dropRes = r4
         else:
-          clearSegPendingDropLocked(s.raw, segId)
-      if dropRes.isOk and syncDir:
-        dropRes = fsyncDir(dirStr)
+          withLock s.raw.lock:
+            clearSegPendingDropLocked(s.raw, segId)
+    # Step C (`writeLock` only; `lock` unlocked): optional final `fsyncDir`.
+    if dropRes.isOk and syncDir:
+      dropRes = fsyncDir(dirStr)
     if didDrop and not s.raw.hooks.onDrop.isNil:
-      reservedDropHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+      withLock s.raw.lock:
+        reservedDropHook = reserveSegHookLocked(s.raw, allowDuringClosing = true)
+  # Release `writeLock` strictly BEFORE firing `onDrop` so re-entrant hooks
+  # (writeMeta, cascading dropSegment, syncSegment, append, etc.) never deadlock.
+  if writeLockHeld:
+    writeLockHeld = false
+    release(s.raw.writeLock)
   if reservedDropHook:
     fireDropHookReserved(s, segId, totalAfter)
   dropRes
@@ -2947,28 +3483,57 @@ proc crash*(
   if s.raw.isNil:
     return err(cowErr(cowInvalidArg, "segment store is nil"))
   var reservedCrashHook = false
-  withLock s.raw.lock:
-    if s.raw.closeState != scsOpen:
-      return err(cowErr(cowClosed, "segment store is closed"))
-    let myIterDepth = tlsCountIterRaw(s.raw)
-    while s.raw.closeState == scsOpen and
-        (s.raw.activeReads > 0 or s.raw.activeIters > myIterDepth):
-      wait(s.raw.closeCond, s.raw.lock)
+  let myIterDepth = tlsCountIterRaw(s.raw)
+  while true:
+    acquire(s.raw.writeLock)
+    acquire(s.raw.lock)
     if s.raw.closeState != scsOpen or s.raw.closed:
+      release(s.raw.lock)
+      release(s.raw.writeLock)
       return err(cowErr(cowClosed, "segment store is closed"))
+    if s.raw.activeReads == 0 and s.raw.activeIters <= myIterDepth:
+      # Keep BOTH `writeLock` and `lock` continuously held straight into `runCrash`
+      # so no concurrent reader can enter between drain and file/metadata reset.
+      break
+    if myIterDepth > 0 and s.raw.activeIters > myIterDepth:
+      # Never block waiting on another thread's `iterRecords` while inside our
+      # own `iterRecords` callback (two callbacks calling `crash()` would deadlock).
+      release(s.raw.lock)
+      release(s.raw.writeLock)
+      return err(cowErr(cowIo, "cannot call crash() from iterRecords while another iterator is active"))
+    # Never hold `writeLock` while waiting on `closeCond` (prevents AB-BA deadlock
+    # if an active `iterRecords` callback invokes `append`/`syncSegment`/`dropSegment`).
+    release(s.raw.lock)
+    release(s.raw.writeLock)
+    withLock s.raw.lock:
+      while s.raw.closeState == scsOpen and not s.raw.closed and
+          (s.raw.activeReads > 0 or s.raw.activeIters > myIterDepth):
+        wait(s.raw.closeCond, s.raw.lock)
+  block runCrash:
+    defer:
+      release(s.raw.lock)
+      release(s.raw.writeLock)
     closeAllFdsLocked(s.raw)
     var targetId = corruptSegId
     var hasTarget = corruptSegId != 0'u64
     let dirStr = s.raw.dir.toString()
     if corruptTail and not hasTarget:
+      # Auto-select the latest UNSEALED segment (sealed segments are immutable,
+      # so a realistic power-cut torn append can only happen on an unsealed segment).
       if dirStr.len == 0:
-        if s.raw.ramData.len > 0:
-          targetId = s.raw.ramData[s.raw.ramData.len - 1].segId
-          hasTarget = true
+        for idx in countdown(s.raw.ramData.len - 1, 0):
+          let sid = s.raw.ramData[idx].segId
+          if findRamSegIdx(s.raw.ramIdx, sid) < 0:
+            targetId = sid
+            hasTarget = true
+            break
       else:
-        if s.raw.datSizes.len > 0:
-          targetId = s.raw.datSizes[s.raw.datSizes.len - 1].segId
-          hasTarget = true
+        for idx in countdown(s.raw.datSizes.len - 1, 0):
+          let sid = s.raw.datSizes[idx].segId
+          if findSizeIdx(s.raw.idxSizes, sid) < 0:
+            targetId = sid
+            hasTarget = true
+            break
     if corruptTail and hasTarget:
       let hdr = buildRecordHeader(64'u32, 0xDEADBEEF'u32)
       var torn: array[SegRecordHeaderSize + 12, byte]

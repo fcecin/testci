@@ -40,6 +40,12 @@ type
     stop: ptr Atomic[bool]
     reads: ptr Atomic[uint64]
 
+  GroupWriterArg = object
+    volId: uint32
+    tid: int
+    iters: int
+    okCount: ptr Atomic[uint64]
+
 proc concReaderWorker(a: ConcReaderArg) {.thread, gcsafe.} =
   let vr = volumeById(a.volId)
   if vr.isErr:
@@ -52,6 +58,17 @@ proc concReaderWorker(a: ConcReaderArg) {.thread, gcsafe.} =
       inc n
   discard a.reads[].fetchAdd(n, moRelaxed)
 
+proc groupWriterWorker(a: GroupWriterArg) {.thread, gcsafe.} =
+  let vr = volumeById(a.volId)
+  if vr.isErr:
+    return
+  let v = vr.value
+  var ok = 0'u64
+  for i in 0 ..< a.iters:
+    if v.put("gw" & $a.tid & ":" & $i, "durable-val").isOk:
+      inc ok
+  discard a.okCount[].fetchAdd(ok, moRelaxed)
+
 type
   SegReaderArg = object
     store: SegmentStore
@@ -60,6 +77,14 @@ type
     iters: int
     tid: int
     okCount: ptr Atomic[uint64]
+
+  SegConcReaderArg = object
+    storeId: uint32
+    locsPtr: ptr UncheckedArray[SegmentLoc]
+    locsLen: int
+    tid: int
+    stop: ptr Atomic[bool]
+    reads: ptr Atomic[uint64]
 
 proc segReaderWorker(a: SegReaderArg) {.thread, gcsafe.} =
   var ok = 0'u64
@@ -71,6 +96,20 @@ proc segReaderWorker(a: SegReaderArg) {.thread, gcsafe.} =
       inc ok
     idx += 7
   discard a.okCount[].fetchAdd(ok, moRelaxed)
+
+proc segConcReaderWorker(a: SegConcReaderArg) {.thread, gcsafe.} =
+  let sr = segmentStoreById(a.storeId)
+  if sr.isErr:
+    return
+  let s = sr.value
+  var n = 0'u64
+  var idx = a.tid * 997
+  while not a.stop[].load(moAcquire):
+    let loc = a.locsPtr[idx mod a.locsLen]
+    if s.read(loc).isOk:
+      inc n
+    idx += 7
+  discard a.reads[].fetchAdd(n, moRelaxed)
 
 proc benchVolumeRam() =
   echo "\n--- 1. Volume RAM & Codec Hot Paths ---"
@@ -237,6 +276,28 @@ proc benchVolumeDisk(baseDir: string) =
     let t3 = getMonoTime()
     report("Volume.put + flush(sync=true) on disk", nSync, elapsedNs(t2, t3))
 
+  # 8-thread multi-writer group commit under syncOnWrite = true
+  let dGc = baseDir / "vol_gc"
+  block:
+    let v = openVolume(dGc, deleteData = true, syncOnWrite = true).get()
+    defer: v.close()
+    const
+      GcThreads = 8
+      GcPerThread = 40
+    var okCount: Atomic[uint64]
+    okCount.store(0'u64, moRelease)
+    var thrs: array[GcThreads, Thread[GroupWriterArg]]
+    let t0 = getMonoTime()
+    for i in 0 ..< GcThreads:
+      createThread(thrs[i], groupWriterWorker, GroupWriterArg(
+        volId: v.id, tid: i, iters: GcPerThread, okCount: addr okCount
+      ))
+    for i in 0 ..< GcThreads:
+      joinThread(thrs[i])
+    let t1 = getMonoTime()
+    doAssert okCount.load(moAcquire) == uint64(GcThreads * GcPerThread)
+    report("Volume 8-thr syncOnWrite group commit", GcThreads * GcPerThread, elapsedNs(t0, t1))
+
   # Streaming save() throughput (~10 MiB live dataset)
   let d2 = baseDir / "vol_save"
   block:
@@ -393,6 +454,33 @@ proc benchSegmentStore(baseDir: string) =
     let t5 = getMonoTime()
     doAssert okCount.load(moAcquire) == uint64(4 * perThr)
     report("SegmentStore.read (256B, 4 threads pread)", 4 * perThr, elapsedNs(t4, t5), uint64(4 * perThr) * 256'u64)
+
+  # 4 concurrent OS readers during 30 active SegmentStore.append + syncSegment fsyncs
+  block:
+    var stop: Atomic[bool]
+    var reads: Atomic[uint64]
+    stop.store(false, moRelease)
+    reads.store(0'u64, moRelease)
+    var thrs: array[4, Thread[SegConcReaderArg]]
+    for i in 0 ..< 4:
+      createThread(thrs[i], segConcReaderWorker, SegConcReaderArg(
+        storeId: s.id,
+        locsPtr: cast[ptr UncheckedArray[SegmentLoc]](addr locs[0]),
+        locsLen: locs.len,
+        tid: i,
+        stop: addr stop,
+        reads: addr reads,
+      ))
+    let t6 = getMonoTime()
+    for i in 0 ..< 30:
+      discard s.append(17'u64, payload, sync = false).get()
+      s.syncSegment(17'u64).get()
+    let t7 = getMonoTime()
+    stop.store(true, moRelease)
+    for i in 0 ..< 4:
+      joinThread(thrs[i])
+    let totalReads = int(reads.load(moAcquire))
+    report("SegmentStore 4 readers during 30 fsyncs", totalReads, elapsedNs(t6, t7), uint64(totalReads) * 256'u64)
 
 proc main() =
   let baseDir = getTempDir() / ("nim_cow_bench_" & $getCurrentProcessId())

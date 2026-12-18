@@ -396,6 +396,124 @@ when compileOption("threads"):
       check ops.load(moAcquire) > 60
       check vol.stats().pinnedScratch == 0
       check vol.stats().liveSnapshots == 0
+
+    test "8-thread multi-writer group commit (syncOnWrite puts, OCC transact, readers, and autoCompact) under TSan":
+      let dir = getTempDir() / ("nim_cow_mt_group_commit_" & $getCurrentProcessId())
+      if dirExists(dir): removeDir(dir)
+      defer:
+        if dirExists(dir): removeDir(dir)
+
+      const
+        NumAccts = 8
+        InitBal = 1_000'i64
+        WritesPerThread = 20
+
+      block:
+        let vol = openVolume(
+          dir,
+          deleteData = true,
+          syncOnWrite = true,
+          autoCompactWalBytes = 16 * 1024,
+        ).get()
+        defer: vol.close()
+
+        for a in 0 ..< NumAccts:
+          discard vol.putVal(uint64(a), InitBal).get()
+
+        type
+          GcMtArg = object
+            vol: Volume
+            tid: int
+            stop: ptr Atomic[bool]
+            errs: ptr Atomic[int]
+
+        proc gcPutWorker(arg: GcMtArg) {.thread.} =
+          for i in 0 ..< WritesPerThread:
+            let k = "w" & $arg.tid & ":" & $i
+            let r = arg.vol.put(k, "val-" & $arg.tid & "-" & $i)
+            if r.isErr:
+              discard arg.errs[].fetchAdd(1, moRelaxed)
+              return
+            if (i and 3) == 3:
+              var b: WriteBatch
+              b.put("b" & $arg.tid & ":" & $i, "batch-val")
+              if arg.vol.commit(b, flushNow = true, sync = true).isErr:
+                discard arg.errs[].fetchAdd(1, moRelaxed)
+                return
+
+        proc gcTxWorker(arg: GcMtArg) {.thread.} =
+          var s = uint64(arg.tid * 131 + 7)
+          for _ in 0 ..< WritesPerThread:
+            s = s * 6364136223846793005'u64 + 1442695040888963407'u64
+            let src = uint64((s shr 16) mod uint64(NumAccts))
+            let dst = uint64(((s shr 24) mod uint64(NumAccts - 1) + src + 1'u64) mod uint64(NumAccts))
+            let amt = int64((s shr 32) mod 17'u64) + 1'i64
+            let tr = arg.vol.transact(
+              proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+                let sr = readVal[int64](tx, src)
+                if sr.isErr: return err(sr.error)
+                let dr = readVal[int64](tx, dst)
+                if dr.isErr: return err(dr.error)
+                tx.putVal(src, sr.value - amt)
+                tx.putVal(dst, dr.value + amt)
+                ok(),
+              maxRetries = 128,
+              flushNow = true,
+              sync = true,
+            )
+            if tr.isErr:
+              discard arg.errs[].fetchAdd(1, moRelaxed)
+              return
+
+        proc gcReaderWorker(arg: GcMtArg) {.thread.} =
+          while not arg.stop[].load(moAcquire):
+            discard arg.vol.keys()
+            let sr = arg.vol.scanRange("w0:", "w9:", limit = 16)
+            if sr.isErr:
+              discard arg.errs[].fetchAdd(1, moRelaxed)
+              return
+
+        var stop: Atomic[bool]
+        var errs: Atomic[int]
+        stop.store(false, moRelease)
+        errs.store(0, moRelaxed)
+
+        var putThrs: array[4, Thread[GcMtArg]]
+        var txThrs: array[2, Thread[GcMtArg]]
+        var rdThrs: array[2, Thread[GcMtArg]]
+        for t in 0 ..< 4:
+          createThread(putThrs[t], gcPutWorker, GcMtArg(vol: vol, tid: t, stop: addr stop, errs: addr errs))
+        for t in 0 ..< 2:
+          createThread(txThrs[t], gcTxWorker, GcMtArg(vol: vol, tid: t, stop: addr stop, errs: addr errs))
+        for t in 0 ..< 2:
+          createThread(rdThrs[t], gcReaderWorker, GcMtArg(vol: vol, tid: t, stop: addr stop, errs: addr errs))
+
+        for t in 0 ..< 4:
+          joinThread(putThrs[t])
+        for t in 0 ..< 2:
+          joinThread(txThrs[t])
+        stop.store(true, moRelease)
+        for t in 0 ..< 2:
+          joinThread(rdThrs[t])
+
+        check errs.load(moAcquire) == 0
+        check vol.stats().liveSnapshots == 0
+        check vol.stats().pendingOps == 0
+        var total = 0'i64
+        for a in 0 ..< NumAccts:
+          total += readVal[int64](vol, uint64(a)).get()
+        check total == int64(NumAccts) * InitBal
+
+      # Verify full durability on reopen!
+      let vol2 = openVolume(dir).get()
+      defer: vol2.close()
+      var totalReopen = 0'i64
+      for a in 0 ..< NumAccts:
+        totalReopen += readVal[int64](vol2, uint64(a)).get()
+      check totalReopen == int64(NumAccts) * InitBal
+      for t in 0 ..< 4:
+        for i in 0 ..< WritesPerThread:
+          check vol2.readString("w" & $t & ":" & $i).get() == "val-" & $t & "-" & $i
 else:
   suite "nim-cow multi-threaded zero-copy concurrency":
     test "skipped when compiled with --threads:off":

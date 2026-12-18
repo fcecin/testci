@@ -74,6 +74,7 @@ elif defined(windows):
     FileEnd = 2'u32
     ErrFileNotFound = 2'u32
     ErrPathNotFound = 3'u32
+    ErrAccessDenied = 5'u32
     ErrSharingViolation = 32'u32
     ErrLockViolation = 33'u32
     ErrHandleDiskFull = 39'u32
@@ -123,6 +124,13 @@ elif defined(windows):
       lpFileName: WideCString
   ): uint32 {.importc: "GetFileAttributesW", stdcall, dynlib: "kernel32".}
   proc winSleep(dwMilliseconds: uint32) {.importc: "Sleep", stdcall, dynlib: "kernel32".}
+  proc winSwitchToThread(): int32 {.importc: "SwitchToThread", stdcall, dynlib: "kernel32".}
+  proc winQueryPerformanceCounter(lpPerformanceCount: ptr int64): int32 {.
+    importc: "QueryPerformanceCounter", stdcall, dynlib: "kernel32"
+  .}
+  proc winQueryPerformanceFrequency(lpFrequency: ptr int64): int32 {.
+    importc: "QueryPerformanceFrequency", stdcall, dynlib: "kernel32"
+  .}
 
   func winErrToKind(e: uint32, isLockOp = false): CowErrorKind {.inline.} =
     if e == ErrDiskFull or e == ErrHandleDiskFull:
@@ -304,7 +312,7 @@ proc openOsFile*(path: string, mode: OsOpenMode): Result[OsFile, CowError] =
       if h != InvalidHandleValue:
         break
       lastErr = winGetLastError()
-      if lastErr != ErrSharingViolation:
+      if lastErr != ErrSharingViolation and lastErr != ErrAccessDenied:
         break
       winSleep(uint32(5 * (attempt + 1)))
     if h == InvalidHandleValue:
@@ -415,6 +423,62 @@ proc osWriteAll*(f: OsFile, data: openArray[byte]): Result[void, CowError] =
         return err(cowErr(winErrToKind(e), "WriteFile failed (winerr=" & $e & ")"))
       if didWrite == 0'u32:
         return err(cowErr(cowIo, "WriteFile wrote 0 bytes"))
+      written += int(didWrite)
+    when defined(cowFaultHooks):
+      emitFsTrace(ffWrite, f.osFilePath(), data, arg = int64(data.len))
+    ok()
+  else:
+    err(cowErr(cowIo, "unsupported platform"))
+
+proc osPwriteAll*(
+    f: OsFile, data: openArray[byte], offset: int64
+): Result[void, CowError] =
+  ## Positional checked write of every byte in `data` starting at `offset`
+  ## (used to re-dirty unconfirmed segment ranges in place before `osSync` after
+  ## a failed `fsync` so Linux clean-page amnesia can never re-certify lost data).
+  if not f.open:
+    return err(cowErr(cowClosed, "file handle is closed"))
+  if offset < 0:
+    return err(cowErr(cowInvalidArg, "invalid pwrite offset"))
+  if data.len == 0:
+    return ok()
+  when defined(cowFaultHooks):
+    let fh = checkFsFault(ffWrite, f.osFilePath(), arg = int64(data.len))
+    if fh.isErr:
+      return fh
+  when defined(posix):
+    var written = 0
+    while written < data.len:
+      let n = posix.pwrite(
+        f.fd, unsafeAddr data[written], data.len - written, Off(offset + int64(written))
+      )
+      if n > 0:
+        written += int(n)
+      elif n < 0:
+        let e = errno
+        if e == EINTR:
+          continue
+        return err(cowErr(errnoToKind(e), "pwrite failed (errno=" & $e & ")"))
+      else:
+        return err(cowErr(cowIo, "short pwrite returned 0 bytes"))
+    when defined(cowFaultHooks):
+      emitFsTrace(ffWrite, f.osFilePath(), data, arg = int64(data.len))
+    ok()
+  elif defined(windows):
+    var written = 0
+    while written < data.len:
+      let chunk = uint32(min(data.len - written, 0x4000_0000))
+      let curOff = uint64(offset + int64(written))
+      var ov = WinOverlapped(
+        offsetLow: uint32(curOff and 0xFFFF_FFFF'u64),
+        offsetHigh: uint32(curOff shr 32),
+      )
+      var didWrite = 0'u32
+      if winWriteFile(f.handle, unsafeAddr data[written], chunk, addr didWrite, addr ov) == 0:
+        let e = winGetLastError()
+        return err(cowErr(winErrToKind(e), "WriteFile(pwrite) failed (winerr=" & $e & ")"))
+      if didWrite == 0'u32:
+        return err(cowErr(cowIo, "WriteFile(pwrite) wrote 0 bytes"))
       written += int(didWrite)
     when defined(cowFaultHooks):
       emitFsTrace(ffWrite, f.osFilePath(), data, arg = int64(data.len))
@@ -823,7 +887,7 @@ proc unlinkFileSafe*(path: string, syncDir = false): Result[void, CowError] =
       lastErr = winGetLastError()
       if lastErr == ErrFileNotFound or lastErr == ErrPathNotFound:
         return ok()
-      if lastErr != ErrSharingViolation:
+      if lastErr != ErrSharingViolation and lastErr != ErrAccessDenied:
         break
       winSleep(uint32(5 * (attempt + 1)))
     return err(cowErr(winErrToKind(lastErr), "cannot remove `" & path & "` (err=" & $lastErr & ")"))
@@ -858,7 +922,7 @@ proc renameFileAtomic*(tmpPath, finalPath: string): Result[void, CowError] =
         okMove = true
         break
       lastErr = winGetLastError()
-      if lastErr != ErrSharingViolation:
+      if lastErr != ErrSharingViolation and lastErr != ErrAccessDenied:
         break
       winSleep(uint32(5 * (attempt + 1)))
     if not okMove:
@@ -921,3 +985,76 @@ proc truncateFileInPlace*(
     if sr.isErr:
       return err(sr.error)
   ok()
+
+when defined(windows):
+  proc winRenameToTombstone*(srcPath, tombPath: string): Result[bool, CowError] =
+    ## Renames live `srcPath` to a unique `tombPath` on Windows NTFS without
+    ## deleting `srcPath` on failure. Returns `ok(false)` if `srcPath` does not
+    ## exist, `ok(true)` once moved (immediately freeing `srcPath` even when
+    ## another handle opened with `FILE_SHARE_DELETE` still reads the file).
+    ## Retries transient `ErrSharingViolation`/`ErrAccessDenied` (e.g. antivirus).
+    when defined(cowFaultHooks):
+      let fh = checkFsFault(ffRename, srcPath, extra = tombPath)
+      if fh.isErr:
+        return err(fh.error)
+    let wSrc = newWideCString(srcPath)
+    let wDst = newWideCString(tombPath)
+    var lastErr = 0'u32
+    for attempt in 0 ..< 5:
+      if winMoveFileExW(wSrc, wDst, MoveFileReplaceExisting) != 0:
+        when defined(cowFaultHooks):
+          emitFsTraceEmpty(ffRename, srcPath, extra = tombPath)
+        return ok(true)
+      lastErr = winGetLastError()
+      if lastErr == ErrFileNotFound or lastErr == ErrPathNotFound:
+        return ok(false)
+      if lastErr != ErrSharingViolation and lastErr != ErrAccessDenied:
+        break
+      winSleep(uint32(5 * (attempt + 1)))
+    err(
+      cowErr(
+        winErrToKind(lastErr),
+        "cannot tombstone-rename `" & srcPath & "` to `" & tombPath & "` (winerr=" & $lastErr & ")",
+      )
+    )
+
+proc osSleepUs*(us: int) {.inline, gcsafe.} =
+  ## Microsecond-resolution sleep used for adaptive group-commit coalescing and
+  ## fault-injection timing jitter. On Windows, avoids `Sleep(1)`'s 15.625 ms
+  ## system timer tick for short waits via a `QueryPerformanceCounter` +
+  ## `SwitchToThread` yield loop.
+  if us <= 0:
+    return
+  when defined(posix):
+    var req = Timespec(
+      tv_sec: posix.Time(us div 1_000_000),
+      tv_nsec: (us mod 1_000_000) * 1_000,
+    )
+    var rem: Timespec
+    discard posix.nanosleep(req, rem)
+  elif defined(windows):
+    if us >= 16_000:
+      winSleep(uint32(us div 1000))
+    else:
+      var freq = 0'i64
+      var start = 0'i64
+      if winQueryPerformanceFrequency(addr freq) != 0 and freq > 0 and
+          winQueryPerformanceCounter(addr start) != 0:
+        let ticks = max(1'i64, (freq * int64(us)) div 1_000_000'i64)
+        var now = start
+        while now - start < ticks:
+          discard winSwitchToThread()
+          if winQueryPerformanceCounter(addr now) == 0:
+            break
+      else:
+        discard winSwitchToThread()
+  else:
+    sleep(max(1, us div 1000))
+
+proc osCoalesceYield*() {.inline, gcsafe.} =
+  ## Brief (~150 us on POSIX and Windows via `nanosleep` / QPC+`SwitchToThread`)
+  ## adaptive leader-handoff window used by multi-writer group commit ONLY when
+  ## the immediately previous batch had >1 writers and the new leader currently
+  ## sees only itself, letting just-woken peers rejoin the next batch instead of
+  ## ping-ponging 1 / (N-1) — without incurring Windows's 15.625 ms `Sleep(1)` tick.
+  osSleepUs(150)

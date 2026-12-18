@@ -60,6 +60,45 @@ type
     csClosing
     csClosed
 
+  TxReadEntry = object
+    existed: bool
+    version: uint64
+    slot: uint32
+    gen: uint64
+
+  GroupCommitKind = enum
+    gckPut
+    gckDel
+    gckBatch
+    gckTx
+    gckFlush
+
+  GroupCommitReq = object
+    next: ptr GroupCommitReq
+    kind: GroupCommitKind
+    keyPtr: ptr UncheckedArray[char]
+    keyLen: int
+    dataPtr: ptr UncheckedArray[byte]
+    dataLen: int
+    opsPtr: ptr UncheckedArray[WalOp]
+    opsLen: int
+    txSnap: SnapId
+    txReadSet: ptr Table[string, TxReadEntry]
+    allowDuringClosing: bool
+    accepted: bool
+    noOp: bool
+    dependedOnBatch: bool
+    done: bool
+    hasErr: bool
+    errKind: CowErrorKind
+    errMsg: CBytes
+    outHandle: BlockRef
+    outExisted: bool
+    outSeq: uint64
+    txSnapReclaimed: bool
+    reservedWriteHook: bool
+    writeEv: VolumeWriteEvent
+
   VolumeWriteKind* {.pure.} = enum
     ## Kind of mutation that triggered `VolumeHooks.onWrite`.
     Put
@@ -142,9 +181,17 @@ type
     lock: Lock      ## Inner state lock protecting in-memory B-tree, arena, snapshots, and stats.
     closeCond: Cond
     saveCond: Cond
+    when compileOption("threads"):
+      gcLock: Lock  ## Leaf lock protecting multi-writer group-commit queue (never nested with writeLock/lock).
+      gcCond: Cond
+      gcLeaderActive: bool
+      gcPrevBatchSize: int
+      gcHead: ptr GroupCommitReq
+      gcTail: ptr GroupCommitReq
     savingInProgress: bool
     stateEpoch: uint64
     closeState: CloseState
+    closingOrClosed: Atomic[bool]
     closingTid: int
     activeHookCalls: int
     hooksClosingDone: bool
@@ -454,6 +501,7 @@ proc destroyState(raw: ptr VolumeState) {.gcsafe.} =
   withLock raw.lock:
     raw.closed = true
     raw.closeState = csClosed
+    raw.closingOrClosed.store(true, moRelease)
     raw.hooksClosingDone = true
     hooksToDestroy = raw.hooks
     raw.hooks = default(VolumeHooks)
@@ -478,6 +526,9 @@ proc destroyState(raw: ptr VolumeState) {.gcsafe.} =
     raw.nsLocks.freeVec()
     freeCBytes(raw.closeErrMsg)
     freeCBytes(raw.dir)
+  when compileOption("threads"):
+    deinitCond(raw.gcCond)
+    deinitLock(raw.gcLock)
   deinitCond(raw.saveCond)
   deinitCond(raw.closeCond)
   deinitLock(raw.lock)
@@ -540,16 +591,17 @@ proc finishVolHook(raw: ptr VolumeState) {.inline, gcsafe.} =
   tlsPopHookRaw()
   withLock raw.lock:
     dec raw.activeHookCalls
-    if raw.closeState == csClosing:
+    if raw.closeState != csOpen:
       broadcast(raw.closeCond)
   dropVolumeRef(raw)
 
-proc fireWriteHookReserved(v: Volume, ev: VolumeWriteEvent): Result[void, CowError] {.inline, gcsafe.} =
-  let raw = v.raw
-  tlsPushHookRaw(raw)
-  defer:
-    finishVolHook(raw)
-  raw.hooks.onWrite(raw.hooks.ctx, v, ev)
+when compileOption("threads"):
+  proc fireWriteHookReserved(v: Volume, ev: VolumeWriteEvent): Result[void, CowError] {.inline, gcsafe.} =
+    let raw = v.raw
+    tlsPushHookRaw(raw)
+    defer:
+      finishVolHook(raw)
+    raw.hooks.onWrite(raw.hooks.ctx, v, ev)
 
 proc fireCrashHookReserved(v: Volume, recoveredSeq: uint64) {.inline, gcsafe.} =
   let raw = v.raw
@@ -1989,6 +2041,7 @@ proc flushUnderWriteLock(
     allowAutoCompact = true,
     outInfo: ptr FlushHookInfo = nil,
     outNeedAutoCompact: ptr bool = nil,
+    allowClosingFromHook = false,
 ): Result[uint64, CowError] {.gcsafe.}
 
 proc writeSnapshotStreamingLocked(
@@ -2318,6 +2371,15 @@ proc reclaimSnapshotIfUnusedLocked(
     st: ptr VolumeState, slotIdx: uint32, sid: uint64
 ) {.gcsafe.}
 
+proc isVolClosedForCallerLocked(st: ptr VolumeState): bool {.inline, gcsafe.} =
+  if st.closed:
+    return true
+  when compileOption("threads"):
+    if st.closeState == csClosing and
+        getThreadId() != st.closingTid and not tlsInHookRaw(st):
+      return true
+  false
+
 proc saveNonBlocking(
     v: Volume, autoCompacted = false, outInfo: ptr SaveHookInfo = nil
 ): Result[uint64, CowError] {.gcsafe.} =
@@ -2347,7 +2409,7 @@ proc saveNonBlocking(
     var doPreFlush = false
     var isRam = false
     withLock raw.lock:
-      if raw.closed or raw.hooksClosingDone:
+      if raw.closed or raw.hooksClosingDone or isVolClosedForCallerLocked(raw):
         return err(cowErr(cowClosed, "volume is closed"))
       if autoCompacted and not shouldAutoCompactLocked(raw):
         return ok(raw.durableFrameSeq)
@@ -2748,6 +2810,7 @@ proc flushUnderWriteLock(
     allowAutoCompact = true,
     outInfo: ptr FlushHookInfo = nil,
     outNeedAutoCompact: ptr bool = nil,
+    allowClosingFromHook = false,
 ): Result[uint64, CowError] {.gcsafe.} =
   ## Caller holds `st.writeLock` and NOT `st.lock`. Releases `st.lock` across
   ## all disk WAL write/`osSync`/`fsyncDir` syscalls so readers never stall.
@@ -2770,6 +2833,8 @@ proc flushUnderWriteLock(
   withLock st.lock:
     if st.closed:
       return err(cowErr(cowClosed, "volume is closed"))
+    if not allowClosingFromHook and isVolClosedForCallerLocked(st):
+      return err(cowErr(cowClosed, "volume is closing"))
     if not st.trackWal:
       return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
     if hasVolatileFramesLocked(st):
@@ -3225,6 +3290,9 @@ proc openVolume*(
   initLock(raw.lock)
   initCond(raw.closeCond)
   initCond(raw.saveCond)
+  when compileOption("threads"):
+    initLock(raw.gcLock)
+    initCond(raw.gcCond)
   discard allocAndRegisterVolume(raw)
 
   if dir.len > 0:
@@ -3247,17 +3315,29 @@ proc openVolume*(
   if not raw.hooks.onAttach.isNil:
     let ar = raw.hooks.onAttach(raw.hooks.ctx, vol)
     if ar.isErr:
-      # Tear down without invoking `onClose` (attach never succeeded); dropping
-      # `vol` runs `destroyState` -> `onDestroy(ctx)` once `handleRefs` hits 0.
+      # Tear down without invoking `onClose` (attach never succeeded); drain any
+      # reserved hooks spawned during `onAttach` before clearing state/arena,
+      # then dropping `vol` runs `destroyState` -> `onDestroy(ctx)` at ref 0.
       unregisterVolume(raw.id)
+      acquireWriteLockWaitSave(raw)
       withLock raw.lock:
+        raw.closed = true
+        if raw.closeState == csOpen:
+          raw.closeState = csClosing
+          when compileOption("threads"):
+            raw.closingTid = getThreadId()
+        raw.closingOrClosed.store(true, moRelease)
         raw.hooksClosingDone = true
+        broadcast(raw.closeCond)
+      release(raw.writeLock)
+      withLock raw.lock:
+        let myDepth = tlsCountHookRaw(raw)
+        while raw.activeHookCalls > myDepth:
+          wait(raw.closeCond, raw.lock)
       acquireWriteLockWaitSave(raw)
       defer:
         release(raw.writeLock)
       withLock raw.lock:
-        raw.closed = true
-        raw.closeState = csClosed
         closeWalHandleLocked(raw)
         releaseDirLock(raw.dirLock)
         raw.entries.clear()
@@ -3267,6 +3347,7 @@ proc openVolume*(
         raw.pendingOpCount = 0
         raw.walFrameIndex.clear()
         raw.arena.resetAll()
+        raw.closeState = csClosed
         broadcast(raw.closeCond)
       return err(ar.error)
     var closedInAttach = false
@@ -3337,6 +3418,7 @@ proc close*(v: Volume, flushFirst: bool): Result[void, CowError] {.discardable, 
       withLock raw.lock:
         if raw.closeState == csOpen:
           raw.closeState = csClosing
+          raw.closingOrClosed.store(true, moRelease)
           raw.closeFlushRequested = flushFirst
           when compileOption("threads"):
             raw.closingTid = getThreadId()
@@ -3694,6 +3776,952 @@ proc finishWriteHooksLocked(
     writeEv = makeWriteEventLocked(st, kind, opCount)
   reservedHooks = reservePostMutationHooksLocked(st, needAutoCompact, wantWrite, didFlush)
 
+when compileOption("threads"):
+  const
+    GroupCommitMaxPayloadBytes = 16'u64 * 1024'u64 * 1024'u64
+    GroupCommitMaxOps = 65536'u64
+
+  type
+    GroupSimBlock = ref object
+      size: uint64
+      owners: int
+      base: ptr BlockHeader
+
+    GroupDelRange = tuple[startKey: string, hasStop: bool, stopKey: string]
+
+    GroupSimState = object
+      used: uint64
+      liveKeyCount: uint64
+      walBytes64: uint64
+      totalOpCount: uint64
+      worstAlloc: uint64
+      simulated: Table[string, GroupSimBlock]
+      originals: Table[uint32, GroupSimBlock]
+      deletedRanges: seq[GroupDelRange]
+      mutatedKeys: Table[string, bool]
+      mutatedDelRanges: seq[GroupDelRange]
+
+  proc setReqErr(r: ptr GroupCommitReq, e: CowError) {.inline, gcsafe.} =
+    r.hasErr = true
+    r.errKind = e.kind
+    freeCBytes(r.errMsg)
+    r.errMsg = initCBytes(e.msg)
+
+  proc takeReqErr(r: var GroupCommitReq): CowError {.inline, gcsafe.} =
+    result = cowErr(r.errKind, r.errMsg.toString())
+    freeCBytes(r.errMsg)
+
+  proc reqKeyStr(r: ptr GroupCommitReq): string {.inline, gcsafe.} =
+    if r.keyLen == 0:
+      return ""
+    result = newString(r.keyLen)
+    copyMem(addr result[0], r.keyPtr, r.keyLen)
+
+  proc addSatU64(acc: var uint64, n: uint64) {.inline, gcsafe.} =
+    if n >= high(uint64) - acc:
+      acc = high(uint64)
+    else:
+      acc += n
+
+  proc putEncodedSize(keyLen, dataLen: int): Result[uint64, CowError] {.inline, gcsafe.} =
+    if uint64(keyLen) > uint64(high(uint32)) or uint64(dataLen) > uint64(high(uint32)):
+      return err(cowErr(cowFull, "WAL op exceeds 4GB limit"))
+    let total = 9'u64 + uint64(keyLen) + uint64(dataLen)
+    if total > WalMaxPayloadBytes:
+      return err(cowErr(cowFull, "WAL op exceeds 4GB limit"))
+    ok(total)
+
+  proc delEncodedSize(keyLen: int): Result[uint64, CowError] {.inline, gcsafe.} =
+    if uint64(keyLen) > uint64(high(uint32)):
+      return err(cowErr(cowFull, "WAL op exceeds 4GB limit"))
+    ok(5'u64 + uint64(keyLen))
+
+  proc initGroupSim(st: ptr VolumeState): GroupSimState {.gcsafe.} =
+    GroupSimState(
+      used: st.arena.activeBytes(),
+      liveKeyCount: uint64(st.entries.len),
+      walBytes64: 4'u64 + uint64(st.pendingOpBuf.len),
+      totalOpCount: uint64(st.pendingOpCount),
+      worstAlloc: 0'u64,
+      simulated: initTable[string, GroupSimBlock](),
+      originals: initTable[uint32, GroupSimBlock](),
+      deletedRanges: @[],
+      mutatedKeys: initTable[string, bool](),
+      mutatedDelRanges: @[],
+    )
+
+  proc cloneGroupSim(src: GroupSimState): GroupSimState {.gcsafe.} =
+    result.used = src.used
+    result.liveKeyCount = src.liveKeyCount
+    result.walBytes64 = src.walBytes64
+    result.totalOpCount = src.totalOpCount
+    result.worstAlloc = src.worstAlloc
+    result.deletedRanges = src.deletedRanges
+    result.mutatedKeys = src.mutatedKeys
+    result.mutatedDelRanges = src.mutatedDelRanges
+    result.simulated = initTable[string, GroupSimBlock](max(4, src.simulated.len))
+    result.originals = initTable[uint32, GroupSimBlock](max(4, src.originals.len))
+    var ptrMap = initTable[uint, GroupSimBlock]()
+    proc copyBlock(b: GroupSimBlock, pm: var Table[uint, GroupSimBlock]): GroupSimBlock =
+      if b.isNil:
+        return nil
+      let key = cast[uint](b)
+      if key in pm:
+        return pm.getOrDefault(key)
+      result = GroupSimBlock(size: b.size, owners: b.owners, base: b.base)
+      pm[key] = result
+    for slot, blk in src.originals.pairs:
+      result.originals[slot] = copyBlock(blk, ptrMap)
+    for k, blk in src.simulated.pairs:
+      result.simulated[k] = copyBlock(blk, ptrMap)
+
+  proc simCurrentEntry(
+      sim: var GroupSimState, st: ptr VolumeState, k: string
+  ): GroupSimBlock {.gcsafe.} =
+    if k in sim.simulated:
+      return sim.simulated.getOrDefault(k)
+    for dr in sim.deletedRanges:
+      if k >= dr.startKey and (not dr.hasStop or k < dr.stopKey):
+        return nil
+    var ent: LiveEntry
+    var shared = false
+    let quota = st.arena.maxBytes
+    let found =
+      if quota > 0'u64 and (st.liveSnapshotCount > 0 or st.activeRootPins > 0):
+        st.entries.tryGetCow(k, ent, shared)
+      else:
+        st.entries.tryGet(k, ent)
+    if not found:
+      return nil
+    result = sim.originals.getOrDefault(ent.slot)
+    if result.isNil:
+      let hdr = st.arena.slots[int(ent.slot)].hdr
+      result = GroupSimBlock(size: uint64(ent.size), owners: int(hdr.logicalRefs), base: hdr)
+      sim.originals[ent.slot] = result
+    if shared:
+      inc result.owners
+    sim.simulated[k] = result
+
+  proc simDropOwner(sim: var GroupSimState, old: GroupSimBlock) {.inline, gcsafe.} =
+    if not old.isNil:
+      dec old.owners
+      if old.owners == 0:
+        sim.used -= old.size
+
+  proc simReplace(
+      sim: var GroupSimState, st: ptr VolumeState, k: string, value: GroupSimBlock
+  ): bool {.gcsafe.} =
+    let quota = st.arena.maxBytes
+    let keyQuota = st.maxKeys
+    if quota > 0'u64 or keyQuota > 0'u64:
+      let old = simCurrentEntry(sim, st, k)
+      if keyQuota > 0'u64:
+        if old.isNil and not value.isNil:
+          if sim.liveKeyCount >= keyQuota:
+            return false
+          inc sim.liveKeyCount
+        elif not old.isNil and value.isNil:
+          dec sim.liveKeyCount
+      if quota > 0'u64:
+        simDropOwner(sim, old)
+    sim.simulated[k] = value
+    true
+
+  proc simAllocate(
+      sim: var GroupSimState, st: ptr VolumeState, k: string, size: uint64
+  ): bool {.gcsafe.} =
+    let quota = st.arena.maxBytes
+    let keyQuota = st.maxKeys
+    if keyQuota > 0'u64:
+      if simCurrentEntry(sim, st, k).isNil and sim.liveKeyCount >= keyQuota:
+        return false
+    if quota > 0'u64:
+      if size > quota or sim.used > quota - size:
+        return false
+      sim.used += size
+    discard simReplace(sim, st, k, GroupSimBlock(size: size, owners: 1))
+    true
+
+  proc simValidateAndApplyOps(
+      sim: var GroupSimState,
+      st: ptr VolumeState,
+      opsPtr: ptr UncheckedArray[WalOp],
+      opsLen: int,
+      allowSplit: bool,
+      outNeedSplit: var bool,
+  ): Result[void, CowError] {.gcsafe.} =
+    outNeedSplit = false
+    let quota = st.arena.maxBytes
+    let keyQuota = st.maxKeys
+    for i in 0 ..< opsLen:
+      let op = addr opsPtr[i]
+      let szRes = opEncodedSize(op[])
+      if szRes.isErr:
+        return err(szRes.error)
+      if allowSplit and (
+        sim.totalOpCount + 1'u64 > GroupCommitMaxOps or
+        szRes.value > GroupCommitMaxPayloadBytes or
+        sim.walBytes64 > GroupCommitMaxPayloadBytes - szRes.value
+      ):
+        outNeedSplit = true
+        return ok()
+      if sim.totalOpCount >= uint64(high(uint32)):
+        if allowSplit:
+          outNeedSplit = true
+          return ok()
+        return err(cowErr(cowFull, "batch op count exceeds uint32 limit"))
+      if szRes.value > WalMaxPayloadBytes or sim.walBytes64 > WalMaxPayloadBytes - szRes.value:
+        if allowSplit:
+          outNeedSplit = true
+          return ok()
+        return err(cowErr(cowFull, "WAL frame payload exceeds maximum 4GB limit"))
+      inc sim.totalOpCount
+      sim.walBytes64 += szRes.value
+
+      case op.kind
+      of CowOpKind.Put:
+        let need = uint64(op.data.len)
+        if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+          return err(cowErr(cowFull, "block exceeds maximum 4GB size"))
+        addSatU64(sim.worstAlloc, need)
+        if not simAllocate(sim, st, op.key, need):
+          return err(cowErr(cowFull, "volume full (ENOSPC)"))
+        sim.mutatedKeys[op.key] = true
+      of CowOpKind.Patch:
+        if op.offset < 0'i64:
+          return err(cowErr(cowInvalidArg, "negative patch offset"))
+        if op.offset > int64(high(uint32)):
+          return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
+        let cur = simCurrentEntry(sim, st, op.key)
+        let baseLen = if cur.isNil: 0'u64 else: cur.size
+        let endPos = uint64(op.offset) + uint64(op.data.len)
+        let newLen = max(baseLen, endPos)
+        if newLen > uint64(high(uint32)) or newLen + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+          return err(cowErr(cowFull, "patched block exceeds maximum 4GB size"))
+        addSatU64(sim.worstAlloc, newLen)
+        if not cur.isNil and not cur.base.isNil:
+          let verified = verifyBlockLocked(st, cur.base)
+          if verified.isErr:
+            return err(verified.error)
+        if not cur.isNil and cur.owners == 1 and newLen == cur.size and
+            (cur.base.isNil or cur.base.readerRefs == 0):
+          cur.base = nil
+        elif not simAllocate(sim, st, op.key, newLen):
+          return err(cowErr(cowFull, "volume full (ENOSPC)"))
+        sim.mutatedKeys[op.key] = true
+      of CowOpKind.Clone:
+        let src = simCurrentEntry(sim, st, op.key)
+        if src.isNil:
+          return err(cowErr(cowNotFound, "source key not found"))
+        let dstK = cowString(op.data)
+        if keyQuota > 0'u64 and simCurrentEntry(sim, st, dstK).isNil and sim.liveKeyCount >= keyQuota:
+          return err(cowErr(cowFull, "volume maxKeys quota exceeded (ENOSPC)"))
+        inc src.owners
+        discard simReplace(sim, st, dstK, src)
+        sim.mutatedKeys[dstK] = true
+      of CowOpKind.Del:
+        discard simReplace(sim, st, op.key, nil)
+        sim.mutatedKeys[op.key] = true
+      of CowOpKind.DelRange:
+        let hasStop = op.offset != 0'i64
+        let stopKey = if hasStop: cowString(op.data) else: ""
+        if quota > 0'u64 or keyQuota > 0'u64:
+          var cur = initBorrowedCursor(st.entries.rootNode)
+          discard cur.seek(op.key)
+          while cur.valid:
+            let k = cur.key()
+            if hasStop and k >= stopKey:
+              break
+            discard simCurrentEntry(sim, st, k)
+            discard cur.next()
+        else:
+          sim.deletedRanges.add((op.key, hasStop, stopKey))
+        for k, entry in sim.simulated.mpairs:
+          if k >= op.key and (not hasStop or k < stopKey):
+            if not entry.isNil and keyQuota > 0'u64:
+              dec sim.liveKeyCount
+            if quota > 0'u64:
+              simDropOwner(sim, entry)
+            entry = nil
+        sim.mutatedDelRanges.add((op.key, hasStop, stopKey))
+    ok()
+
+  proc checkTxReadSetInGroupLocked(
+      st: ptr VolumeState,
+      sim: GroupSimState,
+      txSnap: SnapId,
+      readSet: ptr Table[string, TxReadEntry],
+  ): Result[void, CowError] {.gcsafe.} =
+    let sd = findSnapLocked(st, txSnap.slot, txSnap.snap)
+    if sd.isNil or sd.releasedByUser:
+      return err(cowErr(cowVersionMismatch, "transaction snapshot invalidated before commit"))
+    for k, expected in readSet[].pairs:
+      if k in sim.mutatedKeys:
+        return err(cowErr(cowVersionMismatch, "transaction conflict on key `" & k & "`"))
+      if expected.existed:
+        for dr in sim.mutatedDelRanges:
+          if k >= dr.startKey and (not dr.hasStop or k < dr.stopKey):
+            return err(cowErr(cowVersionMismatch, "transaction conflict on key `" & k & "`"))
+      var liveEnt: LiveEntry
+      let liveExisted = st.entries.tryGet(k, liveEnt)
+      if liveExisted != expected.existed or
+          (liveExisted and (liveEnt.version != expected.version or
+                            liveEnt.slot != expected.slot or
+                            liveEnt.gen != expected.gen)):
+        return err(cowErr(cowVersionMismatch, "transaction conflict on key `" & k & "`"))
+    ok()
+
+  proc appendReqOpsToBuf(b: var CBuf, r: ptr GroupCommitReq) {.gcsafe.} =
+    case r.kind
+    of gckPut:
+      let k = reqKeyStr(r)
+      if r.dataLen > 0:
+        appendRawPutOp(b, k, toOpenArray(r.dataPtr, 0, r.dataLen - 1))
+      else:
+        appendRawPutOp(b, k, [])
+    of gckDel:
+      appendRawDelOp(b, reqKeyStr(r))
+    of gckBatch, gckTx:
+      for i in 0 ..< r.opsLen:
+        appendEncodedOp(b, r.opsPtr[i])
+    of gckFlush:
+      discard
+
+  proc applyAcceptedGroupRamLocked(
+      raw: ptr VolumeState,
+      head: ptr GroupCommitReq,
+      splitReq: ptr GroupCommitReq,
+      syncNextSeq: uint64,
+      needAutoCompact: bool,
+      didFlush: bool,
+      outLeaderWantWrite: var bool,
+      outLeaderWriteEv: var VolumeWriteEvent,
+      outLeaderReservedHooks: var bool,
+  ) {.gcsafe.} =
+    let hasOnWrite = not raw.hooks.onWrite.isNil
+    var cur = head
+    while cur != splitReq:
+      if cur.accepted:
+        var wKind = VolumeWriteKind.Commit
+        var wOps = 1
+        case cur.kind
+        of gckPut:
+          wKind = VolumeWriteKind.Put
+          wOps = 1
+          let k = reqKeyStr(cur)
+          let hRes =
+            if cur.dataLen > 0:
+              raw.arena.allocBlock(toOpenArray(cur.dataPtr, 0, cur.dataLen - 1))
+            else:
+              raw.arena.allocBlock([])
+          if hRes.isErr:
+            setReqErr(cur, hRes.error)
+          else:
+            let h = hRes.value
+            var curOld: LiveEntry
+            let curExisted = raw.entries.tryGet(k, curOld)
+            let ver = if curExisted: curOld.version + 1'u64 else: 1'u64
+            var replacedEnt: LiveEntry
+            let didReplace = raw.entries.putCow(
+              k,
+              LiveEntry(slot: h.slot, gen: h.gen, version: ver, size: h.len),
+              replacedEnt,
+              addr raw.arena,
+              arenaRetainEntry,
+              arenaReleaseEntry,
+            )
+            if didReplace:
+              raw.arena.releaseSlot(replacedEnt.slot)
+            cur.outHandle = h
+            cur.outExisted = curExisted
+        of gckDel:
+          wKind = VolumeWriteKind.Del
+          wOps = 1
+          let k = reqKeyStr(cur)
+          var oldEnt: LiveEntry
+          let existed = raw.entries.delCow(
+            k, oldEnt, addr raw.arena, arenaRetainEntry, arenaReleaseEntry
+          )
+          if existed:
+            raw.arena.releaseSlot(oldEnt.slot)
+          cur.outExisted = existed
+        of gckBatch:
+          wKind = VolumeWriteKind.Commit
+          wOps = cur.opsLen
+          for i in 0 ..< cur.opsLen:
+            let r = applyOpLocked(raw, cur.opsPtr[i])
+            if r.isErr:
+              setReqErr(cur, r.error)
+              break
+        of gckTx:
+          wKind = VolumeWriteKind.Commit
+          wOps = cur.opsLen
+          for i in 0 ..< cur.opsLen:
+            let r = applyOpLocked(raw, cur.opsPtr[i])
+            if r.isErr:
+              setReqErr(cur, r.error)
+              break
+          let curSd = findSnapLocked(raw, cur.txSnap.slot, cur.txSnap.snap)
+          if not curSd.isNil:
+            curSd.releasedByUser = true
+            reclaimSnapshotIfUnusedLocked(raw, cur.txSnap.slot, cur.txSnap.snap)
+          cur.txSnapReclaimed = true
+        of gckFlush:
+          discard
+
+        if not cur.hasErr and hasOnWrite:
+          let ev = makeWriteEventLocked(raw, wKind, wOps)
+          if cur == head:
+            outLeaderWantWrite = true
+            outLeaderWriteEv = ev
+          else:
+            cur.writeEv = ev
+            cur.reservedWriteHook = reserveVolHookLocked(raw, allowDuringClosing = false)
+      elif not cur.hasErr and not cur.noOp and
+          (cur.kind == gckFlush or (cur.kind == gckBatch and cur.opsLen == 0)):
+        cur.outSeq = syncNextSeq
+      cur = cur.next
+
+    outLeaderReservedHooks = reservePostMutationHooksLocked(
+      raw, needAutoCompact, outLeaderWantWrite, didFlush, allowDuringClosing = false
+    )
+
+  proc failPendingGroupReqs(
+      head, splitReq: ptr GroupCommitReq, e: CowError, includeMutating: bool
+  ) {.gcsafe.} =
+    var cur = head
+    while cur != splitReq:
+      if includeMutating and cur.dependedOnBatch:
+        setReqErr(cur, e)
+      elif not cur.hasErr and not cur.noOp:
+        if cur.accepted and includeMutating:
+          setReqErr(cur, e)
+        elif cur.kind == gckFlush or (cur.kind == gckBatch and cur.opsLen == 0):
+          setReqErr(cur, e)
+      cur = cur.next
+
+  proc executeGroupCommitBatch(
+      v: Volume,
+      head: ptr GroupCommitReq,
+      outSplit: var ptr GroupCommitReq,
+      outLeaderNeedAutoCompact: var bool,
+      outLeaderReservedHooks: var bool,
+      outLeaderWantWrite: var bool,
+      outLeaderWriteEv: var VolumeWriteEvent,
+      outLeaderFlushInfo: var FlushHookInfo,
+  ) {.gcsafe.} =
+    let raw = v.raw
+    outSplit = nil
+    outLeaderNeedAutoCompact = false
+    outLeaderReservedHooks = false
+    outLeaderWantWrite = false
+    withLock raw.writeLock:
+      var doEmptyFlush = false
+      var emptyFlushFromClosingHook = false
+      var needUnlockedSync = false
+      var syncFrame: seq[byte]
+      var syncOpsFlushed = 0
+      var syncNextSeq = 0'u64
+
+      withLock raw.lock:
+        if raw.closed:
+          let ce = cowErr(cowClosed, "volume is closed")
+          var cur = head
+          while not cur.isNil:
+            setReqErr(cur, ce)
+            cur = cur.next
+          return
+        if not raw.trackWal:
+          let ie = cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume")
+          var cur = head
+          while not cur.isNil:
+            setReqErr(cur, ie)
+            cur = cur.next
+          return
+        if hasVolatileFramesLocked(raw):
+          let ve = volatileFrameGap()
+          var cur = head
+          while not cur.isNil:
+            setReqErr(cur, ve)
+            cur = cur.next
+          return
+
+        let closing = raw.closeState != csOpen
+        if raw.walPoisoned:
+          let pe = walRecoveryError()
+          let ce = cowErr(cowClosed, "volume is closed")
+          var cur = head
+          while not cur.isNil:
+            if closing and not (cur.kind == gckFlush and cur.allowDuringClosing):
+              setReqErr(cur, ce)
+            elif cur.kind == gckDel:
+              let k = reqKeyStr(cur)
+              if k notin raw.entries:
+                cur.noOp = true
+                cur.outExisted = false
+              else:
+                setReqErr(cur, pe)
+            else:
+              setReqErr(cur, pe)
+            cur = cur.next
+          return
+        var needsSim = raw.arena.maxBytes > 0'u64 or raw.maxKeys > 0'u64
+        if not needsSim:
+          var scan = head
+          while not scan.isNil:
+            if not closing or scan.kind == gckFlush:
+              case scan.kind
+              of gckDel, gckTx:
+                needsSim = true
+                break
+              of gckBatch:
+                for i in 0 ..< scan.opsLen:
+                  if scan.opsPtr[i].kind in {CowOpKind.Patch, CowOpKind.Clone}:
+                    needsSim = true
+                    break
+                if needsSim:
+                  break
+              of gckPut, gckFlush:
+                discard
+            scan = scan.next
+
+        var groupOpBuf: CBuf
+        defer: groupOpBuf.freeBuf()
+        var acceptedOpCount = 0
+        var acceptedMutating = 0
+        var hasFlushReq = false
+        var hasClosingHookFlush = false
+        var totalWorstAlloc = 0'u64
+
+        if not needsSim:
+          # Zero-alloc fast path: maxBytes == 0, maxKeys == 0, no Del/Tx/Patch/Clone.
+          var walBytes64 = 4'u64 + uint64(raw.pendingOpBuf.len)
+          var totalOpCount = uint64(raw.pendingOpCount)
+          var cur = head
+          while not cur.isNil:
+            if closing and not (cur.kind == gckFlush and cur.allowDuringClosing):
+              setReqErr(cur, cowErr(cowClosed, "volume is closed"))
+              cur = cur.next
+              continue
+            case cur.kind
+            of gckFlush:
+              hasFlushReq = true
+              if cur.allowDuringClosing:
+                hasClosingHookFlush = true
+            of gckPut:
+              let need = uint64(cur.dataLen)
+              if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+                setReqErr(cur, cowErr(cowFull, "block exceeds maximum 4GB size"))
+                cur = cur.next
+                continue
+              let szRes = putEncodedSize(cur.keyLen, cur.dataLen)
+              if szRes.isErr:
+                setReqErr(cur, szRes.error)
+                cur = cur.next
+                continue
+              let allowSplit = acceptedMutating > 0
+              if allowSplit and (
+                totalOpCount + 1'u64 > GroupCommitMaxOps or
+                szRes.value > GroupCommitMaxPayloadBytes or
+                walBytes64 > GroupCommitMaxPayloadBytes - szRes.value
+              ):
+                outSplit = cur
+                break
+              if totalOpCount >= uint64(high(uint32)):
+                if allowSplit:
+                  outSplit = cur
+                  break
+                setReqErr(cur, cowErr(cowFull, "batch op count exceeds uint32 limit"))
+                cur = cur.next
+                continue
+              if szRes.value > WalMaxPayloadBytes or walBytes64 > WalMaxPayloadBytes - szRes.value:
+                if allowSplit:
+                  outSplit = cur
+                  break
+                setReqErr(cur, cowErr(cowFull, "WAL frame payload exceeds maximum 4GB limit"))
+                cur = cur.next
+                continue
+              inc totalOpCount
+              walBytes64 += szRes.value
+              addSatU64(totalWorstAlloc, need)
+              appendReqOpsToBuf(groupOpBuf, cur)
+              inc acceptedOpCount
+              inc acceptedMutating
+              cur.accepted = true
+            of gckBatch:
+              if cur.opsLen == 0:
+                hasFlushReq = true
+              else:
+                var bOps = totalOpCount
+                var bWal = walBytes64
+                var bWorst = 0'u64
+                var bErr: CowError
+                var hasBErr = false
+                var needSplit = false
+                let allowSplit = acceptedMutating > 0
+                for i in 0 ..< cur.opsLen:
+                  let op = addr cur.opsPtr[i]
+                  let szRes = opEncodedSize(op[])
+                  if szRes.isErr:
+                    bErr = szRes.error
+                    hasBErr = true
+                    break
+                  if allowSplit and (
+                    bOps + 1'u64 > GroupCommitMaxOps or
+                    szRes.value > GroupCommitMaxPayloadBytes or
+                    bWal > GroupCommitMaxPayloadBytes - szRes.value
+                  ):
+                    needSplit = true
+                    break
+                  if bOps >= uint64(high(uint32)):
+                    if allowSplit:
+                      needSplit = true
+                      break
+                    bErr = cowErr(cowFull, "batch op count exceeds uint32 limit")
+                    hasBErr = true
+                    break
+                  if szRes.value > WalMaxPayloadBytes or bWal > WalMaxPayloadBytes - szRes.value:
+                    if allowSplit:
+                      needSplit = true
+                      break
+                    bErr = cowErr(cowFull, "WAL frame payload exceeds maximum 4GB limit")
+                    hasBErr = true
+                    break
+                  inc bOps
+                  bWal += szRes.value
+                  if op.kind == CowOpKind.Put:
+                    let need = uint64(op.data.len)
+                    if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+                      bErr = cowErr(cowFull, "block exceeds maximum 4GB size")
+                      hasBErr = true
+                      break
+                    addSatU64(bWorst, need)
+                if needSplit:
+                  outSplit = cur
+                  break
+                if hasBErr:
+                  setReqErr(cur, bErr)
+                else:
+                  totalOpCount = bOps
+                  walBytes64 = bWal
+                  addSatU64(totalWorstAlloc, bWorst)
+                  appendReqOpsToBuf(groupOpBuf, cur)
+                  acceptedOpCount += cur.opsLen
+                  inc acceptedMutating
+                  cur.accepted = true
+            of gckDel, gckTx:
+              discard
+            cur = cur.next
+        else:
+          var sim = initGroupSim(raw)
+          var cur = head
+          while not cur.isNil:
+            if closing and not (cur.kind == gckFlush and cur.allowDuringClosing):
+              setReqErr(cur, cowErr(cowClosed, "volume is closed"))
+              cur = cur.next
+              continue
+            let allowSplit = acceptedMutating > 0
+            case cur.kind
+            of gckFlush:
+              hasFlushReq = true
+              if cur.allowDuringClosing:
+                hasClosingHookFlush = true
+            of gckPut:
+              let need = uint64(cur.dataLen)
+              if need > uint64(high(uint32)) or need + uint64(sizeof(BlockHeader)) > uint64(high(int)):
+                setReqErr(cur, cowErr(cowFull, "block exceeds maximum 4GB size"))
+                cur = cur.next
+                continue
+              let szRes = putEncodedSize(cur.keyLen, cur.dataLen)
+              if szRes.isErr:
+                setReqErr(cur, szRes.error)
+                cur = cur.next
+                continue
+              if allowSplit and (
+                sim.totalOpCount + 1'u64 > GroupCommitMaxOps or
+                szRes.value > GroupCommitMaxPayloadBytes or
+                sim.walBytes64 > GroupCommitMaxPayloadBytes - szRes.value
+              ):
+                outSplit = cur
+                break
+              if sim.totalOpCount >= uint64(high(uint32)):
+                if allowSplit:
+                  outSplit = cur
+                  break
+                setReqErr(cur, cowErr(cowFull, "batch op count exceeds uint32 limit"))
+                cur = cur.next
+                continue
+              if szRes.value > WalMaxPayloadBytes or sim.walBytes64 > WalMaxPayloadBytes - szRes.value:
+                if allowSplit:
+                  outSplit = cur
+                  break
+                setReqErr(cur, cowErr(cowFull, "WAL frame payload exceeds maximum 4GB limit"))
+                cur = cur.next
+                continue
+              let k = reqKeyStr(cur)
+              if raw.maxKeys > 0'u64 and simCurrentEntry(sim, raw, k).isNil and sim.liveKeyCount >= raw.maxKeys:
+                setReqErr(cur, cowErr(cowFull, "volume maxKeys quota exceeded (ENOSPC)"))
+                if acceptedMutating > 0:
+                  cur.dependedOnBatch = true
+                cur = cur.next
+                continue
+              if raw.arena.maxBytes > 0'u64 and (need > raw.arena.maxBytes or sim.used > raw.arena.maxBytes - need):
+                setReqErr(cur, cowErr(cowFull, "volume full (ENOSPC)"))
+                if acceptedMutating > 0:
+                  cur.dependedOnBatch = true
+                cur = cur.next
+                continue
+              discard simAllocate(sim, raw, k, need)
+              sim.mutatedKeys[k] = true
+              inc sim.totalOpCount
+              sim.walBytes64 += szRes.value
+              addSatU64(sim.worstAlloc, need)
+              appendReqOpsToBuf(groupOpBuf, cur)
+              inc acceptedOpCount
+              inc acceptedMutating
+              cur.accepted = true
+            of gckDel:
+              let k = reqKeyStr(cur)
+              if simCurrentEntry(sim, raw, k).isNil:
+                cur.noOp = true
+                cur.outExisted = false
+                if k in raw.entries:
+                  cur.dependedOnBatch = true
+                cur = cur.next
+                continue
+              let szRes = delEncodedSize(cur.keyLen)
+              if szRes.isErr:
+                setReqErr(cur, szRes.error)
+                cur = cur.next
+                continue
+              if allowSplit and (
+                sim.totalOpCount + 1'u64 > GroupCommitMaxOps or
+                szRes.value > GroupCommitMaxPayloadBytes or
+                sim.walBytes64 > GroupCommitMaxPayloadBytes - szRes.value
+              ):
+                outSplit = cur
+                break
+              if sim.totalOpCount >= uint64(high(uint32)):
+                if allowSplit:
+                  outSplit = cur
+                  break
+                setReqErr(cur, cowErr(cowFull, "batch op count exceeds uint32 limit"))
+                cur = cur.next
+                continue
+              if szRes.value > WalMaxPayloadBytes or sim.walBytes64 > WalMaxPayloadBytes - szRes.value:
+                if allowSplit:
+                  outSplit = cur
+                  break
+                setReqErr(cur, cowErr(cowFull, "WAL frame payload exceeds maximum 4GB limit"))
+                cur = cur.next
+                continue
+              discard simReplace(sim, raw, k, nil)
+              sim.mutatedKeys[k] = true
+              inc sim.totalOpCount
+              sim.walBytes64 += szRes.value
+              appendReqOpsToBuf(groupOpBuf, cur)
+              inc acceptedOpCount
+              inc acceptedMutating
+              cur.accepted = true
+            of gckBatch, gckTx:
+              if cur.kind == gckBatch and cur.opsLen == 0:
+                hasFlushReq = true
+                cur = cur.next
+                continue
+              if cur.kind == gckTx:
+                let txCheck = checkTxReadSetInGroupLocked(raw, sim, cur.txSnap, cur.txReadSet)
+                if txCheck.isErr:
+                  setReqErr(cur, txCheck.error)
+                  if acceptedMutating > 0:
+                    cur.dependedOnBatch = true
+                  cur = cur.next
+                  continue
+              var trial = cloneGroupSim(sim)
+              var needSplit = false
+              let vr = simValidateAndApplyOps(
+                trial, raw, cur.opsPtr, cur.opsLen, allowSplit = allowSplit, outNeedSplit = needSplit
+              )
+              if needSplit:
+                outSplit = cur
+                break
+              if vr.isErr:
+                setReqErr(cur, vr.error)
+                if acceptedMutating > 0 and vr.error.kind in {cowFull, cowNotFound, cowVersionMismatch}:
+                  cur.dependedOnBatch = true
+              else:
+                sim = move(trial)
+                appendReqOpsToBuf(groupOpBuf, cur)
+                acceptedOpCount += cur.opsLen
+                inc acceptedMutating
+                cur.accepted = true
+            cur = cur.next
+          totalWorstAlloc = sim.worstAlloc
+
+        if acceptedMutating == 0:
+          if not hasFlushReq:
+            return
+          doEmptyFlush = true
+          emptyFlushFromClosingHook = hasClosingHookFlush
+        else:
+          if canUnlockForQuotaLocked(raw, totalWorstAlloc):
+            let prep = prepareSyncOnWriteFrameLocked(
+              raw, groupOpBuf, acceptedOpCount, syncFrame, syncOpsFlushed, syncNextSeq
+            )
+            if prep.isErr:
+              failPendingGroupReqs(head, outSplit, prep.error, includeMutating = true)
+              return
+            needUnlockedSync = true
+          else:
+            let pr = persistSyncOnWriteLocked(
+              raw, groupOpBuf, acceptedOpCount, sync = true, outLeaderFlushInfo, outLeaderNeedAutoCompact
+            )
+            if pr.isErr:
+              failPendingGroupReqs(head, outSplit, pr.error, includeMutating = true)
+              return
+            applyAcceptedGroupRamLocked(
+              raw, head, outSplit, raw.durableFrameSeq,
+              outLeaderNeedAutoCompact, outLeaderFlushInfo.didFlush,
+              outLeaderWantWrite, outLeaderWriteEv, outLeaderReservedHooks,
+            )
+            return
+
+      if doEmptyFlush:
+        let fr = flushUnderWriteLock(
+          raw, sync = true, allowAutoCompact = true,
+          outInfo = addr outLeaderFlushInfo,
+          outNeedAutoCompact = addr outLeaderNeedAutoCompact,
+          allowClosingFromHook = emptyFlushFromClosingHook,
+        )
+        if fr.isErr:
+          failPendingGroupReqs(head, outSplit, fr.error, includeMutating = false)
+        else:
+          var cur = head
+          while cur != outSplit:
+            if not cur.hasErr and not cur.noOp and
+                (cur.kind == gckFlush or (cur.kind == gckBatch and cur.opsLen == 0)):
+              cur.outSeq = fr.value
+            cur = cur.next
+        withLock raw.lock:
+          outLeaderReservedHooks = reservePostMutationHooksLocked(
+            raw, outLeaderNeedAutoCompact, false, outLeaderFlushInfo.didFlush,
+            allowDuringClosing = emptyFlushFromClosingHook,
+          )
+      elif needUnlockedSync:
+        let a = appendWalFrameDiskUnderWriteLock(raw, syncFrame, sync = true)
+        if a.isErr:
+          failPendingGroupReqs(head, outSplit, a.error, includeMutating = true)
+          return
+        withLock raw.lock:
+          finishSyncOnWriteMetaLocked(
+            raw, syncFrame, syncOpsFlushed, syncNextSeq, sync = true,
+            outLeaderFlushInfo, outLeaderNeedAutoCompact,
+          )
+          applyAcceptedGroupRamLocked(
+            raw, head, outSplit, syncNextSeq,
+            outLeaderNeedAutoCompact, outLeaderFlushInfo.didFlush,
+            outLeaderWantWrite, outLeaderWriteEv, outLeaderReservedHooks,
+          )
+
+  proc submitGroupCommit(v: Volume, req: var GroupCommitReq): Result[void, CowError] {.gcsafe.} =
+    let raw = v.raw
+    retainVolumeRef(raw)
+    defer:
+      dropVolumeRef(raw)
+    var isLeader = false
+    var batchHead: ptr GroupCommitReq = nil
+    withLock raw.gcLock:
+      req.next = nil
+      if raw.gcTail.isNil:
+        raw.gcHead = addr req
+        raw.gcTail = addr req
+      else:
+        raw.gcTail.next = addr req
+        raw.gcTail = addr req
+      while not req.done and (raw.gcLeaderActive or raw.gcHead != addr req):
+        wait(raw.gcCond, raw.gcLock)
+      if not req.done:
+        raw.gcLeaderActive = true
+        isLeader = true
+        let wantCoalesce =
+          raw.gcHead == raw.gcTail and
+          raw.gcPrevBatchSize > 1 and
+          not raw.closingOrClosed.load(moAcquire)
+        if not wantCoalesce:
+          batchHead = raw.gcHead
+          raw.gcHead = nil
+          raw.gcTail = nil
+
+    if isLeader and batchHead.isNil:
+      # Previous batch had >1 concurrent writers; briefly yield outside gcLock
+      # so just-woken peers can enqueue before we pop the batch (prevents 1/(N-1)
+      # ping-pong convoys while adding 0 ns to single-thread or already-batched calls).
+      osCoalesceYield()
+      withLock raw.gcLock:
+        batchHead = raw.gcHead
+        raw.gcHead = nil
+        raw.gcTail = nil
+
+    if isLeader:
+      var splitReq: ptr GroupCommitReq = nil
+      var needAutoCompact = false
+      var reservedHooks = false
+      var wantWrite = false
+      var writeEv: VolumeWriteEvent
+      var flushInfo: FlushHookInfo
+      executeGroupCommitBatch(
+        v, batchHead, splitReq, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
+      )
+      withLock raw.gcLock:
+        if not splitReq.isNil:
+          var splitTail = splitReq
+          while not splitTail.next.isNil:
+            splitTail = splitTail.next
+          splitTail.next = raw.gcHead
+          raw.gcHead = splitReq
+          if raw.gcTail.isNil:
+            raw.gcTail = splitTail
+        var batchCount = 0
+        var cur = batchHead
+        while cur != splitReq:
+          let nxt = cur.next
+          cur.next = nil
+          cur.done = true
+          inc batchCount
+          cur = nxt
+        raw.gcPrevBatchSize = batchCount
+        raw.gcLeaderActive = false
+        broadcast(raw.gcCond)
+      let hr = runPostMutationAutoCompactAndHooks(
+        v, needAutoCompact, reservedHooks, wantWrite, writeEv, flushInfo
+      )
+      if req.hasErr:
+        return err(takeReqErr(req))
+      if hr.isErr:
+        return err(hr.error)
+      return ok()
+
+    if req.reservedWriteHook:
+      let hr = fireWriteHookReserved(v, req.writeEv)
+      if req.hasErr:
+        return err(takeReqErr(req))
+      if hr.isErr:
+        return err(hr.error)
+    if req.hasErr:
+      return err(takeReqErr(req))
+    ok()
+
+  when defined(cowFaultHooks):
+    proc groupCommitQueueLen*(v: Volume): int {.gcsafe.} =
+      ## Test-only (`-d:cowFaultHooks`) helper returning the exact number of
+      ## callers currently queued in `gcHead` awaiting the next group commit.
+      if v.raw.isNil:
+        return 0
+      withLock v.raw.gcLock:
+        var cur = v.raw.gcHead
+        while not cur.isNil:
+          inc result
+          cur = cur.next
+
 proc putEx*(
     v: Volume, key: string, data: openArray[byte]
 ): Result[tuple[handle: BlockRef, replaced: bool], CowError] =
@@ -3703,6 +4731,19 @@ proc putEx*(
     return err(cowErr(cowInvalidArg, "volume is nil"))
   if uint64(key.len) > uint64(high(uint32)):
     return err(cowErr(cowFull, "key exceeds 4GB limit"))
+  when compileOption("threads"):
+    if v.raw.dir.len > 0 and v.raw.syncOnWrite:
+      var req = GroupCommitReq(
+        kind: gckPut,
+        keyPtr: if key.len > 0: cast[ptr UncheckedArray[char]](unsafeAddr key[0]) else: nil,
+        keyLen: key.len,
+        dataPtr: if data.len > 0: cast[ptr UncheckedArray[byte]](unsafeAddr data[0]) else: nil,
+        dataLen: data.len,
+      )
+      let r = submitGroupCommit(v, req)
+      if r.isErr:
+        return err(r.error)
+      return ok((req.outHandle, req.outExisted))
   var outHandle: BlockRef
   var outExisted = false
   var writeEv: VolumeWriteEvent
@@ -4149,6 +5190,17 @@ proc del*(v: Volume, key: string): Result[bool, CowError] =
   ## the block pinned until that snapshot is released.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
+  when compileOption("threads"):
+    if v.raw.dir.len > 0 and v.raw.syncOnWrite:
+      var req = GroupCommitReq(
+        kind: gckDel,
+        keyPtr: if key.len > 0: cast[ptr UncheckedArray[char]](unsafeAddr key[0]) else: nil,
+        keyLen: key.len,
+      )
+      let r = submitGroupCommit(v, req)
+      if r.isErr:
+        return err(r.error)
+      return ok(req.outExisted)
   var outExisted = false
   var writeEv: VolumeWriteEvent
   var flushInfo: FlushHookInfo
@@ -4322,6 +5374,15 @@ proc commit*(
   ## live RAM or writing to disk.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
+  when compileOption("threads"):
+    if v.raw.dir.len > 0 and (batch.ops.len > 0 or flushNow) and
+        (flushNow or v.raw.syncOnWrite) and (sync or v.raw.syncOnWrite):
+      var req = GroupCommitReq(
+        kind: gckBatch,
+        opsPtr: if batch.ops.len > 0: cast[ptr UncheckedArray[WalOp]](unsafeAddr batch.ops[0]) else: nil,
+        opsLen: batch.ops.len,
+      )
+      return submitGroupCommit(v, req)
   var writeEv: VolumeWriteEvent
   var flushInfo: FlushHookInfo
   var needAutoCompact = false
@@ -5692,6 +6753,16 @@ proc flush*(v: Volume, sync = true): Result[uint64, CowError] =
   ## emits `onFlush(opsFlushed = 0, synced = true)`.
   if v.raw.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
+  when compileOption("threads"):
+    if v.raw.dir.len > 0 and sync and not v.raw.closingOrClosed.load(moAcquire):
+      var req = GroupCommitReq(
+        kind: gckFlush,
+        allowDuringClosing: tlsInHookRaw(v.raw),
+      )
+      let r = submitGroupCommit(v, req)
+      if r.isErr:
+        return err(r.error)
+      return ok(req.outSeq)
   var info: FlushHookInfo
   var res: Result[uint64, CowError]
   var needAutoCompact = false
@@ -5727,7 +6798,7 @@ proc save*(v: Volume): Result[uint64, CowError] =
   let raw = v.raw
   var reservedHooks = false
   withLock raw.lock:
-    if raw.closed:
+    if isVolClosedForCallerLocked(raw):
       return err(cowErr(cowClosed, "volume is closed"))
     if not raw.hooks.onSave.isNil or not raw.hooks.onFlush.isNil:
       reservedHooks = reserveVolHookLocked(raw, allowDuringClosing = true)
@@ -6340,12 +7411,6 @@ proc crash*(
 # --- Serializable Optimistic MVCC Transactions (`VolumeTx` / `transact`) -----
 
 type
-  TxReadEntry = object
-    existed: bool
-    version: uint64
-    slot: uint32
-    gen: uint64
-
   TxDelRange = object
     startKey: string
     hasStop: bool
@@ -6685,6 +7750,23 @@ proc commit*(
       if fr.isErr:
         return err(fr.error)
     return ok()
+
+  when compileOption("threads"):
+    if v.raw.dir.len > 0 and (flushNow or v.raw.syncOnWrite) and (sync or v.raw.syncOnWrite):
+      var req = GroupCommitReq(
+        kind: gckTx,
+        opsPtr: cast[ptr UncheckedArray[WalOp]](unsafeAddr tx.batch.ops[0]),
+        opsLen: tx.batch.ops.len,
+        txSnap: tx.snap,
+        txReadSet: addr tx.readSet,
+      )
+      let r = submitGroupCommit(v, req)
+      if req.txSnapReclaimed:
+        tx.snap = SnapId()
+        tx.closed = true
+      if r.isErr:
+        return err(r.error)
+      return ok()
 
   var writeEv: VolumeWriteEvent
   var flushInfo: FlushHookInfo

@@ -1370,7 +1370,11 @@ when compileOption("threads"):
         stopHotPlug.store(true, moRelease)
         joinThread(hotPlugger)
 
-        check bgCtx.flushes.load() > 0
+        var waitedMs = 0
+        while bgCtx.flushes.load(moAcquire) == 0 and waitedMs < 5000:
+          sleep(1)
+          inc waitedMs
+        check bgCtx.flushes.load(moAcquire) > 0
 
         # Race two concurrent vol.close() calls!
         var c1, c2: Thread[MtCloseArg]
