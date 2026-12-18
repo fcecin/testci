@@ -1214,3 +1214,432 @@ suite "nim-cow query stack (keyenc, cursors, secondary indexes, ZigZag, zone map
     check delFail.isErr
     check col.exists("d2")
     check col.verifyCollection().get() == 2
+
+# --- Milestone 2: Collection day-1 completeness -------------------------------
+
+type M2Peer = object
+  region: string
+  score: int64
+  tags: seq[string]
+
+var m2DecodeCalls = 0
+
+proc m2EncPeer(p: M2Peer): seq[byte] {.gcsafe, raises: [].} =
+  cowEncode(p)
+
+proc m2DecPeer(data: openArray[byte]): Result[M2Peer, CowError] {.gcsafe, raises: [].} =
+  {.cast(gcsafe).}:
+    inc m2DecodeCalls
+  cowDecode[M2Peer](data)
+
+proc m2PeerIndexes(): seq[IndexDef[M2Peer]] =
+  @[
+    indexDef[M2Peer]("by_region", proc(p: M2Peer): seq[string] {.gcsafe, raises: [].} = @[p.region]),
+    indexDef[M2Peer]("by_tag", proc(p: M2Peer): seq[string] {.gcsafe, raises: [].} = p.tags),
+  ]
+
+proc m2Pk(i: int): string =
+  "p" & align($i, 3, '0')
+
+proc m2Peer(i: int): M2Peer =
+  M2Peer(
+    region: if i mod 2 == 0: "eu" else: "us",
+    score: int64(i),
+    tags: if i mod 3 == 0: @["fast", "store"] elif i mod 3 == 1: @["fast"] else: @[],
+  )
+
+proc m2Fill(n: int): tuple[v: Volume, col: Collection[M2Peer]] =
+  let v = openVolume().get()
+  let col = openCollection[M2Peer](v, "peers", m2EncPeer, m2DecPeer, m2PeerIndexes()).get()
+  for i in 0 ..< n:
+    col.put(m2Pk(i), m2Peer(i)).get()
+  (v, col)
+
+proc m2Pks(items: seq[tuple[pk: string, val: M2Peer]]): seq[string] =
+  for it in items:
+    result.add(it.pk)
+
+suite "Milestone 2 Collection: cursors, conditional writes, counts, snapshot queries, pagination, and read-only handles":
+  test "CollectionCursor streams stripped primary keys and decoded records, with next, prev, seek, reverse, prefix and snapshot cursors":
+    let (v, col) = m2Fill(10)
+    defer: v.close()
+    let other = openCollection[M2Peer](v, "other", m2EncPeer, m2DecPeer, m2PeerIndexes()).get()
+    other.put("p000", m2Peer(99)).get()
+    let cur = col.openPrimaryCursor().get()
+    check cur.valid() and cur.key() == "p000" and cur.read().get() == m2Peer(0)
+    check v.readString(cur.handle()).isOk
+    var keys: seq[string]
+    while cur.valid():
+      keys.add(cur.key())
+      discard cur.next()
+    check keys.len == 10 and keys[^1] == "p009"
+    check cur.seek("p005") and cur.key() == "p005"
+    check cur.prev() and cur.key() == "p004"
+    check cur.seek("p0055") and cur.key() == "p006"
+    check not cur.seek("p999")
+    check cur.read().error.kind == cowInvalidArg
+    cur.close()
+    cur.close()
+    check not cur.valid()
+    let rev = col.openPrimaryCursor(reverse = true).get()
+    check rev.key() == "p009" and rev.seek("p0055") and rev.key() == "p005"
+    check rev.next() and rev.key() == "p004" and rev.prev() and rev.key() == "p005"
+    rev.close()
+    let pre = col.openPrimaryPrefixCursor("p00").get()
+    var n = 0
+    while pre.valid():
+      inc n
+      discard pre.next()
+    check n == 10
+    pre.close()
+    let snap = v.snapshot().get()
+    col.put("p000", M2Peer(region: "ap", score: -1)).get()
+    let sc = col.openPrimaryCursorAt(snap).get()
+    check sc.key() == "p000" and sc.read().get() == m2Peer(0)
+    sc.close()
+    check v.releaseSnapshot(snap).isOk
+    check col.openPrimaryCursorAt(snap).error.kind == cowStaleHandle
+
+  test "stat, update, putIfAbsent and putIfVersion are atomic under the namespace lock and keep indexes exact":
+    let (v, col) = m2Fill(6)
+    defer: v.close()
+    let st0 = col.stat("p001").get()
+    check st0.version == 1'u64 and st0.size > 0'u32
+    check col.stat("nope").error.kind == cowNotFound
+    check col.countExact("by_region", "us").get() == 3
+    let upd = col.update("p001", proc(p: var M2Peer) {.gcsafe, raises: [].} =
+      p.region = "eu"
+      p.tags.add("store")
+    ).get()
+    check upd.region == "eu" and upd.tags == @["fast", "store"]
+    check col.get("p001").get() == upd
+    check col.stat("p001").get().version == 2'u64
+    check col.countExact("by_region", "us").get() == 2
+    check col.countExact("by_tag", "store").get() == 3
+    check col.update("nope", proc(p: var M2Peer) {.gcsafe, raises: [].} = discard).error.kind == cowNotFound
+    check col.putIfAbsent("new", M2Peer(region: "ap")).get()
+    check not col.putIfAbsent("new", M2Peer(region: "zz")).get()
+    check col.get("new").get().region == "ap"
+    check col.countExact("by_region", "ap").get() == 1
+    let ver = col.stat("new").get().version
+    col.putIfVersion("new", ver, M2Peer(region: "sa")).get()
+    check col.get("new").get().region == "sa"
+    check col.countExact("by_region", "ap").get() == 0 and col.countExact("by_region", "sa").get() == 1
+    check col.putIfVersion("new", ver, M2Peer(region: "xx")).error.kind == cowVersionMismatch
+    check col.putIfVersion("ghost", 1'u64, M2Peer()).error.kind == cowNotFound
+    check col.get("new").get().region == "sa"
+    check col.verifyCollection().get() == 7
+
+  test "clear wipes records and every index generation but keeps the catalog; dropCollection wipes the namespace":
+    let (v, col) = m2Fill(12)
+    defer: v.close()
+    let other = openCollection[M2Peer](v, "other", m2EncPeer, m2DecPeer, m2PeerIndexes()).get()
+    other.put("x", m2Peer(1)).get()
+    check col.clear().get() == 12
+    check col.count().get() == 0
+    check col.countExact("by_region", "eu").get() == 0
+    check col.countPrefix("by_tag", "").get() == 0
+    check col.verifyCollection().get() == 0
+    col.put("again", m2Peer(2)).get()
+    check col.queryExact("by_region", "eu").get().len == 1
+    check other.count().get() == 1
+    col.dropCollection().get()
+    check v.countPrefix(encodeString("peers")).get() == 0
+    check col.put("x", m2Peer(1)).error.kind == cowSchemaMismatch
+    check other.get("x").get() == m2Peer(1)
+    let reopened = openCollection[M2Peer](v, "peers", m2EncPeer, m2DecPeer, m2PeerIndexes()).get()
+    check reopened.count().get() == 0
+    reopened.put("fresh", m2Peer(4)).get()
+    check reopened.countExact("by_region", "eu").get() == 1
+
+  test "countExact, countPrefix and countRange read no record (zero decode) and their At variants see the snapshot":
+    let (v, col) = m2Fill(30)
+    defer: v.close()
+    m2DecodeCalls = 0
+    check col.countExact("by_region", "eu").get() == 15
+    check col.countExact("by_tag", "fast").get() == 20
+    check col.countExact("by_tag", "none").get() == 0
+    check col.countPrefix("by_tag", "st").get() == 10
+    check col.countPrefix("by_region", "").get() == 30
+    check col.countRange("by_region", "a", "f").get() == 15
+    check col.countRange("by_tag", "fast", "store").get() == 20
+    check m2DecodeCalls == 0
+    check col.countExact("missing_index", "x").error.kind == cowNotFound
+    let snap = v.snapshot().get()
+    for i in 0 ..< 10:
+      check col.del(m2Pk(i)).get()
+    check col.countExact("by_region", "eu").get() == 10
+    check col.countExactAt(snap, "by_region", "eu").get() == 15
+    check col.countPrefixAt(snap, "by_tag", "st").get() == 10
+    check col.countRangeAt(snap, "by_region", "a", "f").get() == 15
+    check col.countAt(snap).get() == 30 and col.count().get() == 20
+    check v.releaseSnapshot(snap).isOk
+    check col.countExactAt(snap, "by_region", "eu").error.kind == cowStaleHandle
+
+  test "snapshot-pinned At queries return exactly what the live queries returned at snapshot time":
+    let (v, col) = m2Fill(24)
+    defer: v.close()
+    let snap = v.snapshot().get()
+    let liveKeys = col.keys().get()
+    let liveScan = col.scanPrimary(Opt.some("p005"), Opt.some("p015")).get()
+    let liveExact = col.queryExact("by_region", "eu").get()
+    let livePrefix = col.queryPrefix("by_tag", "st").get()
+    let liveRange = col.queryRange("by_region", "a", "f").get()
+    let liveInter = col.intersect(@[eqTerm("by_region", "eu"), eqTerm("by_tag", "fast")]).get()
+    for i in 0 ..< 24:
+      if i mod 4 == 0:
+        check col.del(m2Pk(i)).get()
+      else:
+        col.put(m2Pk(i), M2Peer(region: "zz", score: -1)).get()
+    col.put("late", m2Peer(0)).get()
+    check col.existsAt(snap, "p000").get() and not col.exists("p000")
+    check not col.existsAt(snap, "late").get()
+    check col.countAt(snap).get() == 24
+    check col.keysAt(snap).get() == liveKeys
+    check col.scanPrimaryAt(snap, Opt.some("p005"), Opt.some("p015")).get() == liveScan
+    check col.scanPrimaryAt(snap, "p005", "p015").get() == liveScan
+    check col.queryExactAt(snap, "by_region", "eu").get() == liveExact
+    check col.queryPrefixAt(snap, "by_tag", "st").get() == livePrefix
+    check col.queryRangeAt(snap, "by_region", "a", "f").get() == liveRange
+    let inter = col.intersectAt(snap, @[eqTerm("by_region", "eu"), eqTerm("by_tag", "fast")]).get()
+    check inter.items == liveInter.items
+    var visited = 0
+    discard col.eachPrimaryAt(snap, proc(pk: string, val: M2Peer): bool {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        inc visited
+      true).get()
+    check visited == 24
+    var byIdx = 0
+    discard col.eachByIndexAt(snap, "by_region", proc(pk: string, val: M2Peer): bool {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        inc byIdx
+      val.region == "eu"
+    , startVal = Opt.some("eu"), stopVal = Opt.some("ev")).get()
+    check byIdx == 12
+    check m2Pks(col.queryExact("by_region", "eu").get()) == @["late"]
+    check v.releaseSnapshot(snap).isOk
+    check col.queryExactAt(snap, "by_region", "eu").error.kind == cowStaleHandle
+
+  test "keyset pagination with afterPk on queryExact(At) and intersect(At), forward and reverse":
+    let (v, col) = m2Fill(60)
+    defer: v.close()
+    let all = m2Pks(col.queryExact("by_region", "eu").get())
+    check all.len == 30
+    var paged: seq[string]
+    var after = ""
+    while true:
+      let page = col.queryExact("by_region", "eu", limit = 7, afterPk = after).get()
+      if page.len == 0: break
+      paged.add(m2Pks(page))
+      after = page[^1].pk
+    check paged == all
+    var revPaged: seq[string]
+    after = ""
+    while true:
+      let page = col.queryExact("by_region", "eu", limit = 4, reverse = true, afterPk = after).get()
+      if page.len == 0: break
+      revPaged.add(m2Pks(page))
+      after = page[^1].pk
+    check revPaged == reversed(all)
+    # An afterPk that is not in the index starts at the next key.
+    check col.queryExact("by_region", "eu", limit = 1, afterPk = "p0011").get()[0].pk == "p002"
+    check col.queryExact("by_region", "eu", limit = 1, afterPk = "p011").get()[0].pk == "p012"
+    let snap = v.snapshot().get()
+    check m2Pks(col.queryExactAt(snap, "by_region", "eu", limit = 3, afterPk = "p010").get()) == @["p012", "p014", "p016"]
+    let terms = @[eqTerm("by_region", "eu"), eqTerm("by_tag", "store")]
+    let allInter = m2Pks(col.intersect(terms).get().items)
+    check allInter.len == 10
+    var interPaged: seq[string]
+    after = ""
+    while true:
+      let page = col.intersect(terms, limit = 3, afterPk = after).get().items
+      if page.len == 0: break
+      interPaged.add(m2Pks(page))
+      after = page[^1].pk
+    check interPaged == allInter
+    check m2Pks(col.intersectAt(snap, terms, limit = 2, afterPk = allInter[4]).get().items) == allInter[5 .. 6]
+    check v.releaseSnapshot(snap).isOk
+
+  test "CollectionIndexCursor walks (value, pk) entries with bounds, reverse, seek, prev, afterValue/afterPk pages, and releases its snapshot":
+    let (v, col) = m2Fill(9)
+    defer: v.close()
+    check v.stats().liveSnapshots == 0
+    let ic = col.openIndexCursor("by_tag").get()
+    check v.stats().liveSnapshots == 1
+    var entries: seq[(string, string)]
+    while ic.valid():
+      entries.add((ic.indexValue(), ic.pk()))
+      discard ic.next()
+    check ic.status().isOk
+    check entries.len == 9
+    check entries[0] == ("fast", "p000") and entries[5] == ("fast", "p007")
+    check entries[6] == ("store", "p000") and entries[^1] == ("store", "p006")
+    check ic.seek("fast", "p004") and ic.pk() == "p004"
+    check ic.read().get() == m2Peer(4)
+    check ic.prev() and ic.pk() == "p003"
+    check ic.seek("store") and ic.indexValue() == "store" and ic.pk() == "p000"
+    ic.close()
+    ic.close()
+    check v.stats().liveSnapshots == 0 and not ic.valid()
+    let bounded = col.openIndexCursor("by_tag", lo = "g", hi = "t").get()
+    check bounded.indexValue() == "store" and bounded.pk() == "p000"
+    var bcount = 0
+    while bounded.valid():
+      inc bcount
+      discard bounded.next()
+    check bcount == 3
+    bounded.close()
+    let rev = col.openIndexCursor("by_tag", reverse = true).get()
+    check rev.indexValue() == "store" and rev.pk() == "p006"
+    rev.close()
+    # Pages: start strictly after the last (value, pk) of the previous page.
+    var pagedEntries: seq[(string, string)]
+    var lastValue = ""
+    var lastPk = ""
+    while true:
+      let page = col.openIndexCursor("by_tag", afterValue = lastValue, afterPk = lastPk).get()
+      var got = 0
+      while page.valid() and got < 4:
+        pagedEntries.add((page.indexValue(), page.pk()))
+        lastValue = page.indexValue()
+        lastPk = page.pk()
+        inc got
+        discard page.next()
+      page.close()
+      if got == 0: break
+    check pagedEntries == entries
+    # A snapshot cursor reads the records of its snapshot.
+    let snap = v.snapshot().get()
+    col.put("p000", M2Peer(region: "ap", score: 7)).get()
+    let sc = col.openIndexCursorAt(snap, "by_region", lo = "eu", hi = "ev").get()
+    check sc.pk() == "p000" and sc.read().get() == m2Peer(0)
+    sc.close()
+    check v.releaseSnapshot(snap).isOk
+    check col.openIndexCursor("no_such_index").error.kind == cowNotFound
+    # Destruction without close() releases the snapshot too.
+    block:
+      let leaked = col.openIndexCursor("by_region").get()
+      check leaked.valid()
+    check v.stats().liveSnapshots == 0
+
+  test "read-only collections never write, on a read-only Volume and as a writable follower handle":
+    let dir = getTempDir() / ("cow_m2_rocol_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    block:
+      let v = openVolume(dir, deleteData = true).get()
+      let col = openCollection[M2Peer](v, "peers", indexes = m2PeerIndexes()).get()
+      for i in 0 ..< 6:
+        col.put(m2Pk(i), m2Peer(i)).get()
+      v.closeChecked(flushFirst = true).get()
+    block:
+      let v = openVolume(dir, readOnly = true).get()
+      defer: v.close()
+      let col = openCollection[M2Peer](v, "peers", indexes = m2PeerIndexes()).get()
+      check col.isReadOnly()
+      check col.get("p001").get() == m2Peer(1)
+      check col.queryExact("by_region", "eu").get().len == 3
+      check col.countExact("by_tag", "fast").get() == 4
+      check col.verifyCollection().get() == 6
+      check col.put("x", m2Peer(1)).error.kind == cowReadOnly
+      check col.putBatch([("x", m2Peer(1))]).error.kind == cowReadOnly
+      check col.update("p001", proc(p: var M2Peer) {.gcsafe, raises: [].} = discard).error.kind == cowReadOnly
+      check col.putIfAbsent("x", m2Peer(1)).error.kind == cowReadOnly
+      check col.putIfVersion("p001", 1'u64, m2Peer(1)).error.kind == cowReadOnly
+      check col.del("p001").error.kind == cowReadOnly
+      check col.delBatch(["p001"]).error.kind == cowReadOnly
+      check col.forceDelete("p001").error.kind == cowReadOnly
+      check col.clear().error.kind == cowReadOnly
+      check col.dropCollection().error.kind == cowReadOnly
+      check col.dropIndex("old").error.kind == cowReadOnly
+      check col.rebuildIndex("by_region").error.kind == cowReadOnly
+      check col.rebuildAllIndexes().error.kind == cowReadOnly
+      check col.cleanupOrphanGenerations().error.kind == cowReadOnly
+      check openCollection[M2Peer](v, "absent", indexes = m2PeerIndexes()).error.kind == cowNotFound
+      let fewer = @[m2PeerIndexes()[0]]
+      check openCollection[M2Peer](v, "peers", indexes = fewer).error.kind == cowSchemaMismatch
+      check openCollection[M2Peer](v, "peers", indexes = fewer, autoSyncIndexes = true).error.kind == cowReadOnly
+    block:
+      let v = openVolume(dir).get()
+      defer: v.close()
+      let st0 = v.stats()
+      let col = openCollection[M2Peer](v, "peers", indexes = m2PeerIndexes(), readOnly = true).get()
+      check col.isReadOnly() and not v.isReadOnly()
+      check col.put("x", m2Peer(1)).error.kind == cowReadOnly
+      check openCollection[M2Peer](v, "absent", indexes = m2PeerIndexes(), readOnly = true).error.kind == cowNotFound
+      let st1 = v.stats()
+      check st1.pendingOps == st0.pendingOps and st1.writtenFrameSeq == st0.writtenFrameSeq
+      check st1.liveKeys == st0.liveKeys
+
+  test "a plain openCollection of a matching catalog never writes; orphan cleanup runs only on request":
+    let (v, col) = m2Fill(5)
+    defer: v.close()
+    discard v.flush().get()
+    # An orphan index generation, as an interrupted rebuild leaves it.
+    let orphan = encodeString("peers") & "i\x00" & encodeString("by_region") & encodeU64(999'u64) &
+      encodeString("eu") & "p000"
+    discard v.put(orphan, "").get()
+    discard v.flush().get()
+    let st0 = v.stats()
+    let plain = openCollection[M2Peer](v, "peers", m2EncPeer, m2DecPeer, m2PeerIndexes()).get()
+    let st1 = v.stats()
+    check st1.pendingOps == st0.pendingOps and st1.writtenFrameSeq == st0.writtenFrameSeq
+    check v.exists(orphan)
+    check plain.cleanupOrphanGenerations().get() == 1
+    check not v.exists(orphan)
+    check plain.cleanupOrphanGenerations().get() == 0
+    discard v.put(orphan, "").get()
+    discard openCollection[M2Peer](v, "peers", m2EncPeer, m2DecPeer, m2PeerIndexes(), autoSyncIndexes = true).get()
+    check not v.exists(orphan)
+    check col.verifyCollection().get() == 5
+
+  test "ZoneMap binary field overloads match the string forms, and one-shot key decoders round-trip and refuse extra bytes":
+    var zm = initZoneMap(1'u64, @[(field: "hash", expectedItems: 64, fpRate: 0.0001)])
+    let h1 = @[0x00'u8, 0xFF, 0x10, 0x20]
+    let h2 = @[0x01'u8, 0x02, 0x03]
+    zm.observeField("hash", h1)
+    zm.observeKey("k")
+    check zm.mightHaveField("hash", h1)
+    check zm.mightHaveField("hash", cowString(h1))
+    check zm.mightHaveField("unregistered", h2)
+    var q1: ZoneQuery
+    q1.addFieldEq("hash", h1)
+    check zm.matches(q1)
+    var q2: ZoneQuery
+    q2.addFieldIn("hash", @[h2, h1])
+    check zm.matches(q2)
+    var q3: ZoneQuery
+    q3.addFieldEq("hash", cowString(h1))
+    check q3.clauses == q1.clauses
+    check decodeBool(encodeBool(true)).get()
+    check decodeU8(encodeU8(200'u8)).get() == 200'u8
+    check decodeDescU8(encodeDescU8(7'u8)).get() == 7'u8
+    check decodeU16(encodeU16(60000'u16)).get() == 60000'u16
+    check decodeDescU16(encodeDescU16(3'u16)).get() == 3'u16
+    check decodeU32(encodeU32(4_000_000_000'u32)).get() == 4_000_000_000'u32
+    check decodeDescU32(encodeDescU32(9'u32)).get() == 9'u32
+    check decodeU64(encodeU64(high(uint64))).get() == high(uint64)
+    check decodeDescU64(encodeDescU64(11'u64)).get() == 11'u64
+    check decodeI8(encodeI8(-100'i8)).get() == -100'i8
+    check decodeDescI8(encodeDescI8(-1'i8)).get() == -1'i8
+    check decodeI16(encodeI16(-30000'i16)).get() == -30000'i16
+    check decodeDescI16(encodeDescI16(5'i16)).get() == 5'i16
+    check decodeI32(encodeI32(low(int32))).get() == low(int32)
+    check decodeDescI32(encodeDescI32(-77'i32)).get() == -77'i32
+    check decodeI64(encodeI64(low(int64))).get() == low(int64)
+    check decodeDescI64(encodeDescI64(123'i64)).get() == 123'i64
+    check decodeF32(encodeF32(-1.5'f32)).get() == -1.5'f32
+    check decodeDescF32(encodeDescF32(2.25'f32)).get() == 2.25'f32
+    check decodeF64(encodeF64(3.14)).get() == 3.14
+    check decodeDescF64(encodeDescF64(-0.5)).get() == -0.5
+    check decodeString(encodeString("a\x00b")).get() == "a\x00b"
+    check decodeDescString(encodeDescString("zz\x00")).get() == "zz\x00"
+    check decodeBytes(encodeBytes(@[0'u8, 1, 255])).get() == @[0'u8, 1, 255]
+    check decodeDescBytes(encodeDescBytes(@[9'u8, 0])).get() == @[9'u8, 0]
+    check decodeU64(encodeU64(1'u64) & "x").error.kind == cowCodec
+    check decodeU64(encodeU64(1'u64)[0 ..< 7]).error.kind == cowCodec
+    check decodeString(encodeString("a") & encodeString("b")).error.kind == cowCodec
+    check decodeString("unterminated").error.kind == cowCodec
+    check decodeBool("\x02").error.kind == cowCodec
+    check decodeI32("").error.kind == cowCodec

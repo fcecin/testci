@@ -146,12 +146,48 @@ proc runOne(raw: openArray[byte]) =
         writeRawBytes(walPath, fixWalCrc(walPart))
       else:
         writeRawBytes(walPath, walPart)
+    # A read-only open must change no byte, scrub cleanly, and see the same
+    # state as the read-write open that follows (which may repair the tail).
+    proc fileOrEmpty(p: string): string =
+      if fileExists(p): readFile(p) else: "<absent>"
+    let snapBefore = fileOrEmpty(snapPath)
+    let walBefore = fileOrEmpty(walPath)
+    var roOk = false
+    var roState: seq[(string, seq[byte])]
+    var roSeq = 0'u64
+    block readOnlyPass:
+      let roRes = openVolume(fuzzDir, maxBytes = 256 * 1024, maxKeys = 512, readOnly = true)
+      if roRes.isOk:
+        let ro = roRes.value
+        roOk = true
+        roSeq = ro.stats().writtenFrameSeq
+        for k in ro.keys():
+          roState.add((k, ro.readBytes(k).get()))
+        let vr = ro.verify()
+        if vr.isErr:
+          stderr.writeLine("verify failed on a read-only open that succeeded: " & $vr.error)
+          cAbort()
+        discard ro.exportFrames()
+        discard ro.exportSnapshot()
+        ro.close()
+    if fileOrEmpty(snapPath) != snapBefore or fileOrEmpty(walPath) != walBefore:
+      stderr.writeLine("read-only open changed snapshot.cow or wal.cow")
+      cAbort()
     let vRes = openVolume(fuzzDir, maxBytes = 256 * 1024, maxKeys = 512)
+    if vRes.isOk != roOk:
+      stderr.writeLine("read-only and read-write opens disagree: ro=" & $roOk & " rw=" & $vRes.isOk)
+      cAbort()
     if vRes.isOk:
       let v = vRes.value
       defer: v.close()
+      var rwState: seq[(string, seq[byte])]
       for k in v.keys():
-        doAssert v.readBytes(k).isOk
+        let b = v.readBytes(k)
+        doAssert b.isOk
+        rwState.add((k, b.value))
+      if rwState != roState or v.stats().writtenFrameSeq != roSeq:
+        stderr.writeLine("read-only and read-write opens recovered different states")
+        cAbort()
       discard v.exportFrames()
       discard v.exportSnapshot()
 

@@ -6,7 +6,9 @@
 ## 2. `cow/index` atomic secondary-indexed `Collection` (single, sparse,
 ##    multi-value tags, crash-atomic `rebuildIndex`, `autoSyncIndexes` +
 ##    `IndexDef.version` schema evolution, `forceDelete`, and ZigZag `intersect`).
-## 3. `VolumeCursor` lock-free MVCC snapshot streaming (`openCursor`).
+## 3. `CollectionCursor` / `CollectionIndexCursor` lock-free MVCC snapshot
+##    streaming (`openPrimaryCursor`, `openIndexCursor` keyset pages) and
+##    zero-decode index counts (`countExact`).
 ## 4. `cow/zonemap` per-segment min/max range + Bloom filter pruning on cold
 ##    `SegmentStore` archives with `observeLoc` and store-aware `pruneSegments`.
 ##
@@ -115,15 +117,36 @@ proc main() =
     doAssert match.items.len > 0
     echo fmt"[ZigZag intersect] matched={match.items.len} (seeks={match.stats.seeks}, steps={match.stats.steps})"
 
-    # Query C: Lock-free MVCC VolumeCursor key iteration over the primary collection!
+    # Query C: Lock-free MVCC CollectionCursor over the primary records: `key`
+    # is the primary key and `read` decodes the record from the pinned block.
     let cur = peers.openPrimaryCursor().get()
     var streamedCount = 0
+    var onlineCount = 0
+    var firstPk = ""
     while cur.valid():
+      if streamedCount == 0:
+        firstPk = cur.key()
+      if cur.read().get().online:
+        inc onlineCount
       inc streamedCount
       discard cur.next()
     cur.close()
-    doAssert streamedCount == 300
-    echo fmt"[MVCC VolumeCursor] streamed {streamedCount} primary keys lock-free"
+    doAssert streamedCount == 300 and onlineCount == 150 and firstPk == "peer-0000"
+    echo fmt"[MVCC CollectionCursor] streamed {streamedCount} records lock-free ({onlineCount} online)"
+
+    # Query D: zero-decode index count and a keyset-paginated index cursor.
+    doAssert peers.countExact("by_online", "1").get() == 150
+    let page = peers.openIndexCursor("by_protocol", lo = "/mesh/store/3", hi = "/mesh/store/4").get()
+    var storePeers = 0
+    var lastPk = ""
+    while page.valid() and storePeers < 10:
+      lastPk = page.pk()
+      inc storePeers
+      discard page.next()
+    page.close()
+    let rest = peers.queryExact("by_protocol", "/mesh/store/3", afterPk = lastPk).get()
+    doAssert storePeers + rest.len == 60
+    echo fmt"[Index cursor] first page {storePeers} store peers, {rest.len} more after `{lastPk}`"
 
     # Maintenance: crash-atomic online rebuildIndex before closing v1 handle
     rebuilt = peers.rebuildIndex("by_online", flushNow = true).get()

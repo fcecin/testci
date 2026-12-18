@@ -2086,6 +2086,9 @@ suite "Milestone 1 (0.1.0) format, wire, key, POD, and replication contracts":
     check idx.len == 24 + "idx-body".len + 4
     check m1U64(idx, 8) == m1U64(dat, 8)
     check m1U64(idx, 16) == uint64(dat.len)
+    # `CSEG` header: [magic][version][incarnation][tailTruncCount][headerCrc of 0..19].
+    check m1U32(dat, 16) == 0'u32
+    check m1U32(dat, 20) == crc32(dat.toOpenArray(0, 19))
     block:
       let s = openSegmentStore(dir).get()
       check cowString(s.readIndex(1'u64).get()) == "idx-body"
@@ -2097,7 +2100,7 @@ suite "Milestone 1 (0.1.0) format, wire, key, POD, and replication contracts":
     # A same-size .dat with another identity is caught too.
     var swapped = dat
     m1PutU64(swapped, 8, m1U64(dat, 8) xor 0x5A5A'u64)
-    m1PutU32(swapped, 16, crc32(swapped.toOpenArray(0, 15)))
+    m1PutU32(swapped, 20, crc32(swapped.toOpenArray(0, 19)))
     m1Write(datP, swapped)
     check openSegmentStore(dir).error.kind == cowCorrupt
     m1Write(datP, dat)
@@ -2111,7 +2114,7 @@ suite "Milestone 1 (0.1.0) format, wire, key, POD, and replication contracts":
     # leave every file unchanged.
     var dat2 = dat
     m1PutU32(dat2, 4, 2'u32)
-    m1PutU32(dat2, 16, crc32(dat2.toOpenArray(0, 15)))
+    m1PutU32(dat2, 20, crc32(dat2.toOpenArray(0, 19)))
     m1Write(datP, dat2)
     check openSegmentStore(dir).error.kind == cowUnsupportedFormat
     check m1Bin(datP) == dat2
@@ -2132,7 +2135,7 @@ suite "Milestone 1 (0.1.0) format, wire, key, POD, and replication contracts":
     check s.readMeta("m").error.kind == cowUnsupportedFormat
     check m1Bin(metaP) == meta2
 
-  test "#5 a tail repair rotates the incarnation, stales old locators and zone maps, and observeLoc counts":
+  test "#5 a tail repair keeps the incarnation, bumps tailTruncCount, keeps surviving locators, stales zone maps, and observeLoc counts":
     let dir = m1Dir("rotate")
     if dirExists(dir): removeDir(dir)
     defer:
@@ -2154,15 +2157,19 @@ suite "Milestone 1 (0.1.0) format, wire, key, POD, and replication contracts":
       s.close()
     let s2 = openSegmentStore(dir).get()
     defer: s2.close()
-    check s2.readString(l1).error.kind == cowStaleHandle
+    # The records before the torn tail keep their locators.
+    check s2.readString(l1).get() == "keep-me"
+    check s2.readString(l2).get() == "also-kept"
     check s2.segmentDataBytes(5'u64) == uint64(l2.offset) + uint64(SegRecordHeaderSize) + uint64(l2.len)
+    # Same size and incarnation as before the crash, but a new tailTruncCount.
     check s2.segmentFingerprint(5'u64) != fpBefore
     check s2.loadZoneMaps(name = "z").get()[0].stale
     var anyInc = l1
     anyInc.incarnation = 0'u64
     check s2.readString(anyInc).get() == "keep-me"
     let l3 = s2.append(5'u64, "new-record", sync = true).get()
-    check l3.incarnation != l1.incarnation and l3.incarnation != 0'u64
+    check l3.incarnation == l1.incarnation
+    check l3.tailTruncCount == l1.tailTruncCount + 1'u32
     check s2.readString(l3).get() == "new-record"
     # Zone map payload refusals.
     var zm = initZoneMap(9'u64)
@@ -2415,3 +2422,541 @@ suite "Milestone 1 (0.1.0) format, wire, key, POD, and replication contracts":
         ok()
     )
     check r3.isOk and attempts == 2 and plain.readString("c").get() == "mine"
+
+# --- Milestone 2: read-only volumes, hot backup, streaming install, scrub ----
+
+proc m2Dir(tag: string): string =
+  getTempDir() / ("cow_m2_" & tag & "_" & $getCurrentProcessId())
+
+proc m2Files(dir: string): Table[string, string] =
+  ## Every file in `dir` with its bytes (including `.lock` when it exists).
+  for kind, p in walkDir(dir):
+    if kind == pcFile:
+      result[extractFilename(p)] = readFile(p)
+
+proc m2Flip(path: string, pos: int) =
+  var raw = readFile(path)
+  raw[pos] = char(uint8(raw[pos]) xor 0x5A'u8)
+  writeFile(path, raw)
+
+type M2Rec = object
+  name: string
+  n: int64
+  tags: seq[string]
+
+when compileOption("threads"):
+  type M2WriterArgs = tuple[volId: uint32, count: int, done: ptr Atomic[bool]]
+
+  proc m2FrameWriter(args: M2WriterArgs) {.thread.} =
+    ## One key per WAL frame: `put` then `flush(sync = false)`.
+    let v = volumeById(args.volId).get()
+    for i in 0 ..< args.count:
+      discard v.put("w" & align($i, 5, '0'), "v" & $i).get()
+      discard v.flush(sync = false).get()
+    args.done[].store(true, moRelease)
+
+suite "Milestone 2 Volume: read-only mode, hot backup, streaming install, scrub, and day-1 APIs":
+  test "read-only Volume never changes a byte on disk, recovers a torn WAL tail in memory, refuses every write, and serves reads and exports":
+    let dir = m2Dir("rovol")
+    let bk = m2Dir("rovol_backup") & ".cow"
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+      if fileExists(bk): removeFile(bk)
+    var lin = 0'u64
+    block:
+      let v = openVolume(dir, deleteData = true).get()
+      discard v.put("a", "1").get()
+      check v.save().get() == 1'u64
+      discard v.put("b", "2").get()
+      check v.flush().get() == 2'u64
+      discard v.put("c", "3").get()
+      lin = v.stats().lineageId
+      v.closeChecked(flushFirst = true).get()
+    writeFile(dir / "wal.cow", readFile(dir / "wal.cow") & "torn-tail-bytes")
+    writeFile(dir / "snapshot.cow.tmp", "leftover")
+    writeFile(dir / "wal.cow.tmp", "leftover")
+    removeFile(dir / ".lock")
+    let before = m2Files(dir)
+    block:
+      let v = openVolume(dir, readOnly = true).get()
+      check v.isReadOnly() and not v.isClosed()
+      check v.dir() == normalizedPath(absolutePath(dir))
+      check v.readString("a").get() == "1" and v.readString("b").get() == "2" and v.readString("c").get() == "3"
+      let st = v.stats()
+      check st.writtenFrameSeq == 3'u64 and st.durableFrameSeq == 3'u64 and st.liveKeys == 3
+      check st.lineageId == lin and st.pendingOps == 0
+      let ha = v.lookup("a").get()
+      check v.put("x", "y").error.kind == cowReadOnly
+      check v.putEx("x", cowBytes("y")).error.kind == cowReadOnly
+      check v.putIfVersion("a", 1'u64, "z").error.kind == cowReadOnly
+      check v.putIfHandle("a", ha, "z").error.kind == cowReadOnly
+      check v.putVal("x", 7'u64).error.kind == cowReadOnly
+      check v.putEncoded("x", M2Rec(name: "n")).error.kind == cowReadOnly
+      check v.del("a").error.kind == cowReadOnly
+      check v.delRange("a", "z").error.kind == cowReadOnly
+      check v.delPrefix("a").error.kind == cowReadOnly
+      check v.patch("a", 0, "Q").error.kind == cowReadOnly
+      check v.clone("a", "a2").error.kind == cowReadOnly
+      check v.alloc("scratch").error.kind == cowReadOnly
+      check v.link(ha, "a3").error.kind == cowReadOnly
+      var wb: WriteBatch
+      wb.put("x", "y")
+      check v.commit(wb).error.kind == cowReadOnly
+      check v.commit(WriteBatch(), flushNow = true).error.kind == cowReadOnly
+      check v.beginTx().error.kind == cowReadOnly
+      check v.transact(
+        proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} = ok()
+      ).error.kind == cowReadOnly
+      check v.flush().error.kind == cowReadOnly
+      check v.save().error.kind == cowReadOnly
+      check v.applyFrames(@[1'u8]).error.kind == cowReadOnly
+      check v.applySnapshot(@[1'u8]).error.kind == cowReadOnly
+      check v.applySnapshotFromFile(dir / "snapshot.cow").error.kind == cowReadOnly
+      check v.crash().error.kind == cowReadOnly
+      check v.injectBitRot(ha).error.kind == cowReadOnly
+      check v.exists("a") and v.stat("b").get().version == 1'u64
+      let snap = v.snapshot().get()
+      check v.readStringAt(snap, "c").get() == "3"
+      check not v.existsAt(snap, "zz").get()
+      check v.releaseSnapshot(snap).isOk
+      check v.keys() == @["a", "b", "c"]
+      check v.countRange("a", "c").get() == 2
+      let cur = v.openCursor().get()
+      check cur.key() == "a"
+      cur.close()
+      let rep = v.verify().get()
+      check rep.snapshotVerified and rep.walFramesVerified == 2 and rep.ramBlocksChecked == 3
+      let exp = v.exportFramesEx(sinceSeq = 1'u64).get()
+      check exp.lastSeq == 3'u64
+      check v.exportSnapshotEx().get().snapSeq == 1'u64
+      check v.backupTo(bk).get() == 3'u64
+      v.closeChecked(flushFirst = true).get()
+      check v.isClosed()
+    check m2Files(dir) == before
+    check not fileExists(dir / ".lock")
+    let rw = openVolume(dir).get()
+    check rw.readString("c").get() == "3"
+    check not fileExists(dir / "snapshot.cow.tmp")
+    rw.close()
+    let r = openVolume().get()
+    defer: r.close()
+    check r.applySnapshotFromFile(bk).get() == 3'u64
+    check r.readString("c").get() == "3" and r.stats().lineageId == lin
+
+  test "read-only Volume loads a committed rollback.cow in memory and leaves the install to a writer":
+    let dir = m2Dir("rorollback")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let leader = openVolume().get()
+    defer: leader.close()
+    for i in 1 .. 3:
+      discard leader.put("x" & $i, $i).get()
+      discard leader.flush().get()
+    discard leader.save().get()
+    let img = leader.exportSnapshotEx().get()
+    block:
+      let f = openVolume(dir, deleteData = true).get()
+      discard f.put("b1", "old").get()
+      f.closeChecked(flushFirst = true).get()
+    # The state just after the commit point of a two-phase install.
+    m1Write(dir / "rollback.cow", img.bytes)
+    removeFile(dir / ".lock")
+    let before = m2Files(dir)
+    block:
+      let ro = openVolume(dir, readOnly = true).get()
+      check ro.readString("x3").get() == "3" and not ro.exists("b1")
+      check ro.stats().lineageId == leader.stats().lineageId
+      check ro.stats().writtenFrameSeq == img.snapSeq
+      let rep = ro.verify().get()
+      check rep.snapshotVerified and rep.walFramesVerified == 0
+      check ro.exportSnapshot().get() == img.bytes
+      ro.close()
+    check m2Files(dir) == before
+    let rw = openVolume(dir).get()
+    check rw.readString("x3").get() == "3" and not rw.exists("b1")
+    check not fileExists(dir / "rollback.cow")
+    rw.close()
+
+  test "read-only Volume argument checks, missing directory, and shared lock against a writer":
+    let dir = m2Dir("rolock")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    check openVolume("", readOnly = true).error.kind == cowInvalidArg
+    check openVolume(dir, readOnly = true).error.kind == cowNotFound
+    check not dirExists(dir)
+    block:
+      let rw = openVolume(dir).get()
+      check openVolume(dir, readOnly = true).error.kind == cowAlreadyLocked
+      check openVolume(dir, readOnly = true, deleteData = true).error.kind == cowInvalidArg
+      check openVolume(dir, readOnly = true, syncOnWrite = true).error.kind == cowInvalidArg
+      rw.close()
+    block:
+      let ro1 = openVolume(dir, readOnly = true).get()
+      let ro2 = openVolume(dir, readOnly = true).get()
+      check openVolume(dir).error.kind == cowAlreadyLocked
+      ro1.close()
+      ro2.close()
+    openVolume(dir).get().close()
+
+  when defined(posix):
+    test "read-only Volume opens, reads, scrubs and backs up a chmod 0555 directory":
+      let dir = m2Dir("rochmod")
+      let bk = m2Dir("rochmod_backup") & ".cow"
+      if dirExists(dir): removeDir(dir)
+      block:
+        let v = openVolume(dir, deleteData = true).get()
+        discard v.put("k", "frozen").get()
+        discard v.save().get()
+        discard v.put("k2", "wal").get()
+        v.closeChecked(flushFirst = true).get()
+      removeFile(dir / ".lock")
+      for kind, p in walkDir(dir):
+        if kind == pcFile:
+          setFilePermissions(p, {fpUserRead, fpGroupRead, fpOthersRead})
+      setFilePermissions(dir, {fpUserRead, fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+      defer:
+        setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+        if dirExists(dir): removeDir(dir)
+        if fileExists(bk): removeFile(bk)
+      let ro = openVolume(dir, readOnly = true).get()
+      check ro.readString("k").get() == "frozen" and ro.readString("k2").get() == "wal"
+      let rep = ro.verify().get()
+      check rep.snapshotVerified and rep.walFramesVerified == 1
+      check ro.backupTo(bk).get() == 2'u64
+      ro.close()
+      check not fileExists(dir / ".lock")
+
+  test "backupTo never touches volume files without unflushed writes, seals them into one frame, and guards volume file names":
+    let dir = m2Dir("backup")
+    let destDir = m2Dir("backup_dest")
+    for d in [dir, destDir]:
+      if dirExists(d): removeDir(d)
+    createDir(destDir)
+    defer:
+      for d in [dir, destDir]:
+        if dirExists(d): removeDir(d)
+    let bk = destDir / "image.cow"
+    let v = openVolume(dir, hooks = VolumeHooks(onFlush: m1CountFlush)).get()
+    defer: v.close()
+    for i in 1 .. 10:
+      discard v.put("k" & $i, "v" & $i).get()
+    check v.flush().get() == 1'u64
+    var before = m2Files(dir)
+    check v.backupTo(bk).get() == 1'u64
+    check m2Files(dir) == before
+    check not fileExists(bk & ".tmp")
+    discard v.put("k11", "v11").get()
+    m1FlushCount = 0
+    check v.backupTo(bk).get() == 2'u64
+    check m1FlushCount == 1
+    let st = v.stats()
+    check st.pendingOps == 0 and st.writtenFrameSeq == 2'u64 and st.durableFrameSeq == 2'u64
+    check readFile(dir / "wal.cow").len > before["wal.cow"].len
+    check v.backupTo(dir / "snapshot.cow").error.kind == cowInvalidArg
+    check v.backupTo(dir / "wal.cow").error.kind == cowInvalidArg
+    check v.backupTo(dir / "rollback.cow").error.kind == cowInvalidArg
+    check v.backupTo(dir / "snapshot").isOk
+    check v.backupTo("").error.kind == cowInvalidArg
+    let r = openVolume().get()
+    check r.applySnapshotFromFile(bk).get() == 2'u64
+    check r.keys().len == 11 and r.readString("k11").get() == "v11"
+    r.close()
+    # RAM volumes with and without a WAL.
+    for trackWal in [true, false]:
+      let m = openVolume(trackWal = trackWal).get()
+      discard m.put("ram", "yes").get()
+      let seqNo = m.backupTo(destDir / "ram.cow").get()
+      check seqNo == (if trackWal: 1'u64 else: 0'u64)
+      let rr = openVolume().get()
+      check rr.applySnapshotFromFile(destDir / "ram.cow").get() == seqNo
+      check rr.readString("ram").get() == "yes"
+      rr.close()
+      m.close()
+      check m.backupTo(destDir / "closed.cow").error.kind == cowClosed
+
+  when compileOption("threads"):
+    test "backupTo under a concurrent writer gives images that match their frame sequence exactly":
+      let dir = m2Dir("backup_mt")
+      let destDir = m2Dir("backup_mt_dest")
+      for d in [dir, destDir]:
+        if dirExists(d): removeDir(d)
+      createDir(destDir)
+      defer:
+        for d in [dir, destDir]:
+          if dirExists(d): removeDir(d)
+      let v = openVolume(dir).get()
+      defer: v.close()
+      var done: Atomic[bool]
+      done.store(false, moRelaxed)
+      var th: Thread[M2WriterArgs]
+      createThread(th, m2FrameWriter, (v.id, 400, addr done))
+      var images: seq[(string, uint64)]
+      var n = 0
+      while not done.load(moAcquire) or n < 3:
+        let p = destDir / ("img" & $n & ".cow")
+        images.add((p, v.backupTo(p, sync = false).get()))
+        inc n
+      joinThread(th)
+      check images.len >= 3
+      for (p, seqNo) in images:
+        let r = openVolume().get()
+        check r.applySnapshotFromFile(p).get() == seqNo
+        let ks = r.keys()
+        check uint64(ks.len) == seqNo
+        for i in 0 ..< ks.len:
+          check ks[i] == "w" & align($i, 5, '0')
+        r.close()
+
+  test "applySnapshotFromFile installs forward, rollback and new-history images, and refuses damaged files without changes":
+    let dir = m2Dir("fromfile")
+    let destDir = m2Dir("fromfile_img")
+    for d in [dir, destDir]:
+      if dirExists(d): removeDir(d)
+    createDir(destDir)
+    defer:
+      for d in [dir, destDir]:
+        if dirExists(d): removeDir(d)
+    let leader = openVolume().get()
+    defer: leader.close()
+    for i in 1 .. 5:
+      discard leader.put("a" & $i, $i).get()
+      discard leader.flush().get()
+    let bkA = destDir / "a5.cow"
+    check leader.backupTo(bkA).get() == 5'u64
+    let f = openVolume(dir).get()
+    check f.applyFrames(leader.exportFrames().get(), stopAtSeq = 3'u64).get() == 3
+    # Forward install in the same history.
+    check f.applySnapshotFromFile(bkA).get() == 5'u64
+    check f.readString("a5").get() == "5" and f.stats().lineageId == leader.stats().lineageId
+    check readFile(dir / "snapshot.cow") == readFile(bkA)
+    check not fileExists(dir / "rollback.cow")
+    # Rollback needs allowRollback.
+    for i in 6 .. 8:
+      discard leader.put("a" & $i, $i).get()
+      discard leader.flush().get()
+    check f.applyFrames(leader.exportFrames(sinceSeq = 5'u64).get()).get() == 3
+    var before = m2Files(dir)
+    check f.applySnapshotFromFile(bkA).error.kind == cowSeqGap
+    check m2Files(dir) == before
+    check f.applySnapshotFromFile(bkA, allowRollback = true).get() == 5'u64
+    check not f.exists("a6") and f.stats().writtenFrameSeq == 5'u64
+    check not fileExists(dir / "rollback.cow") and not fileExists(dir / "rollback.cow.tmp")
+    # A new history.
+    let other = openVolume().get()
+    discard other.put("z", "zz").get()
+    let bkO = destDir / "other.cow"
+    check other.backupTo(bkO).get() == 1'u64
+    # A lower sequence needs allowRollback in any history.
+    check f.applySnapshotFromFile(bkO).error.kind == cowSeqGap
+    check f.applySnapshotFromFile(bkO, allowRollback = true).get() == 1'u64
+    check f.readString("z").get() == "zz" and not f.exists("a1")
+    check f.stats().lineageId == other.stats().lineageId
+    other.close()
+    # Damaged, truncated, empty and missing files change nothing.
+    before = m2Files(dir)
+    let bad = destDir / "bad.cow"
+    writeFile(bad, readFile(bkA))
+    m2Flip(bad, 40)
+    check f.applySnapshotFromFile(bad).error.kind == cowBitRot
+    writeFile(bad, readFile(bkA)[0 ..< 10])
+    check f.applySnapshotFromFile(bad).error.kind == cowCorrupt
+    writeFile(bad, "")
+    check f.applySnapshotFromFile(bad).error.kind == cowCorrupt
+    check f.applySnapshotFromFile(destDir / "missing.cow").error.kind == cowNotFound
+    check f.applySnapshotFromFile("").error.kind == cowInvalidArg
+    check m2Files(dir) == before
+    check f.readString("z").get() == "zz"
+    # Unflushed local writes block an install.
+    discard f.put("p", "1").get()
+    check f.applySnapshotFromFile(bkO, allowRollback = true).error.kind == cowInvalidArg
+    discard f.flush().get()
+    f.close()
+    let re = openVolume(dir).get()
+    check re.readString("z").get() == "zz" and re.readString("p").get() == "1"
+    re.close()
+    # Quotas are checked before any change.
+    let small = openVolume(maxKeys = 2'u64).get()
+    discard small.put("keep", "k").get()
+    discard small.flush().get()
+    check small.applySnapshotFromFile(bkA, allowRollback = true).error.kind == cowFull
+    check small.readString("keep").get() == "k"
+    small.close()
+    # A RAM follower keeps the exact image bytes.
+    let ram = openVolume().get()
+    check ram.applySnapshotFromFile(bkA).get() == 5'u64
+    check ram.exportSnapshot().get() == cowBytes(readFile(bkA))
+    ram.close()
+
+  test "Volume.verify reports RAM bit-rot and disk damage and never changes anything":
+    let ram = openVolume(verifyOnRead = false).get()
+    defer: ram.close()
+    for i in 1 .. 4:
+      discard ram.put("k" & $i, repeat('x', 10 * i)).get()
+    discard ram.clone("k1", "k5").get()
+    var rep = ram.verify().get()
+    check rep.ramBlocksChecked == 4 and rep.ramBytesChecked == 100'u64
+    check not rep.snapshotVerified and rep.walFramesVerified == 0
+    check ram.injectBitRot(ram.lookup("k2").get()).isOk
+    check ram.verify().error.kind == cowBitRot
+    check ram.stats().bitRotDetected == 1'u64
+
+    let dir = m2Dir("vverify")
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    let v = openVolume(dir).get()
+    defer: v.close()
+    for i in 1 .. 3:
+      discard v.put("s" & $i, "snap-" & $i).get()
+    discard v.save().get()
+    discard v.put("w1", "wal-1").get()
+    discard v.flush().get()
+    discard v.put("w2", "wal-2").get()
+    discard v.flush().get()
+    rep = v.verify().get()
+    check rep.snapshotVerified and rep.walFramesVerified == 2
+    check rep.walBytesVerified == v.stats().walBytes and rep.ramBlocksChecked == 5
+    let before = m2Files(dir)
+    let sp = dir / "snapshot.cow"
+    let wp = dir / "wal.cow"
+    let offs = m1FrameOffsets(cowBytes(readFile(wp)))
+    check offs.len == 2
+    m2Flip(sp, 40)
+    let damaged = m2Files(dir)
+    check v.verify().error.kind == cowBitRot
+    check m2Files(dir) == damaged
+    check v.verify(checkDisk = false).isOk
+    m2Flip(sp, 40)
+    m2Flip(wp, offs[1] + WalHeaderSize + 2)
+    check v.verify().error.kind == cowBitRot
+    m2Flip(wp, offs[1] + WalHeaderSize + 2)
+    m2Flip(wp, offs[0])
+    check v.verify().error.kind == cowCorrupt
+    m2Flip(wp, offs[0])
+    var snapNew = m1Bin(sp)
+    m1PutU32(snapNew, 4, 2'u32)
+    m1ResealSnapshot(snapNew)
+    m1Write(sp, snapNew)
+    check v.verify().error.kind == cowUnsupportedFormat
+    writeFile(sp, before["snapshot.cow"])
+    removeFile(sp)
+    check v.verify().error.kind == cowCorrupt
+    writeFile(sp, before["snapshot.cow"])
+    check v.verify().isOk
+    check m2Files(dir) == before
+
+  test "VolumeCursor.prev, snapshot reads, lifecycle getters, putIfHandle ABA safety, codec helpers and WriteBatch helpers":
+    let v = openVolume().get()
+    for k in ["a", "b", "c", "d", "e"]:
+      discard v.put(k, "v-" & k).get()
+    let cur = v.openCursor().get()
+    check cur.next() and cur.next() and cur.key() == "c"
+    check cur.prev() and cur.key() == "b"
+    check cur.prev() and cur.key() == "a"
+    check not cur.prev() and not cur.valid()
+    check cur.seek("d") and cur.key() == "d"
+    cur.close()
+    let bounded = v.openCursor("b", "d").get()
+    check bounded.key() == "b" and not bounded.prev()
+    bounded.close()
+    let rev = v.openCursor(reverse = true).get()
+    check rev.key() == "e" and rev.next() and rev.key() == "d"
+    check rev.prev() and rev.key() == "e" and not rev.prev()
+    rev.close()
+
+    discard v.putVal(7'u64, 42'u64).get()
+    discard v.putVal(-7'i64, 43'u64).get()
+    discard v.putEncoded("rec", M2Rec(name: "one", n: 1, tags: @["t"])).get()
+    let before = v.stat("c").get()
+    let snap = v.snapshot().get()
+    discard v.put("c", "changed").get()
+    check v.del("b").get()
+    discard v.putVal(7'u64, 99'u64).get()
+    discard v.putEncoded("rec", M2Rec(name: "two", n: 2)).get()
+    check v.existsAt(snap, "b").get() and not v.exists("b")
+    check not v.existsAt(snap, "zz").get()
+    check v.existsAt(snap, 7'u64).get() and v.existsAt(snap, -7'i64).get()
+    let sa = v.statAt(snap, "c").get()
+    check sa.version == before.version and sa.crc == before.crc and sa.size == before.size
+    check v.statAt(snap, "zz").error.kind == cowNotFound
+    check v.readStringAt(snap, "c").get() == "v-c"
+    check v.readBytesAt(snap, "b").get() == cowBytes("v-b")
+    check readValAt[uint64](v, snap, 7'u64).get() == 42'u64
+    check readValAt[uint64](v, snap, -7'i64).get() == 43'u64
+    check readValAt[uint32](v, snap, 7'u64).error.kind == cowCodec
+    check readEncodedAt[M2Rec](v, snap, "rec").get().name == "one"
+    check readEncoded[M2Rec](v, "rec").get().name == "two"
+    check v.releaseSnapshot(snap).isOk
+    check v.existsAt(snap, "b").error.kind == cowStaleHandle
+    check v.readStringAt(snap, "c").error.kind == cowStaleHandle
+
+    # putIfHandle defeats delete-and-recreate ABA, which putIfVersion cannot.
+    let h1 = v.put("cas", "one").get()
+    let h2 = v.putIfHandle("cas", h1, "two").get()
+    check v.readString("cas").get() == "two"
+    check v.putIfHandle("cas", h1, "stale").error.kind == cowVersionMismatch
+    check v.del("cas").get()
+    check v.putIfHandle("cas", h2, "x").error.kind == cowNotFound
+    discard v.put("cas", "reborn").get()
+    check v.stat("cas").get().version == 1'u64
+    check v.putIfHandle("cas", h2, "aba").error.kind == cowVersionMismatch
+    check v.putIfVersion("cas", 1'u64, "plain-cas").isOk
+    check v.putIfHandle("cas", BlockRef(), "x").error.kind == cowInvalidArg
+    let h3 = v.lookup("cas").get()
+    check v.putIfHandle("cas", h3, cowBytes("bytes")).isOk
+    discard v.put(9'u64, "u").get()
+    check v.putIfHandle(9'u64, v.lookup(9'u64).get(), "u2").isOk
+    discard v.put(-9'i64, "i").get()
+    check v.putIfHandle(-9'i64, v.lookup(-9'i64).get(), "i2").isOk
+
+    # Codec helpers on Volume, VolumeTx and WriteBatch.
+    check v.putEncoded(11'u64, M2Rec(name: "u")).isOk
+    check readEncoded[M2Rec](v, 11'u64).get().name == "u"
+    check v.putEncoded(-11'i64, M2Rec(name: "i")).isOk
+    check readEncoded[M2Rec](v, -11'i64).get().name == "i"
+    check v.putEncoded("big", M2Rec(name: repeat('x', 200)), maxBytes = 64).error.kind == cowCodec
+    check not v.exists("big")
+    discard v.putEncoded("budget", M2Rec(name: repeat('q', 100))).get()
+    check readEncoded[M2Rec](v, "budget", maxBytes = 16).error.kind == cowCodec
+    check readEncoded[M2Rec](v, "budget").get().name.len == 100
+    check readEncoded[uint64](v, "rec").error.kind == cowCodec
+    check readEncoded[M2Rec](v, "missing").error.kind == cowNotFound
+    let txr = v.transact(
+      proc(tx: VolumeTx): Result[void, CowError] {.gcsafe, raises: [].} =
+        let cur = readEncoded[M2Rec](tx, "rec")
+        if cur.isErr:
+          return err(cur.error)
+        var nx = cur.value
+        nx.n += 10
+        let pr = tx.putEncoded("rec", nx)
+        if pr.isErr:
+          return err(pr.error)
+        let again = readEncoded[M2Rec](tx, "rec")
+        if again.isErr or again.value.n != 12:
+          return err(cowErr(cowCodec, "read-your-own-writes failed"))
+        ok()
+    )
+    check txr.isOk
+    check readEncoded[M2Rec](v, "rec").get().n == 12
+
+    var wb: WriteBatch
+    check wb.len == 0 and wb.isEmpty
+    check wb.putEncoded("wb1", M2Rec(name: "batched")).isOk
+    check wb.putEncoded(5'u64, M2Rec(name: "u5")).isOk
+    check wb.putEncoded(-5'i64, M2Rec(name: "i5")).isOk
+    check wb.putEncoded("wbBig", M2Rec(name: repeat('y', 100)), maxBytes = 16).error.kind == cowCodec
+    check wb.len == 3 and not wb.isEmpty
+    v.commit(wb).get()
+    check readEncoded[M2Rec](v, "wb1").get().name == "batched"
+    check readEncoded[M2Rec](v, 5'u64).get().name == "u5"
+    wb.clear()
+    check wb.len == 0 and wb.isEmpty
+
+    check not v.isClosed() and not v.isReadOnly() and v.dir() == ""
+    v.close()
+    check v.isClosed()
+    var nilVol: Volume
+    check nilVol.isClosed() and nilVol.dir() == "" and not nilVol.isReadOnly()

@@ -78,6 +78,16 @@
           pruning.
         </li>
         <li>
+          <strong>Operations and day-1 APIs:</strong>
+          <code>readOnly = true</code> opens for <code>Volume</code>, <code>SegmentStore</code> and
+          <code>Collection[T]</code> that change no byte on disk; hot streaming <code>backupTo</code> and
+          <code>applySnapshotFromFile</code>; non-mutating <code>verify</code> scrubbers; segment tail repairs
+          that keep the locators of surviving records; <code>CollectionCursor</code>,
+          <code>CollectionIndexCursor</code> and <code>SegmentCursor</code>; atomic <code>update</code>,
+          <code>putIfAbsent</code>, <code>putIfVersion</code> and <code>putIfHandle</code>; zero-decode index
+          counts; snapshot-pinned <code>*At</code> queries; and keyset pagination.
+        </li>
+        <li>
           <strong>Composable zero-thread policies &amp; sugar (<code>cow/hooks</code>, <code>cow/sugar</code>):</strong>
           off-GC priority-ordered <code>VolumeMux</code> and <code>SegmentMux</code> with LIFO teardown and
           <code>critical = false</code> fault isolation, built-in policies (<code>manualFlush</code>,

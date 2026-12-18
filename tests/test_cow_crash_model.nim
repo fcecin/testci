@@ -1502,11 +1502,12 @@ when compileOption("threads"):
         while not gSegBarrierEntered.load(moAcquire):
           sleep(1)
 
-        # The repair drops committed bytes, so it publishes a new incarnation
-        # before it touches the file: the old locator fails cleanly (never
-        # `cowCorrupt`), and the same offset still reads the valid prefix.
+        # The repair drops committed bytes, so it publishes the next
+        # `tailTruncCount` before it touches the file. The incarnation stays,
+        # so the locator of the surviving record still reads it (never
+        # `cowCorrupt`), and so does a wildcard locator.
         let anyInc4 = SegmentLoc(segId: loc4.segId, offset: loc4.offset, len: loc4.len)
-        check s.readString(loc4).error.kind == cowStaleHandle
+        check s.readString(loc4).get() == "valid-prefix-payload"
         check s.readString(anyInc4).get() == "valid-prefix-payload"
 
         gSegBarrierRelease.store(true, moRelease)
@@ -1517,7 +1518,7 @@ when compileOption("threads"):
         check not doneOk.load(moAcquire) # ffTruncate failed cleanly
 
         # Reading after failed ffTruncate must STILL succeed (tracked size restored!).
-        check s.readString(loc4).error.kind == cowStaleHandle
+        check s.readString(loc4).get() == "valid-prefix-payload"
         check s.readString(anyInc4).get() == "valid-prefix-payload"
 
         # Retry iterRecords cleanly -> truncates torn tail & unpoisons segment 4!
@@ -1526,8 +1527,11 @@ when compileOption("threads"):
           proc(loc: SegmentLoc, data: openArray[byte]): bool {.gcsafe, raises: [].} = true
         ).get()
         check rec.count == 1 and rec.truncatedTail
+        check s.readString(loc4).get() == "valid-prefix-payload"
         check s.readString(anyInc4).get() == "valid-prefix-payload"
-        check s.append(4'u64, "post-repair", sync = true).isOk
+        let post = s.append(4'u64, "post-repair", sync = true).get()
+        check post.incarnation == loc4.incarnation
+        check post.tailTruncCount > loc4.tailTruncCount
 
     test "SegmentStore verifyExternalChanges=true read succeeds during live stalled append(sync=true) and after rollback":
       let dir = getTempDir() / ("nim_cow_seg_verext_race_" & $getCurrentProcessId())
@@ -2986,3 +2990,260 @@ suite "Milestone 1 crash-atomic installs, batched replication, OOM atomicity, an
         true,
     ).get()
     check n == 1
+
+# --- Milestone 2: read-only opens, hot backup, and streaming installs --------
+
+proc m2CopyFile(src, dst: string) =
+  writeFile(dst, readFile(src))
+
+suite "Milestone 2 syscall and crash properties: read-only opens, hot backup, streaming installs":
+  test "a read-only Volume and SegmentStore issue zero file-changing syscalls (open, read, verify, backup, close)":
+    let baseDir = getTempDir() / ("nim_cow_m2_rotrace_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    let vDir = baseDir / "vol"
+    let sDir = baseDir / "seg"
+    block:
+      let v = openVolume(vDir, deleteData = true).get()
+      discard v.put("a", "1").get()
+      discard v.save().get()
+      discard v.put("b", "2").get()
+      v.closeChecked(flushFirst = true).get()
+      let s = openSegmentStore(sDir, deleteData = true).get()
+      discard s.append(1'u64, "x", sync = true).get()
+      s.sealSegment(1'u64).get()
+      discard s.append(2'u64, "y", sync = true).get()
+      s.writeMeta("m", "v").get()
+      s.crash(corruptSegId = 2'u64, corruptTail = true).get()
+      s.close()
+    # Torn tails, leftover temp files and a pending drop: a writer would change each.
+    writeFile(vDir / "wal.cow", readFile(vDir / "wal.cow") & "torn")
+    writeFile(vDir / "wal.cow.tmp", "x")
+    writeFile(sDir / "meta_t.meta.tmp", "x")
+    writeFile(sDir / "seg_0000000000000001.drop", "")
+    gTargetDir = baseDir
+    gTrace.setLen(0)
+    setFsTraceHook(testTraceHook)
+    block:
+      let v = openVolume(vDir, readOnly = true).get()
+      check v.readString("b").get() == "2"
+      check v.verify().isOk
+      check v.backupTo(getTempDir() / ("nim_cow_m2_rotrace_bk_" & $getCurrentProcessId())).isOk
+      v.closeChecked(flushFirst = true).get()
+      let s = openSegmentStore(sDir, readOnly = true).get()
+      check s.listSegments() == @[2'u64]
+      check s.verify().isOk
+      s.closeChecked().get()
+    setFsTraceHook(nil)
+    removeFile(getTempDir() / ("nim_cow_m2_rotrace_bk_" & $getCurrentProcessId()))
+    check gTrace.len == 0
+
+  test "backupTo without unflushed writes issues zero syscalls in the volume directory":
+    let baseDir = getTempDir() / ("nim_cow_m2_bktrace_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    let vDir = baseDir / "vol"
+    let v = openVolume(vDir, deleteData = true).get()
+    defer: v.close()
+    for i in 1 .. 20:
+      discard v.put("k" & $i, "v" & $i).get()
+    discard v.flush().get()
+    gTargetDir = vDir
+    gTrace.setLen(0)
+    setFsTraceHook(testTraceHook)
+    check v.backupTo(baseDir / "image.cow").get() == 1'u64
+    setFsTraceHook(nil)
+    check gTrace.len == 0
+
+  test "applySnapshotFromFile(allowRollback) lands on the old or the new state at every crash point":
+    let baseDir = getTempDir() / ("nim_cow_m2_ffrollback_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    createDir(baseDir)
+    let srcDir = baseDir / "lead"
+    let lead = openVolume(srcDir, deleteData = true).get()
+    let side = openVolume().get()
+    defer: side.close()
+    for i in 1 .. 10:
+      discard lead.put("k", "v" & $i).get()
+      discard lead.put("n" & $i, $i).get()
+      check lead.flush(sync = true).get() == uint64(i)
+    check side.applyFrames(lead.exportFrames().get(), stopAtSeq = 8'u64).get() == 8
+    let img = baseDir / "seq8.cow"
+    check side.backupTo(img).get() == 8'u64
+    let lin = lead.stats().lineageId
+    let initial = m1DirFiles(srcDir)
+    gTargetDir = srcDir
+    gTrace.setLen(0)
+    setFsTraceHook(testTraceHook)
+    check lead.applySnapshotFromFile(img, allowRollback = true).get() == 8'u64
+    setFsTraceHook(nil)
+    check lead.readString("k").get() == "v8" and not lead.exists("n9")
+    lead.close()
+    check not fileExists(srcDir / "rollback.cow") and not fileExists(srcDir / "rollback.cow.tmp")
+
+    proc stateSeq(v: Volume): int =
+      let k = v.readString("k")
+      if k.isErr:
+        return -1
+      let s = if k.value == "v10": 10 elif k.value == "v8": 8 else: -1
+      if s < 0:
+        return -1
+      for i in 1 .. 10:
+        if v.exists("n" & $i) != (i <= s):
+          return -1
+      s
+
+    let images = synthesizeCrashImages(gTrace, initial)
+    check images.len >= 8
+    var seen8 = 0
+    var seen10 = 0
+    let crashDir = baseDir / "probe"
+    for imgFiles in images:
+      materializeDir(crashDir, imgFiles)
+      let rv = openVolume(crashDir)
+      check rv.isOk
+      if rv.isOk:
+        let v = rv.value
+        let s = stateSeq(v)
+        check s in [8, 10]
+        check v.stats().lineageId == lin
+        if s == 8: inc seen8
+        if s == 10: inc seen10
+        v.close()
+        check not fileExists(crashDir / "rollback.cow")
+    check seen8 > 0 and seen10 > 0
+
+  test "a history-changing applySnapshotFromFile lands on the old or the new history at every crash point":
+    let baseDir = getTempDir() / ("nim_cow_m2_ffhist_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    createDir(baseDir)
+    let leader = openVolume().get()
+    defer: leader.close()
+    for i in 1 .. 5:
+      discard leader.put("a" & $i, $i).get()
+      discard leader.flush().get()
+    let img = baseDir / "a.cow"
+    check leader.backupTo(img).get() == 5'u64
+    let dstDir = baseDir / "dst"
+    let dst = openVolume(dstDir, deleteData = true).get()
+    for i in 1 .. 3:
+      discard dst.put("b" & $i, $i).get()
+      discard dst.flush().get()
+    let linB = dst.stats().lineageId
+    let linA = leader.stats().lineageId
+    check linA != linB
+    let initial = m1DirFiles(dstDir)
+    gTargetDir = dstDir
+    gTrace.setLen(0)
+    setFsTraceHook(testTraceHook)
+    check dst.applySnapshotFromFile(img, sync = false).get() == 5'u64
+    setFsTraceHook(nil)
+    dst.close()
+    var seenOld = 0
+    var seenNew = 0
+    let crashDir = baseDir / "probe"
+    for imgFiles in synthesizeCrashImages(gTrace, initial):
+      materializeDir(crashDir, imgFiles)
+      let rv = openVolume(crashDir)
+      check rv.isOk
+      if rv.isOk:
+        let v = rv.value
+        let isOld = v.exists("b3") and not v.exists("a1") and v.stats().lineageId == linB
+        let isNew = v.exists("a5") and not v.exists("b1") and v.stats().lineageId == linA
+        check isOld or isNew
+        if isOld: inc seenOld
+        if isNew: inc seenNew
+        v.close()
+    check seenOld > 0 and seenNew > 0
+
+  test "applySnapshotFromFile that fails after its commit point is finished by save() or by reopen":
+    let baseDir = getTempDir() / ("nim_cow_m2_fffail_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    createDir(baseDir)
+    for finishBySave in [true, false]:
+      let dir = baseDir / ("v_" & $finishBySave)
+      let v = openVolume(dir, deleteData = true).get()
+      let side = openVolume().get()
+      for i in 1 .. 10:
+        discard v.put("k", "v" & $i).get()
+        discard v.put("n" & $i, $i).get()
+        discard v.flush().get()
+      discard side.applyFrames(v.exportFrames().get(), stopAtSeq = 8'u64).get()
+      let img = baseDir / ("seq8_" & $finishBySave & ".cow")
+      check side.backupTo(img).get() == 8'u64
+      side.close()
+      armFault(dir, ffTruncate, suffix = "wal.cow")
+      let r = v.applySnapshotFromFile(img, allowRollback = true)
+      let fired = gFailTriggered
+      resetHooks()
+      check r.isErr and fired
+      check fileExists(dir / "rollback.cow")
+      check v.readString("k").get() == "v8" and not v.exists("n9")
+      check v.stats().walPoisoned
+      if finishBySave:
+        discard v.put("after", "x").get()
+        check v.save().isOk
+        check not fileExists(dir / "rollback.cow")
+      v.close()
+      let re = openVolume(dir).get()
+      check re.readString("k").get() == "v8" and not re.exists("n9")
+      check re.exists("after") == finishBySave
+      check not fileExists(dir / "rollback.cow")
+      re.close()
+
+  test "a forward install after an unfinished committed install finishes the old one first, so reopen keeps the newer image":
+    let baseDir = getTempDir() / ("nim_cow_m2_pendingfwd_" & $getCurrentProcessId())
+    if dirExists(baseDir): removeDir(baseDir)
+    defer:
+      resetHooks()
+      if dirExists(baseDir): removeDir(baseDir)
+    createDir(baseDir)
+    for fromFile in [false, true]:
+      let dir = baseDir / ("v_" & $fromFile)
+      let v = openVolume(dir, deleteData = true).get()
+      let side = openVolume().get()
+      for i in 1 .. 10:
+        discard v.put("k", "v" & $i).get()
+        discard v.flush().get()
+      discard side.applyFrames(v.exportFrames().get(), stopAtSeq = 6'u64).get()
+      let img6 = baseDir / ("seq6_" & $fromFile & ".cow")
+      check side.backupTo(img6).get() == 6'u64
+      # Leave the rollback install of seq 6 committed but unfinished.
+      armFault(dir, ffTruncate, suffix = "wal.cow")
+      check v.applySnapshotFromFile(img6, allowRollback = true).isErr
+      resetHooks()
+      check fileExists(dir / "rollback.cow")
+      # Install a newer image of the same history (seq 9) on top.
+      discard side.put("k", "side-v9").get()
+      check side.flush().get() == 7'u64
+      discard side.put("k", "side-v9b").get()
+      discard side.flush().get()
+      discard side.put("k", "side-v9c").get()
+      check side.flush().get() == 9'u64
+      let img9 = baseDir / ("seq9_" & $fromFile & ".cow")
+      check side.backupTo(img9).get() == 9'u64
+      side.close()
+      let r =
+        if fromFile: v.applySnapshotFromFile(img9)
+        else: v.applySnapshot(cowBytes(readFile(img9)))
+      check r.get() == 9'u64
+      check not fileExists(dir / "rollback.cow")
+      check v.readString("k").get() == "side-v9c"
+      v.close()
+      let re = openVolume(dir).get()
+      check re.readString("k").get() == "side-v9c"
+      check re.stats().writtenFrameSeq == 9'u64
+      re.close()

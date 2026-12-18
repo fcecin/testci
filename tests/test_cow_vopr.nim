@@ -26,6 +26,7 @@
 import std/[algorithm, os, sets, strutils, tables, unittest]
 import ../cow
 import ../cow/private/fsops
+from ../cow/segments import SegHeaderSize
 
 # --- Deterministic PRNG (SplitMix64) -----------------------------------------
 
@@ -110,11 +111,12 @@ proc applyInodeOp(buf: var seq[byte], op: InodeOp, tearAt = -1, zeroFill = false
   case op.kind
   of ikAppend:
     if tearAt > 0 and tearAt < op.data.len:
-      # Physical sector accuracy: if tearing at offset 0 inside the 20-byte
-      # file header with zero-fill (ext4 data=writeback unwritten Sector 0),
-      # Sector 0 (all 512 bytes / whole write) is unwritten 0x00 — hardware
-      # never writes 18 random bytes of a 20-byte header and zero-fills bytes 18..N.
-      if zeroFill and buf.len == 0 and tearAt < 20:
+      # Physical sector accuracy: if tearing at offset 0 inside the
+      # `SegHeaderSize`-byte file header with zero-fill (ext4 data=writeback
+      # unwritten Sector 0), Sector 0 (all 512 bytes / whole write) is
+      # unwritten 0x00 — hardware never writes part of the header and
+      # zero-fills the rest.
+      if zeroFill and buf.len == 0 and tearAt < SegHeaderSize:
         let oldLen = buf.len
         buf.setLen(oldLen + op.data.len)
       else:
@@ -1076,8 +1078,8 @@ proc runSegmentVoprSeed(seed: uint64, numOps: int, rootDir: string) =
       else:
         if gFault.segDatWrittenThisStep and segId in segs:
           # Failed re-creation of a dropped segment that already wrote bytes and
-          # then failed/did-not-sync rollback truncate can leave an empty 20-byte
-          # header on disk (0 records) on power cut.
+          # then failed/did-not-sync rollback truncate can leave a header-only
+          # file on disk (0 records) on power cut.
           if segs[segId].droppedSynced and (gFault.lastTruncFailed or gFault.lastSyncFailed or gFault.rollbackSyncFailed):
             segs[segId].droppedSynced = false
             segs[segId].droppedPossible = true
@@ -1227,13 +1229,9 @@ proc runSegmentVoprSeed(seed: uint64, numOps: int, rootDir: string) =
             rs.close()
             failVopr("SEGMENT LOST after power cut mode=" & $cutMode & ": synced seg " & $id & " vanished!")
           for rec in so.syncedRecs:
-            var rr = rs.read(rec.loc)
-            if rr.isErr and rr.error.kind == cowStaleHandle:
-              # A torn-tail repair gives the segment a new incarnation, so old
-              # locators fail cleanly. The synced bytes must stay at the same offset.
-              var cur = rec.loc
-              cur.incarnation = 0'u64
-              rr = rs.read(cur)
+            # A torn-tail repair keeps the incarnation, so the locator of every
+            # synced record must read it directly.
+            let rr = rs.read(rec.loc)
             if rr.isErr or rr.value != rec.data:
               rs.close()
               failVopr("SYNCED RECORD LOST after power cut mode=" & $cutMode & " seg=" & $id & " off=" & $rec.loc.offset & ": " & (if rr.isErr: $rr.error else: "bytes differ"))

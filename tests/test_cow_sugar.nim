@@ -410,3 +410,146 @@ suite "nim-cow ergonomic sugar layer (cow/sugar)":
           check ord.note.get() == "ok"
       check tot == 10
       check v.stats().liveSnapshots == 0
+
+type M2SugarRec = object
+  name: string
+  n: int
+
+suite "Milestone 2 sugar: WriteBatch operators, reverse iterators, snapshot cursors, collection prefix and snapshot reads, segment records":
+  test "WriteBatch map operators and delete commit through withBatch":
+    withVolume(v):
+      v["gone"] = "x"
+      v[3'u64] = "x"
+      v[-3'i64] = "x"
+      withBatch(v, b):
+        b["k"] = "v"
+        b[42'u64] = "u"
+        b[-42'i64] = "i"
+        b["bytes"] = cowBytes("raw")
+        b[7'u64] = cowBytes("u7")
+        b[-7'i64] = cowBytes("i7")
+        b.delete("gone")
+        b.delete(3'u64)
+        b.delete(-3'i64)
+        check b.len == 9 and not b.isEmpty
+      check v["k"] == "v" and v[42'u64] == "u" and v[-42'i64] == "i"
+      check v["bytes"] == "raw" and v[7'u64] == "u7" and v[-7'i64] == "i7"
+      check "gone" notin v and 3'u64 notin v and -3'i64 notin v
+
+  test "pairs and prefix iterate in reverse, and withCursorAt / withPrefixCursorAt read a snapshot":
+    withVolume(v):
+      for k in ["a1", "a2", "b1", "b2", "c1"]:
+        v[k] = "v-" & k
+      var fwd, rev, prevRev: seq[string]
+      for k, _ in v.pairs():
+        fwd.add(k)
+      for k, _ in v.pairs(reverse = true):
+        rev.add(k)
+      check rev.len == 5 and rev == @["c1", "b2", "b1", "a2", "a1"] and fwd[0] == "a1"
+      for k, val in v.prefix("b", reverse = true):
+        prevRev.add(k & "=" & val)
+      check prevRev == @["b2=v-b2", "b1=v-b1"]
+      withSnapshot(v, snap):
+        v["a1"] = "changed"
+        v.delete("b1")
+        var atKeys: seq[string]
+        withCursorAt(v, snap, cur):
+          while cur.valid():
+            atKeys.add(cur.key())
+            discard cur.next()
+        check atKeys == @["a1", "a2", "b1", "b2", "c1"]
+        var bVals: seq[string]
+        withPrefixCursorAt(v, snap, "b", cur, reverse = true):
+          while cur.valid():
+            bVals.add(v.readString(cur.handle()).get())
+            discard cur.next()
+        check bVals == @["v-b2", "v-b1"]
+        check v[snap, "a1"] == "v-a1"
+
+  test "collection snapshot reads and the prefix iterator":
+    withVolume(v):
+      let col = openCollection[M2SugarRec](v, "recs").get()
+      for i in 0 ..< 6:
+        col["user:" & $i] = M2SugarRec(name: "u" & $i, n: i)
+      col["admin:0"] = M2SugarRec(name: "root", n: 100)
+      withSnapshot(v, snap):
+        col["user:1"] = M2SugarRec(name: "changed", n: -1)
+        check col[snap, "user:1"].name == "u1"
+        check col["user:1"].name == "changed"
+        var raised = false
+        try:
+          discard col[snap, "missing"]
+        except CowException as e:
+          raised = e.err.kind == cowNotFound
+        check raised
+      var users: seq[string]
+      for pk, rec in col.prefix("user:"):
+        users.add(pk)
+        check rec.name.len > 0
+      check users.len == 6 and users[0] == "user:0"
+      var revUsers: seq[string]
+      for pk, _ in col.prefix("user:", reverse = true):
+        revUsers.add(pk)
+      check revUsers[0] == "user:5"
+      var admins = 0
+      for pk, rec in col.prefix("admin:"):
+        inc admins
+        check rec.n == 100
+      check admins == 1
+
+  test "segment records iterator streams verified records and raises on damage":
+    let dir = getTempDir() / ("nim_cow_sugar_m2_seg_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    withSegmentStore(segs, dir):
+      var locs: seq[SegmentLoc]
+      for i in 0 ..< 5:
+        locs.add(segs.append(1'u64, "rec-" & $i).get())
+      var got: seq[string]
+      for loc, data in segs.records(1'u64):
+        check loc == locs[got.len]
+        got.add(cowString(data))
+      check got == @["rec-0", "rec-1", "rec-2", "rec-3", "rec-4"]
+      var fromTwo = 0
+      for loc, data in segs.records(1'u64, startOffset = locs[2].offset):
+        inc fromTwo
+      check fromTwo == 3
+      segs.sealSegment(1'u64).get()
+      # Damage a middle record of the sealed segment behind the store's back.
+      let p = dir / "seg_0000000000000001.dat"
+      var raw = readFile(p)
+      let pos = int(locs[2].offset) + SegRecordHeaderSize + 1
+      raw[pos] = char(uint8(raw[pos]) xor 0x55'u8)
+      writeFile(p, raw)
+      var raised = false
+      try:
+        for loc, data in segs.records(1'u64):
+          discard
+      except CowException as e:
+        raised = e.err.kind == cowBitRot
+      check raised
+      raw[pos] = char(uint8(raw[pos]) xor 0x55'u8)
+      writeFile(p, raw)
+
+  test "withVolume and withSegmentStore forward readOnly = true":
+    let dir = getTempDir() / ("nim_cow_sugar_m2_ro_" & $getCurrentProcessId())
+    if dirExists(dir): removeDir(dir)
+    defer:
+      if dirExists(dir): removeDir(dir)
+    withVolume(v, dir):
+      v["k"] = "v"
+      v.sync()
+    withVolume(v, dir, readOnly = true):
+      check v.isReadOnly() and v["k"] == "v"
+      var raised = false
+      try:
+        v["k"] = "w"
+      except CowException as e:
+        raised = e.err.kind == cowReadOnly
+      check raised
+    let sdir = dir / "segs"
+    withSegmentStore(segs, sdir):
+      discard segs.append(1'u64, "x", sync = true).get()
+    withSegmentStore(segs, sdir, readOnly = true):
+      check segs.isReadOnly() and segs.listSegments() == @[1'u64]

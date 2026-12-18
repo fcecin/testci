@@ -83,6 +83,7 @@ type
     decode: DecodeProc[T]
     indexes: seq[IndexDef[T]]
     writeLock: ptr Lock ## Owned by `VolumeState.nsLocks` (shared across handles & threads!).
+    readOnly: bool ## Opened read-only (or on a read-only `Volume`): every write returns `cowReadOnly`.
     catCacheValid: bool
     catCacheVer: uint64
     catCacheSlot: uint32
@@ -288,6 +289,13 @@ proc collectIndexKeys[T](
 
 proc idxErrResult[T](e: CowError): Result[T, CowError] {.inline, gcsafe, raises: [].} =
   cowErrResult[T](e)
+
+func colReadOnlyErr(ns: string): CowError {.inline.} =
+  cowErr(cowReadOnly, "collection `" & ns & "` is open read-only")
+
+template rejectReadOnly(col: untyped) =
+  if col.readOnly:
+    return err(colReadOnlyErr(col.namespace))
 
 proc encodeRecord[T](col: Collection[T], val: T): Result[seq[byte], CowError] {.inline.} =
   if col.useDefaultCodec:
@@ -508,15 +516,18 @@ proc shadowBuildAndSwapIndexLocked[T](
 
 proc cleanupOrphanGenerationsLocked[T](
     col: Collection[T], cat: IndexCatalog, flushNow = false, sync = false
-) =
-  ## O(K log N) best-effort removal of stale shadow-generation subtrees and stray
-  ## keys under `col.idxBasePrefix` that do not match the active generations in `cat`.
+): Result[int, CowError] =
+  ## O(K log N) removal of stale shadow-generation subtrees and stray keys
+  ## under `col.idxBasePrefix` that do not match the active generations in
+  ## `cat`. Returns the number of index entries removed. With `flushNow`, a
+  ## failed durable commit falls back to a RAM-only commit (and reports the
+  ## durable error).
   var activePrefs = newSeqOfCap[string](cat.entries.len)
   for e in cat.entries:
     activePrefs.add(indexGenPrefix(col.idxBasePrefix, e.name, e.gen))
   let cRes = col.vol.openPrefixCursor(col.idxBasePrefix)
   if cRes.isErr:
-    return
+    return err(cRes.error)
   let cur = cRes.value
   defer:
     cur.close()
@@ -553,15 +564,24 @@ proc cleanupOrphanGenerationsLocked[T](
           break
     orphanKeys.add(k)
     discard cur.next()
-  if orphanPrefixes.len > 0 or orphanKeys.len > 0:
-    var batch: WriteBatch
-    for p in sets.items(orphanPrefixes):
-      batch.delPrefix(p)
-    for k in orphanKeys:
-      batch.del(k)
-    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
-    if cr.isErr and flushNow:
+  if orphanPrefixes.len == 0 and orphanKeys.len == 0:
+    return ok(0)
+  var removed = orphanKeys.len
+  for p in sets.items(orphanPrefixes):
+    let c = col.vol.countPrefix(p)
+    if c.isOk:
+      removed += c.value
+  var batch: WriteBatch
+  for p in sets.items(orphanPrefixes):
+    batch.delPrefix(p)
+  for k in orphanKeys:
+    batch.del(k)
+  let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+  if cr.isErr:
+    if flushNow:
       discard col.vol.commit(batch, flushNow = false, sync = false)
+    return err(cr.error)
+  ok(removed)
 
 proc openCollectionInternal[T](
     vol: Volume,
@@ -572,6 +592,7 @@ proc openCollectionInternal[T](
     decode: DecodeProc[T],
     indexes: openArray[IndexDef[T]],
     autoSyncIndexes: bool,
+    readOnly: bool,
 ): Result[Collection[T], CowError] =
   if vol.isNil:
     return err(cowErr(cowInvalidArg, "volume is nil"))
@@ -615,7 +636,46 @@ proc openCollectionInternal[T](
     decode: decode,
     indexes: defs,
     writeLock: lkRes.value,
+    readOnly: readOnly or vol.isReadOnly(),
   )
+
+  if col.readOnly:
+    # Never write: no catalog creation, no migration, no orphan cleanup.
+    let rawCatRes = vol.readKeyBytes(catalogKey)
+    if rawCatRes.isErr:
+      if rawCatRes.error.kind == cowNotFound:
+        return err(
+          cowErr(
+            cowNotFound,
+            "collection `" & namespace & "` has no index catalog (open it read-write once to create it)",
+          )
+        )
+      return err(rawCatRes.error)
+    let catRes = decodeCatalogBytes(rawCatRes.value)
+    if catRes.isErr:
+      return err(catRes.error)
+    var matches = catRes.value.entries.len == defs.len
+    if matches:
+      for e in catRes.value.entries:
+        if e.name notin wantMap or wantMap.getOrDefault(e.name) != e.version:
+          matches = false
+          break
+    if not matches:
+      if autoSyncIndexes:
+        return err(
+          cowErr(
+            cowReadOnly,
+            "collection `" & namespace & "` declared indexes do not match the stored catalog; " &
+            "a read-only collection cannot migrate them",
+          )
+        )
+      return err(
+        cowErr(
+          cowSchemaMismatch,
+          "collection `" & namespace & "` declared indexes/versions do not match stored catalog",
+        )
+      )
+    return ok(col)
 
   withLock col.writeLock[]:
     let rawCatRes = vol.readKeyBytes(catalogKey)
@@ -662,7 +722,9 @@ proc openCollectionInternal[T](
         if pr.isErr:
           col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = false, sync = false)
           return err(pr.error)
-      col.cleanupOrphanGenerationsLocked(cat)
+      # This open created the catalog, so it already wrote: remove index
+      # generations that a lost catalog left behind.
+      discard col.cleanupOrphanGenerationsLocked(cat)
     else:
       let catRes = decodeCatalogBytes(rawCatRes.value)
       var cat: IndexCatalog
@@ -732,7 +794,11 @@ proc openCollectionInternal[T](
           col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = false, sync = false)
           return err(dr.error)
         cat = finalCat
-      col.cleanupOrphanGenerationsLocked(cat)
+      # A plain open of a matching catalog never writes (a standby follower
+      # must not grow its WAL). Cleanup runs on an explicit opt-in or after a
+      # migration.
+      if autoSyncIndexes or not matches:
+        discard col.cleanupOrphanGenerationsLocked(cat)
   ok(col)
 
 proc openCollection*[T](
@@ -742,6 +808,7 @@ proc openCollection*[T](
     decode: DecodeProc[T],
     indexes: openArray[IndexDef[T]] = [],
     autoSyncIndexes = false,
+    readOnly = false,
 ): Result[Collection[T], CowError] =
   ## Opens a typed secondary-indexed collection stored under `namespace` in `vol`
   ## using caller-supplied `encode` and `decode` procs.
@@ -753,6 +820,15 @@ proc openCollection*[T](
   ##   shadow generations in bounded batches first, then atomically publishes the
   ##   new catalog and drops all removed/replaced indexes in one final `WriteBatch`
   ##   (all-or-nothing, recovering safely from corrupt catalogs as well).
+  ## * An open with a matching catalog never writes. Orphan index generations
+  ##   (from an interrupted rebuild) are removed only with
+  ##   `autoSyncIndexes = true`, after a migration, by `rebuildAllIndexes`, or
+  ##   by `cleanupOrphanGenerations`.
+  ## * `readOnly = true` (implied by a read-only `vol`): the open never writes.
+  ##   A missing catalog gives `cowNotFound`. A catalog that does not match
+  ##   gives `cowSchemaMismatch` (`cowReadOnly` with `autoSyncIndexes = true`).
+  ##   Every write of the handle returns `cowReadOnly`. Use it for a standby
+  ##   follower that receives `applyFrames`.
   openCollectionInternal[T](
     vol,
     namespace,
@@ -762,6 +838,7 @@ proc openCollection*[T](
     decode = decode,
     indexes = indexes,
     autoSyncIndexes = autoSyncIndexes,
+    readOnly = readOnly,
   )
 
 proc openCollection*[T](
@@ -770,10 +847,13 @@ proc openCollection*[T](
     indexes: openArray[IndexDef[T]] = [],
     autoSyncIndexes = false,
     maxRecordBytes = DefaultMaxCodecBytes,
+    readOnly = false,
 ): Result[Collection[T], CowError] =
   ## Opens a typed secondary-indexed collection using `cow/codec`'s automatic
   ## portable binary serializer with symmetric `maxRecordBytes` encode & decode
-  ## budget enforcement (so `put` never writes a record that `get` refuses to decode).
+  ## budget enforcement (so `put` never writes a record that `get` refuses to
+  ## decode). The catalog rules and `readOnly` behave as in the `encode` /
+  ## `decode` overload.
   openCollectionInternal[T](
     vol,
     namespace,
@@ -783,7 +863,12 @@ proc openCollection*[T](
     decode = nil,
     indexes = indexes,
     autoSyncIndexes = autoSyncIndexes,
+    readOnly = readOnly,
   )
+
+func isReadOnly*[T](col: Collection[T]): bool {.inline.} =
+  ## Returns `true` if every write of `col` returns `cowReadOnly`.
+  not col.isNil and col.readOnly
 
 # --- Primary CRUD & Atomic Secondary-Index Maintenance -----------------------
 
@@ -816,24 +901,103 @@ proc count*[T](col: Collection[T]): Result[int, CowError] =
     return err(cowErr(cowInvalidArg, "collection is nil"))
   col.vol.countPrefix(col.dataPrefix)
 
+proc decodeFromHandleView[T](col: Collection[T], h: BlockRef): Result[T, CowError] =
+  ## Decodes the record at `h` directly from the pinned block (CRC32 checked),
+  ## without an intermediate `seq[byte]` copy.
+  var res = idxErrResult[T](cowErr(cowCodec, "codec: record was not decoded"))
+  let r = col.vol.readView(
+    h,
+    proc(bytes: openArray[byte]) {.gcsafe, raises: [].} =
+      res = col.decodeRecord(bytes),
+  )
+  if r.isErr:
+    return idxErrResult[T](r.error)
+  res
+
+type
+  CollectionCursor*[T] = ref object
+    ## Lock-free MVCC cursor over the primary records of a `Collection[T]`.
+    ## `key` returns the primary key without the namespace prefix, and `read`
+    ## decodes the record with the collection codec. It is a thread-local Nim
+    ## `ref`. Close it on the thread that opened it (destruction also closes it).
+    cur: VolumeCursor
+    col: Collection[T]
+
+proc close*[T](c: CollectionCursor[T]) =
+  ## Releases the cursor's snapshot pin. Idempotent.
+  if not c.isNil and not c.cur.isNil:
+    c.cur.close()
+
+proc valid*[T](c: CollectionCursor[T]): bool {.inline.} =
+  ## Returns `true` if `c` is open and positioned at a primary record.
+  not c.isNil and c.cur.valid()
+
+proc key*[T](c: CollectionCursor[T]): string =
+  ## Primary key `pk` of the current record (requires `c.valid()`).
+  if not c.valid():
+    raise newException(IndexDefect, "CollectionCursor is closed or not positioned at a valid record")
+  c.cur.key()[c.col.dataPrefix.len .. ^1]
+
+proc handle*[T](c: CollectionCursor[T]): BlockRef =
+  ## `BlockRef` of the current encoded record (requires `c.valid()`).
+  if not c.valid():
+    raise newException(IndexDefect, "CollectionCursor is closed or not positioned at a valid record")
+  c.cur.handle()
+
+proc read*[T](c: CollectionCursor[T]): Result[T, CowError] =
+  ## Decodes the current record with the collection codec (and its
+  ## `maxRecordBytes` budget) directly from the pinned block.
+  if not c.valid():
+    return idxErrResult[T](cowErr(cowInvalidArg, "collection cursor is not positioned at a record"))
+  c.col.decodeFromHandleView(c.cur.handle())
+
+proc next*[T](c: CollectionCursor[T]): bool =
+  ## Moves to the next record in the cursor direction.
+  not c.isNil and c.cur.next()
+
+proc prev*[T](c: CollectionCursor[T]): bool =
+  ## Moves one record against the cursor direction.
+  not c.isNil and c.cur.prev()
+
+proc seek*[T](c: CollectionCursor[T], pk: string): bool =
+  ## Seeks to primary key `pk`: the first `>= pk` for a forward cursor, the
+  ## last `<= pk` for a reverse cursor.
+  not c.isNil and c.cur.seek(c.col.dataPrefix & pk)
+
 proc openPrimaryCursor*[T](
     col: Collection[T], reverse = false
-): Result[VolumeCursor, CowError] =
-  ## Opens a lock-free O(1) MVCC `VolumeCursor` over all primary records in `col`.
-  ## Note: `VolumeCursor` is a thread-local Nim `ref` handle; close it on the
-  ## opening thread via `cur.close()`.
+): Result[CollectionCursor[T], CowError] =
+  ## Opens a lock-free O(1) MVCC cursor over all primary records in `col`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
-  col.vol.openPrefixCursor(col.dataPrefix, reverse = reverse)
+  let r = col.vol.openPrefixCursor(col.dataPrefix, reverse = reverse)
+  if r.isErr:
+    return err(r.error)
+  ok(CollectionCursor[T](cur: r.value, col: col))
 
 proc openPrimaryCursorAt*[T](
     col: Collection[T], snap: SnapId, reverse = false
-): Result[VolumeCursor, CowError] =
-  ## Opens a lock-free `VolumeCursor` over all primary records in `col` pinned
-  ## to existing snapshot `snap`.
+): Result[CollectionCursor[T], CowError] =
+  ## Opens a lock-free cursor over all primary records in `col` pinned to
+  ## existing snapshot `snap`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
-  col.vol.openPrefixCursorAt(snap, col.dataPrefix, reverse = reverse)
+  let r = col.vol.openPrefixCursorAt(snap, col.dataPrefix, reverse = reverse)
+  if r.isErr:
+    return err(r.error)
+  ok(CollectionCursor[T](cur: r.value, col: col))
+
+proc openPrimaryPrefixCursor*[T](
+    col: Collection[T], pkPrefix: string, reverse = false
+): Result[CollectionCursor[T], CowError] =
+  ## Opens a lock-free O(1) MVCC cursor over the primary records of `col`
+  ## whose primary key starts with `pkPrefix`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let r = col.vol.openPrefixCursor(col.dataPrefix & pkPrefix, reverse = reverse)
+  if r.isErr:
+    return err(r.error)
+  ok(CollectionCursor[T](cur: r.value, col: col))
 
 proc keys*[T](col: Collection[T]): Result[seq[string], CowError] =
   ## Lists all live primary keys in `col` in sorted binary order over an O(1) snapshot.
@@ -851,23 +1015,44 @@ proc keys*[T](col: Collection[T]): Result[seq[string], CowError] =
     discard cur.next()
   ok(outKeys)
 
-proc readPrimaryCursorEntry*[T](
-    col: Collection[T], cur: VolumeCursor
-): Result[tuple[pk: string, val: T], CowError] {.gcsafe.} =
-  ## Internal helper used by `cow/sugar.pairs` to stream and decode the current
-  ## `openPrimaryCursor()` entry lazily without materializing `scanPrimary()`.
-  if col.isNil or cur.isNil or not cur.valid():
-    return idxErrResult[tuple[pk: string, val: T]](cowErr(cowInvalidArg, "invalid collection cursor"))
-  let fullKey = cur.key()
-  if fullKey.len < col.dataPrefix.len:
-    return idxErrResult[tuple[pk: string, val: T]](
-      cowErr(cowCorrupt, "collection primary key shorter than namespace prefix")
-    )
-  let pk = fullKey[col.dataPrefix.len .. ^1]
-  let recRes = col.decodeFromHandle(cur.handle())
-  if recRes.isErr:
-    return idxErrResult[tuple[pk: string, val: T]](recRes.unsafeError)
-  ok((pk, recRes.value))
+proc eachPrimaryImpl[T](
+    col: Collection[T],
+    hasSnap: bool,
+    snap: SnapId,
+    visitor: RecordVisitProc[T],
+    startPk: Opt[string],
+    stopPk: Opt[string],
+    reverse: bool,
+): Result[int, CowError] =
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let (prefHasStop, prefStopKey) = prefixStop(col.dataPrefix)
+  let effStart = if startPk.isSome: col.dataPrefix & startPk.get() else: col.dataPrefix
+  let effStop =
+    if stopPk.isSome: Opt.some(col.dataPrefix & stopPk.get())
+    elif prefHasStop: Opt.some(prefStopKey)
+    else: Opt.none(string)
+  let cRes =
+    if hasSnap:
+      col.vol.openCursorAt(snap, startKey = Opt.some(effStart), stopKey = effStop, reverse = reverse)
+    else:
+      col.vol.openCursor(startKey = Opt.some(effStart), stopKey = effStop, reverse = reverse)
+  if cRes.isErr:
+    return err(cRes.error)
+  let cur = cRes.value
+  defer:
+    cur.close()
+  var visited = 0
+  while cur.valid():
+    let pk = cur.key()[col.dataPrefix.len .. ^1]
+    let recRes = col.decodeFromHandleView(cur.handle())
+    if recRes.isErr:
+      return err(recRes.unsafeError)
+    inc visited
+    if not visitor(pk, recRes.value):
+      break
+    discard cur.next()
+  ok(visited)
 
 proc eachPrimary*[T](
     col: Collection[T],
@@ -878,31 +1063,50 @@ proc eachPrimary*[T](
 ): Result[int, CowError] =
   ## Streams primary `(pk, val)` records in `[startPk, stopPk)` over an O(1)
   ## MVCC snapshot cursor. Return `false` from `visitor` to stop early.
-  if col.isNil:
-    return err(cowErr(cowInvalidArg, "collection is nil"))
-  let (prefHasStop, prefStopKey) = prefixStop(col.dataPrefix)
-  let effStart = if startPk.isSome: col.dataPrefix & startPk.get() else: col.dataPrefix
-  let effStop =
-    if stopPk.isSome: Opt.some(col.dataPrefix & stopPk.get())
-    elif prefHasStop: Opt.some(prefStopKey)
-    else: Opt.none(string)
-  let cRes = col.vol.openCursor(startKey = Opt.some(effStart), stopKey = effStop, reverse = reverse)
-  if cRes.isErr:
-    return err(cRes.error)
-  let cur = cRes.value
-  defer:
-    cur.close()
-  var visited = 0
-  while cur.valid():
-    let pk = cur.key()[col.dataPrefix.len .. ^1]
-    let recRes = col.decodeFromHandle(cur.handle())
-    if recRes.isErr:
-      return err(recRes.unsafeError)
-    inc visited
-    if not visitor(pk, recRes.value):
-      break
-    discard cur.next()
-  ok(visited)
+  col.eachPrimaryImpl(false, SnapId(), visitor, startPk, stopPk, reverse)
+
+proc eachPrimaryAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    visitor: RecordVisitProc[T],
+    startPk = Opt.none(string),
+    stopPk = Opt.none(string),
+    reverse = false,
+): Result[int, CowError] =
+  ## Streams primary `(pk, val)` records in `[startPk, stopPk)` as they were
+  ## inside frozen MVCC snapshot `snap`.
+  col.eachPrimaryImpl(true, snap, visitor, startPk, stopPk, reverse)
+
+proc scanPrimaryImpl[T](
+    col: Collection[T],
+    hasSnap: bool,
+    snap: SnapId,
+    startPk: Opt[string],
+    stopPk: Opt[string],
+    filter: RecordFilterProc[T],
+    limit: int,
+    reverse: bool,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  if limit < 0:
+    return err(cowErr(cowInvalidArg, "negative scan limit"))
+  var outItems: seq[tuple[pk: string, val: T]]
+  let r = col.eachPrimaryImpl(
+    hasSnap,
+    snap,
+    proc(pk: string, val: T): bool {.gcsafe, raises: [].} =
+      if filter.isNil or filter(pk, val):
+        outItems.add((pk, val))
+        if limit > 0 and outItems.len >= limit:
+          return false
+      true
+    ,
+    startPk,
+    stopPk,
+    reverse,
+  )
+  if r.isErr:
+    return err(r.error)
+  ok(outItems)
 
 proc scanPrimary*[T](
     col: Collection[T],
@@ -914,24 +1118,7 @@ proc scanPrimary*[T](
 ): Result[seq[tuple[pk: string, val: T]], CowError] =
   ## Scans primary `(pk, val)` records in `[startPk, stopPk)` with optional
   ## `filter` predicate and `limit`.
-  if limit < 0:
-    return err(cowErr(cowInvalidArg, "negative scan limit"))
-  var outItems: seq[tuple[pk: string, val: T]]
-  let r = col.eachPrimary(
-    visitor = proc(pk: string, val: T): bool {.gcsafe, raises: [].} =
-      if filter.isNil or filter(pk, val):
-        outItems.add((pk, val))
-        if limit > 0 and outItems.len >= limit:
-          return false
-      true
-    ,
-    startPk = startPk,
-    stopPk = stopPk,
-    reverse = reverse,
-  )
-  if r.isErr:
-    return err(r.error)
-  ok(outItems)
+  col.scanPrimaryImpl(false, SnapId(), startPk, stopPk, filter, limit, reverse)
 
 proc scanPrimary*[T](
     col: Collection[T],
@@ -941,13 +1128,31 @@ proc scanPrimary*[T](
     reverse = false,
 ): Result[seq[tuple[pk: string, val: T]], CowError] =
   ## Scans primary `(pk, val)` records in bounded `[startPk, stopPk)`.
-  col.scanPrimary(
-    startPk = Opt.some(startPk),
-    stopPk = Opt.some(stopPk),
-    filter = filter,
-    limit = limit,
-    reverse = reverse,
-  )
+  col.scanPrimaryImpl(false, SnapId(), Opt.some(startPk), Opt.some(stopPk), filter, limit, reverse)
+
+proc scanPrimaryAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    startPk = Opt.none(string),
+    stopPk = Opt.none(string),
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    reverse = false,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  ## Scans primary `(pk, val)` records in `[startPk, stopPk)` as they were
+  ## inside frozen MVCC snapshot `snap`.
+  col.scanPrimaryImpl(true, snap, startPk, stopPk, filter, limit, reverse)
+
+proc scanPrimaryAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    startPk, stopPk: string,
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    reverse = false,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  ## Scans primary `(pk, val)` records in bounded `[startPk, stopPk)` inside `snap`.
+  col.scanPrimaryImpl(true, snap, Opt.some(startPk), Opt.some(stopPk), filter, limit, reverse)
 
 proc put*[T](
     col: Collection[T],
@@ -962,6 +1167,7 @@ proc put*[T](
   ## on the same `(Volume, namespace)`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
   let encRes = col.encodeRecord(val)
   if encRes.isErr:
     return err(encRes.error)
@@ -1017,6 +1223,7 @@ proc putBatch*[T](
   ## nothing is committed to RAM.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
   if items.len == 0:
     withLock col.writeLock[]:
       let prefRes = col.resolveActivePrefixesLocked()
@@ -1084,6 +1291,7 @@ proc del*[T](
   ## Atomically deletes `pk` and all its secondary index entries in one `WriteBatch`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
   let pKey = col.primaryKey(pk)
   withLock col.writeLock[]:
     let prefRes = col.resolveActivePrefixesLocked()
@@ -1131,6 +1339,7 @@ proc delBatch*[T](
   ## removed (duplicate or missing PKs are handled cleanly without double-counting).
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
   var seen = sets.initHashSet[string]()
   var uniquePks = newSeqOfCap[string](pks.len)
   for pk in pks:
@@ -1186,6 +1395,7 @@ proc forceDelete*[T](
   ## the stored primary record is undecodable (e.g. after an incompatible schema change).
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
   let pKey = col.primaryKey(pk)
   withLock col.writeLock[]:
     let hadPrimary = col.vol.exists(pKey)
@@ -1228,6 +1438,7 @@ proc dropIndex*[T](
   ## entries were removed.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
   if idxName.len == 0:
     return err(cowErr(cowInvalidArg, "index name must not be empty"))
   if col.findIndex(idxName) >= 0:
@@ -1276,6 +1487,7 @@ proc rebuildIndex*[T](
   ## fails after publication, the new index remains active.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
     return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
@@ -1298,6 +1510,7 @@ proc rebuildAllIndexes*[T](
   ## swapping the catalog and removing all old generations in ONE final `WriteBatch`.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
   if flushNow and not col.vol.tracksWal():
     return err(cowErr(cowInvalidArg, "WAL tracking is disabled on this RAM volume"))
   var total = 0
@@ -1335,36 +1548,36 @@ proc rebuildAllIndexes*[T](
     if sr.isErr:
       col.deletePrefixesBestEffortLocked(createdShadowPrefs, flushNow = flushNow, sync = sync)
       return err(sr.error)
-    col.cleanupOrphanGenerationsLocked(nextCat, flushNow = flushNow, sync = sync)
+    discard col.cleanupOrphanGenerationsLocked(nextCat, flushNow = flushNow, sync = sync)
   ok(total)
 
 # --- Snapshot-Consistent Secondary Index Queries -----------------------------
 
-proc eachByIndex*[T](
+template withQuerySnapshot(col: untyped, snapName: untyped, body: untyped) =
+  ## Takes an O(1) snapshot for one query and releases it on every exit path.
+  let snapRes = col.vol.snapshot()
+  if snapRes.isErr:
+    return err(snapRes.error)
+  let snapName = snapRes.value
+  defer:
+    discard col.vol.releaseSnapshot(snapName)
+  body
+
+proc eachByIndexImpl[T](
     col: Collection[T],
+    snap: SnapId,
     idxName: string,
     visitor: RecordVisitProc[T],
-    startVal = Opt.none(string),
-    stopVal = Opt.none(string),
-    reverse = false,
-    dedup = false,
+    startVal: Opt[string],
+    stopVal: Opt[string],
+    reverse: bool,
+    dedup: bool,
 ): Result[int, CowError] =
-  ## Streams records matching index `idxName` in `[startVal, stopVal)` over an
-  ## O(1) consistent MVCC snapshot cursor. Omitted bounds are open-ended.
-  ## Return `false` from `visitor` to stop early.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
     return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
-
-  let snapRes = col.vol.snapshot()
-  if snapRes.isErr:
-    return err(snapRes.error)
-  let snap = snapRes.value
-  defer:
-    discard col.vol.releaseSnapshot(snap)
-
   let prefRes = col.resolveIndexPrefixAt(snap, idxPos)
   if prefRes.isErr:
     return err(prefRes.error)
@@ -1411,6 +1624,37 @@ proc eachByIndex*[T](
 proc eachByIndex*[T](
     col: Collection[T],
     idxName: string,
+    visitor: RecordVisitProc[T],
+    startVal = Opt.none(string),
+    stopVal = Opt.none(string),
+    reverse = false,
+    dedup = false,
+): Result[int, CowError] =
+  ## Streams records matching index `idxName` in `[startVal, stopVal)` over an
+  ## O(1) consistent MVCC snapshot cursor. Omitted bounds are open-ended.
+  ## Return `false` from `visitor` to stop early.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  withQuerySnapshot(col, snap):
+    return col.eachByIndexImpl(snap, idxName, visitor, startVal, stopVal, reverse, dedup)
+
+proc eachByIndexAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    idxName: string,
+    visitor: RecordVisitProc[T],
+    startVal = Opt.none(string),
+    stopVal = Opt.none(string),
+    reverse = false,
+    dedup = false,
+): Result[int, CowError] =
+  ## Streams records matching index `idxName` in `[startVal, stopVal)` inside
+  ## frozen MVCC snapshot `snap`.
+  col.eachByIndexImpl(snap, idxName, visitor, startVal, stopVal, reverse, dedup)
+
+proc eachByIndex*[T](
+    col: Collection[T],
+    idxName: string,
     startVal, stopVal: string,
     visitor: RecordVisitProc[T],
     reverse = false,
@@ -1426,6 +1670,39 @@ proc eachByIndex*[T](
     dedup = dedup,
   )
 
+proc queryRangeImpl[T](
+    col: Collection[T],
+    snap: SnapId,
+    idxName: string,
+    startVal: Opt[string],
+    stopVal: Opt[string],
+    filter: RecordFilterProc[T],
+    limit: int,
+    reverse: bool,
+    dedup: bool,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  if limit < 0:
+    return err(cowErr(cowInvalidArg, "negative query limit"))
+  var outItems: seq[tuple[pk: string, val: T]]
+  let r = col.eachByIndexImpl(
+    snap,
+    idxName,
+    proc(pk: string, val: T): bool {.gcsafe, raises: [].} =
+      if filter.isNil or filter(pk, val):
+        outItems.add((pk, val))
+        if limit > 0 and outItems.len >= limit:
+          return false
+      true
+    ,
+    startVal,
+    stopVal,
+    reverse,
+    dedup,
+  )
+  if r.isErr:
+    return err(r.error)
+  ok(outItems)
+
 proc queryRange*[T](
     col: Collection[T],
     idxName: string,
@@ -1438,26 +1715,10 @@ proc queryRange*[T](
 ): Result[seq[tuple[pk: string, val: T]], CowError] =
   ## Queries index `idxName` over `[startVal, stopVal)` with optional streaming
   ## Nim `filter` predicate and early `limit` stop.
-  if limit < 0:
-    return err(cowErr(cowInvalidArg, "negative query limit"))
-  var outItems: seq[tuple[pk: string, val: T]]
-  let r = col.eachByIndex(
-    idxName = idxName,
-    visitor = proc(pk: string, val: T): bool {.gcsafe, raises: [].} =
-      if filter.isNil or filter(pk, val):
-        outItems.add((pk, val))
-        if limit > 0 and outItems.len >= limit:
-          return false
-      true
-    ,
-    startVal = startVal,
-    stopVal = stopVal,
-    reverse = reverse,
-    dedup = dedup,
-  )
-  if r.isErr:
-    return err(r.error)
-  ok(outItems)
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  withQuerySnapshot(col, snap):
+    return col.queryRangeImpl(snap, idxName, startVal, stopVal, filter, limit, reverse, dedup)
 
 proc queryRange*[T](
     col: Collection[T],
@@ -1479,15 +1740,84 @@ proc queryRange*[T](
     dedup = dedup,
   )
 
-proc queryExact*[T](
+proc queryRangeAt*[T](
     col: Collection[T],
+    snap: SnapId,
     idxName: string,
-    val: string,
+    lo, hi: string,
     filter: RecordFilterProc[T] = nil,
     limit = 0,
     reverse = false,
+    dedup = false,
 ): Result[seq[tuple[pk: string, val: T]], CowError] =
-  ## Queries all records where index `idxName == val`, sorted by `pk`.
+  ## Queries index `idxName` over bounded `[lo, hi)` inside frozen MVCC
+  ## snapshot `snap`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  col.queryRangeImpl(snap, idxName, Opt.some(lo), Opt.some(hi), filter, limit, reverse, dedup)
+
+func prefixValueBounds(valPrefix: string): tuple[startVal, stopVal: Opt[string]] =
+  ## `[startVal, stopVal)` bounds of the index values that start with `valPrefix`.
+  let (hasStop, stopVal) = prefixStop(valPrefix)
+  result.startVal = if valPrefix.len > 0: Opt.some(valPrefix) else: Opt.none(string)
+  result.stopVal = if hasStop: Opt.some(stopVal) else: Opt.none(string)
+
+proc queryPrefix*[T](
+    col: Collection[T],
+    idxName: string,
+    valPrefix: string,
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    reverse = false,
+    dedup = false,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  ## Queries index `idxName` for all indexed values starting with binary `valPrefix`
+  ## (ideal for leading-column prefix scans on `KeyEncoder` composite tuples!).
+  let b = prefixValueBounds(valPrefix)
+  col.queryRange(
+    idxName = idxName,
+    startVal = b.startVal,
+    stopVal = b.stopVal,
+    filter = filter,
+    limit = limit,
+    reverse = reverse,
+    dedup = dedup,
+  )
+
+proc queryPrefixAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    idxName: string,
+    valPrefix: string,
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    reverse = false,
+    dedup = false,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  ## Queries index `idxName` for all values starting with `valPrefix` inside
+  ## frozen MVCC snapshot `snap`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let b = prefixValueBounds(valPrefix)
+  col.queryRangeImpl(snap, idxName, b.startVal, b.stopVal, filter, limit, reverse, dedup)
+
+proc seekPastAfterPk(cur: VolumeCursor, exactPrefix, afterPk: string) =
+  ## Keyset pagination: positions `cur` strictly past `afterPk` in its
+  ## direction (`O(log N)`).
+  let target = exactPrefix & afterPk
+  if cur.seek(target) and cur.key() == target:
+    discard cur.next()
+
+proc queryExactImpl[T](
+    col: Collection[T],
+    snap: SnapId,
+    idxName: string,
+    val: string,
+    filter: RecordFilterProc[T],
+    limit: int,
+    reverse: bool,
+    afterPk: string,
+): Result[seq[tuple[pk: string, val: T]], CowError] =
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   if limit < 0:
@@ -1495,14 +1825,6 @@ proc queryExact*[T](
   let idxPos = col.findIndex(idxName)
   if idxPos < 0:
     return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
-
-  let snapRes = col.vol.snapshot()
-  if snapRes.isErr:
-    return err(snapRes.error)
-  let snap = snapRes.value
-  defer:
-    discard col.vol.releaseSnapshot(snap)
-
   let prefRes = col.resolveIndexPrefixAt(snap, idxPos)
   if prefRes.isErr:
     return err(prefRes.error)
@@ -1514,6 +1836,8 @@ proc queryExact*[T](
   let cur = cRes.value
   defer:
     cur.close()
+  if afterPk.len > 0:
+    cur.seekPastAfterPk(exactPrefix, afterPk)
 
   var outItems: seq[tuple[pk: string, val: T]]
   while cur.valid():
@@ -1528,38 +1852,46 @@ proc queryExact*[T](
     discard cur.next()
   ok(outItems)
 
-proc queryPrefix*[T](
+proc queryExact*[T](
     col: Collection[T],
     idxName: string,
-    valPrefix: string,
+    val: string,
     filter: RecordFilterProc[T] = nil,
     limit = 0,
     reverse = false,
-    dedup = false,
+    afterPk = "",
 ): Result[seq[tuple[pk: string, val: T]], CowError] =
-  ## Queries index `idxName` for all indexed values starting with binary `valPrefix`
-  ## (ideal for leading-column prefix scans on `KeyEncoder` composite tuples!).
-  let (hasStop, stopVal) = prefixStop(valPrefix)
-  col.queryRange(
-    idxName = idxName,
-    startVal = if valPrefix.len > 0: Opt.some(valPrefix) else: Opt.none(string),
-    stopVal = if hasStop: Opt.some(stopVal) else: Opt.none(string),
-    filter = filter,
-    limit = limit,
-    reverse = reverse,
-    dedup = dedup,
-  )
+  ## Queries all records where index `idxName == val`, sorted by `pk`.
+  ## `afterPk` (keyset pagination) starts strictly after that primary key in
+  ## the query direction, with one `O(log N)` seek.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  withQuerySnapshot(col, snap):
+    return col.queryExactImpl(snap, idxName, val, filter, limit, reverse, afterPk)
+
+proc queryExactAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    idxName: string,
+    val: string,
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    reverse = false,
+    afterPk = "",
+): Result[seq[tuple[pk: string, val: T]], CowError] =
+  ## Queries all records where index `idxName == val` inside frozen MVCC
+  ## snapshot `snap`, with the same `afterPk` pagination as `queryExact`.
+  col.queryExactImpl(snap, idxName, val, filter, limit, reverse, afterPk)
 
 # --- ZigZag / Leapfrog Multi-Index Cursor Intersection -----------------------
 
-proc eachIntersect*[T](
+proc eachIntersectImpl[T](
     col: Collection[T],
+    snap: SnapId,
     terms: openArray[IndexTerm],
     visitor: RecordVisitProc[T],
+    afterPk: string,
 ): Result[IntersectStats, CowError] =
-  ## Intersects `terms` (`index_1 == val_1 AND index_2 == val_2 AND ...`) under
-  ## one O(1) MVCC snapshot using ZigZag / leapfrog `seek(prefix & maxPk)` cursor
-  ## advancement. Return `false` from `visitor` to stop early.
   if col.isNil:
     return err(cowErr(cowInvalidArg, "collection is nil"))
   if terms.len == 0:
@@ -1571,13 +1903,6 @@ proc eachIntersect*[T](
     if pos < 0:
       return err(cowErr(cowNotFound, "unknown index: `" & t.index & "`"))
     idxPositions.add(pos)
-
-  let snapRes = col.vol.snapshot()
-  if snapRes.isErr:
-    return err(snapRes.error)
-  let snap = snapRes.value
-  defer:
-    discard col.vol.releaseSnapshot(snap)
 
   var prefixes = newSeqOfCap[string](terms.len)
   for i, t in terms:
@@ -1596,6 +1921,9 @@ proc eachIntersect*[T](
     if cRes.isErr:
       return err(cRes.error)
     cursors.add(cRes.value)
+  if afterPk.len > 0:
+    for i in 0 ..< cursors.len:
+      cursors[i].seekPastAfterPk(prefixes[i], afterPk)
 
   var stats = IntersectStats()
   while true:
@@ -1632,18 +1960,44 @@ proc eachIntersect*[T](
           if not cursors[i].seek(prefixes[i] & maxPk):
             return ok(stats)
 
-proc intersect*[T](
+proc eachIntersect*[T](
     col: Collection[T],
     terms: openArray[IndexTerm],
-    filter: RecordFilterProc[T] = nil,
-    limit = 0,
+    visitor: RecordVisitProc[T],
+    afterPk = "",
+): Result[IntersectStats, CowError] =
+  ## Intersects `terms` (`index_1 == val_1 AND index_2 == val_2 AND ...`) under
+  ## one O(1) MVCC snapshot using ZigZag / leapfrog `seek(prefix & maxPk)` cursor
+  ## advancement. Return `false` from `visitor` to stop early. `afterPk`
+  ## starts strictly after that primary key (keyset pagination).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  withQuerySnapshot(col, snap):
+    return col.eachIntersectImpl(snap, terms, visitor, afterPk)
+
+proc eachIntersectAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    terms: openArray[IndexTerm],
+    visitor: RecordVisitProc[T],
+    afterPk = "",
+): Result[IntersectStats, CowError] =
+  ## `eachIntersect` inside frozen MVCC snapshot `snap`.
+  col.eachIntersectImpl(snap, terms, visitor, afterPk)
+
+proc intersectImpl[T](
+    col: Collection[T],
+    snap: SnapId,
+    terms: openArray[IndexTerm],
+    filter: RecordFilterProc[T],
+    limit: int,
+    afterPk: string,
 ): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], CowError] =
-  ## Intersects `terms` via ZigZag leapfrog cursor seeking, returning matching
-  ## `(pk, val)` pairs and `IntersectStats` (seeks, steps, matches, returned).
   if limit < 0:
     return err(cowErr(cowInvalidArg, "negative intersect limit"))
   var outItems: seq[tuple[pk: string, val: T]]
-  let stRes = col.eachIntersect(
+  let stRes = col.eachIntersectImpl(
+    snap,
     terms,
     proc(pk: string, val: T): bool {.gcsafe, raises: [].} =
       if filter.isNil or filter(pk, val):
@@ -1652,12 +2006,41 @@ proc intersect*[T](
           return false
       true
     ,
+    afterPk,
   )
   if stRes.isErr:
     return err(stRes.error)
   var st = stRes.value
   st.returned = outItems.len
   ok((outItems, st))
+
+proc intersect*[T](
+    col: Collection[T],
+    terms: openArray[IndexTerm],
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    afterPk = "",
+): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], CowError] =
+  ## Intersects `terms` via ZigZag leapfrog cursor seeking, returning matching
+  ## `(pk, val)` pairs and `IntersectStats` (seeks, steps, matches, returned).
+  ## `afterPk` starts strictly after that primary key (keyset pagination).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  withQuerySnapshot(col, snap):
+    return col.intersectImpl(snap, terms, filter, limit, afterPk)
+
+proc intersectAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    terms: openArray[IndexTerm],
+    filter: RecordFilterProc[T] = nil,
+    limit = 0,
+    afterPk = "",
+): Result[tuple[items: seq[tuple[pk: string, val: T]], stats: IntersectStats], CowError] =
+  ## `intersect` inside frozen MVCC snapshot `snap`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  col.intersectImpl(snap, terms, filter, limit, afterPk)
 
 proc verifyCollection*[T](col: Collection[T]): Result[int, CowError] =
   ## Snapshot-isolated MVCC integrity check over a consistent snapshot of `col`.
@@ -1748,3 +2131,534 @@ proc verifyCollection*[T](col: Collection[T]): Result[int, CowError] =
       )
     )
   ok(primaryCount)
+
+# --- Point reads, conditional writes and atomic read-modify-write ------------
+
+proc stat*[T](col: Collection[T], pk: string): Result[EntryMeta, CowError] =
+  ## Returns the `EntryMeta` (handle, version, size, CRC32) of primary key `pk`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  col.vol.stat(col.primaryKey(pk))
+
+proc existsAt*[T](col: Collection[T], snap: SnapId, pk: string): Result[bool, CowError] =
+  ## Returns whether `pk` existed inside frozen MVCC snapshot `snap` (a stale
+  ## `snap` returns `cowStaleHandle`, never `ok(false)`).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  col.vol.existsAt(snap, col.primaryKey(pk))
+
+proc countAt*[T](col: Collection[T], snap: SnapId): Result[int, CowError] =
+  ## Counts the primary records inside frozen MVCC snapshot `snap`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  col.vol.countPrefixAt(snap, col.dataPrefix)
+
+proc keysAt*[T](col: Collection[T], snap: SnapId): Result[seq[string], CowError] =
+  ## Lists the primary keys inside frozen MVCC snapshot `snap`, sorted.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let cRes = col.vol.openPrefixCursorAt(snap, col.dataPrefix)
+  if cRes.isErr:
+    return err(cRes.error)
+  let cur = cRes.value
+  defer:
+    cur.close()
+  var outKeys: seq[string]
+  while cur.valid():
+    outKeys.add(cur.key()[col.dataPrefix.len .. ^1])
+    discard cur.next()
+  ok(outKeys)
+
+proc diffIndexBatch[T](
+    col: Collection[T], prefs: openArray[string], pk: string, hasOld: bool, oldVal, newVal: T,
+    batch: var WriteBatch,
+) =
+  ## Adds the index deletes and puts that turn the entries of `oldVal` (if
+  ## `hasOld`) into the entries of `newVal`.
+  let newIdxKeys = col.collectIndexKeys(prefs, pk, newVal)
+  var oldIdxKeys = initHashSet[string]()
+  if hasOld:
+    oldIdxKeys = col.collectIndexKeys(prefs, pk, oldVal)
+  for k in sets.items(oldIdxKeys):
+    if not sets.contains(newIdxKeys, k):
+      batch.del(k)
+  for k in sets.items(newIdxKeys):
+    if not sets.contains(oldIdxKeys, k):
+      batch.put(k, newSeq[byte]())
+
+proc update*[T](
+    col: Collection[T],
+    pk: string,
+    modifier: proc(v: var T) {.gcsafe, raises: [].},
+    flushNow = false,
+    sync = true,
+): Result[T, CowError] =
+  ## Atomic read-modify-write of one record: under the namespace write lock it
+  ## reads and decodes `pk`, runs `modifier` on the value, encodes the result,
+  ## and commits the record and the index diff in one `WriteBatch`. Returns
+  ## the new value, or `cowNotFound` if `pk` is missing. Writers through any
+  ## `Collection` handle of the namespace cannot interleave. `modifier` runs
+  ## under that lock and must not write to the same `(Volume, namespace)`.
+  if col.isNil:
+    return idxErrResult[T](cowErr(cowInvalidArg, "collection is nil"))
+  if col.readOnly:
+    return idxErrResult[T](colReadOnlyErr(col.namespace))
+  let pKey = col.primaryKey(pk)
+  withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return idxErrResult[T](prefRes.error)
+    let existing = col.vol.readKeyBytes(pKey)
+    if existing.isErr:
+      return idxErrResult[T](existing.error)
+    let oldRec = col.decodeRecord(existing.value)
+    if oldRec.isErr:
+      return oldRec
+    var newVal = oldRec.value
+    modifier(newVal)
+    let encRes = col.encodeRecord(newVal)
+    if encRes.isErr:
+      return idxErrResult[T](encRes.error)
+    var batch: WriteBatch
+    batch.put(pKey, encRes.value)
+    col.diffIndexBatch(prefRes.value, pk, true, oldRec.value, newVal, batch)
+    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    if cr.isErr:
+      return idxErrResult[T](cr.error)
+    return ok(newVal)
+
+proc putIfAbsent*[T](
+    col: Collection[T],
+    pk: string,
+    val: T,
+    flushNow = false,
+    sync = true,
+): Result[bool, CowError] =
+  ## Under the namespace write lock, inserts `pk -> val` with its index
+  ## entries and returns `ok(true)`, or leaves an existing record untouched
+  ## and returns `ok(false)`.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
+  let encRes = col.encodeRecord(val)
+  if encRes.isErr:
+    return err(encRes.error)
+  let pKey = col.primaryKey(pk)
+  withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
+    if col.vol.exists(pKey):
+      if flushNow:
+        var empty: WriteBatch
+        let cr = col.vol.commit(empty, flushNow = true, sync = sync)
+        if cr.isErr:
+          return err(cr.error)
+      return ok(false)
+    var batch: WriteBatch
+    batch.put(pKey, encRes.value)
+    col.diffIndexBatch(prefRes.value, pk, false, val, val, batch)
+    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    if cr.isErr:
+      return err(cr.error)
+    return ok(true)
+
+proc putIfVersion*[T](
+    col: Collection[T],
+    pk: string,
+    expectedVersion: uint64,
+    val: T,
+    flushNow = false,
+    sync = true,
+): Result[void, CowError] =
+  ## Under the namespace write lock, writes `pk -> val` (with the index diff)
+  ## only if the primary entry version (`stat(pk).version`) equals
+  ## `expectedVersion`. Returns `cowVersionMismatch` on a mismatch and
+  ## `cowNotFound` if `pk` is missing (use `putIfAbsent` to create).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
+  let encRes = col.encodeRecord(val)
+  if encRes.isErr:
+    return err(encRes.error)
+  let pKey = col.primaryKey(pk)
+  withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
+    let st = col.vol.stat(pKey)
+    if st.isErr:
+      return err(st.error)
+    if st.value.version != expectedVersion:
+      return err(
+        cowErr(
+          cowVersionMismatch,
+          "version conflict on `" & pk & "`: expected " & $expectedVersion & ", actual " & $st.value.version,
+        )
+      )
+    let existing = col.vol.readKeyBytes(pKey)
+    if existing.isErr:
+      return err(existing.error)
+    let oldRec = col.decodeRecord(existing.value)
+    if oldRec.isErr:
+      let e = oldRec.unsafeError
+      return err(cowErr(e.kind, "failed to decode previous record for index diff: " & $e))
+    var batch: WriteBatch
+    batch.put(pKey, encRes.value)
+    col.diffIndexBatch(prefRes.value, pk, true, oldRec.value, val, batch)
+    return col.vol.commit(batch, flushNow = flushNow, sync = sync)
+
+# --- Bulk wipe, namespace drop and orphan cleanup -----------------------------
+
+proc clear*[T](col: Collection[T], flushNow = false, sync = true): Result[int, CowError] =
+  ## Deletes every primary record and every index entry of `col` (all index
+  ## generations, including orphans) in one atomic `WriteBatch` under the
+  ## namespace write lock. The catalog stays, so the collection stays open
+  ## and usable. Returns the number of primary records deleted.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
+  withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
+    let cnt = col.vol.countPrefix(col.dataPrefix)
+    if cnt.isErr:
+      return err(cnt.error)
+    var batch: WriteBatch
+    batch.delPrefix(col.dataPrefix)
+    batch.delPrefix(col.idxBasePrefix)
+    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    if cr.isErr:
+      return err(cr.error)
+    return ok(cnt.value)
+
+proc dropCollection*[T](col: Collection[T], flushNow = false, sync = true): Result[void, CowError] =
+  ## Deletes the whole namespace of `col` (records, index entries and the
+  ## catalog) in one atomic `WriteBatch` under the namespace write lock.
+  ## Afterwards every write through a handle of the namespace returns
+  ## `cowSchemaMismatch` until `openCollection` creates the catalog again.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
+  withLock col.writeLock[]:
+    var batch: WriteBatch
+    batch.delPrefix(encodeString(col.namespace))
+    let cr = col.vol.commit(batch, flushNow = flushNow, sync = sync)
+    col.catCacheValid = false
+    col.catCachePrefs.setLen(0)
+    if cr.isErr:
+      return err(cr.error)
+    return ok()
+
+proc cleanupOrphanGenerations*[T](
+    col: Collection[T], flushNow = false, sync = true
+): Result[int, CowError] =
+  ## Removes index generations and stray index keys that the live catalog
+  ## does not name (for example from a rebuild that a crash interrupted), and
+  ## returns the number of index entries removed. A plain `openCollection`
+  ## never does this. Call it explicitly (or open with `autoSyncIndexes = true`).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  rejectReadOnly(col)
+  withLock col.writeLock[]:
+    let prefRes = col.resolveActivePrefixesLocked()
+    if prefRes.isErr:
+      return err(prefRes.error)
+    let catRes = col.readLiveCatalog()
+    if catRes.isErr:
+      return err(catRes.error)
+    return col.cleanupOrphanGenerationsLocked(catRes.value, flushNow = flushNow, sync = sync)
+
+# --- Zero-decode secondary index counts ---------------------------------------
+
+proc countIndexRangeImpl[T](
+    col: Collection[T], snap: SnapId, idxName: string, startVal, stopVal: Opt[string]
+): Result[int, CowError] =
+  ## Counts index entries in `[startVal, stopVal)` without reading or
+  ## decoding any record.
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let idxPos = col.findIndex(idxName)
+  if idxPos < 0:
+    return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
+  let prefRes = col.resolveIndexPrefixAt(snap, idxPos)
+  if prefRes.isErr:
+    return err(prefRes.error)
+  let pref = prefRes.value
+  let (prefHasStop, prefStopKey) = prefixStop(pref)
+  let effStart = if startVal.isSome: pref & encodeString(startVal.get()) else: pref
+  let effStop =
+    if stopVal.isSome: Opt.some(pref & encodeString(stopVal.get()))
+    elif prefHasStop: Opt.some(prefStopKey)
+    else: Opt.none(string)
+  col.vol.countRangeAt(snap, Opt.some(effStart), effStop)
+
+proc countExactAt*[T](
+    col: Collection[T], snap: SnapId, idxName, value: string
+): Result[int, CowError] =
+  ## Counts the records whose index `idxName` holds `value` inside frozen MVCC
+  ## snapshot `snap` (zero record reads, zero decoding).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let idxPos = col.findIndex(idxName)
+  if idxPos < 0:
+    return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
+  let prefRes = col.resolveIndexPrefixAt(snap, idxPos)
+  if prefRes.isErr:
+    return err(prefRes.error)
+  col.vol.countPrefixAt(snap, prefRes.value & encodeString(value))
+
+proc countExact*[T](col: Collection[T], idxName, value: string): Result[int, CowError] =
+  ## Counts the records whose index `idxName` holds `value` (zero record
+  ## reads, zero decoding).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  withQuerySnapshot(col, snap):
+    return col.countExactAt(snap, idxName, value)
+
+proc countPrefixAt*[T](
+    col: Collection[T], snap: SnapId, idxName, prefix: string
+): Result[int, CowError] =
+  ## Counts the index entries of `idxName` whose value starts with `prefix`
+  ## inside `snap`. A record with several matching values counts once per value.
+  let b = prefixValueBounds(prefix)
+  col.countIndexRangeImpl(snap, idxName, b.startVal, b.stopVal)
+
+proc countPrefix*[T](col: Collection[T], idxName, prefix: string): Result[int, CowError] =
+  ## Counts the index entries of `idxName` whose value starts with `prefix`
+  ## (zero record reads, zero decoding).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  withQuerySnapshot(col, snap):
+    return col.countPrefixAt(snap, idxName, prefix)
+
+proc countRangeAt*[T](
+    col: Collection[T], snap: SnapId, idxName, lo, hi: string
+): Result[int, CowError] =
+  ## Counts the index entries of `idxName` with a value in `[lo, hi)` inside
+  ## `snap`. A record with several values in the range counts once per value.
+  col.countIndexRangeImpl(snap, idxName, Opt.some(lo), Opt.some(hi))
+
+proc countRange*[T](col: Collection[T], idxName, lo, hi: string): Result[int, CowError] =
+  ## Counts the index entries of `idxName` with a value in `[lo, hi)` (zero
+  ## record reads, zero decoding).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  withQuerySnapshot(col, snap):
+    return col.countRangeAt(snap, idxName, lo, hi)
+
+# --- Secondary-index cursor ---------------------------------------------------
+
+type
+  OwnedSnapshot = object
+    ## Releases a snapshot that a cursor took for itself when it is destroyed.
+    vol: Volume
+    snap: SnapId
+    active: bool
+
+  CollectionIndexCursorObj[T] = object
+    col: Collection[T]
+    cur: VolumeCursor
+    snap: SnapId
+    owned: OwnedSnapshot
+    pref: string
+    value: string
+    pk: string
+    closed: bool
+    hasErr: bool
+    errKind: CowErrorKind
+    errMsg: string
+
+  CollectionIndexCursor*[T] = ref CollectionIndexCursorObj[T]
+    ## Lock-free MVCC cursor over the `(indexValue, pk)` entries of one
+    ## secondary index, in value order then `pk` order. `read` decodes the
+    ## primary record from the same snapshot. It is a thread-local Nim `ref`.
+    ## Close it on the thread that opened it. Destruction also closes it and
+    ## releases the snapshot that `openIndexCursor` took.
+
+proc `=copy`(dest: var OwnedSnapshot, src: OwnedSnapshot) {.error.}
+proc `=dup`(src: OwnedSnapshot): OwnedSnapshot {.error.}
+
+proc `=destroy`(o: OwnedSnapshot) =
+  if o.active and not o.snap.isNil and not o.vol.isNil:
+    discard o.vol.releaseSnapshot(o.snap)
+  `=destroy`(o.vol)
+
+proc release(o: var OwnedSnapshot) =
+  if o.active:
+    o.active = false
+    if not o.snap.isNil and not o.vol.isNil:
+      discard o.vol.releaseSnapshot(o.snap)
+
+proc close*[T](c: CollectionIndexCursor[T]) =
+  ## Closes the cursor and releases the snapshot that `openIndexCursor` took.
+  ## Idempotent.
+  if c.isNil or c.closed:
+    return
+  c.closed = true
+  c.cur.close()
+  c.owned.release()
+  c.snap = SnapId()
+
+proc loadIndexEntry[T](c: CollectionIndexCursor[T]): bool =
+  ## Parses the current index key into `value` and `pk`.
+  if c.closed or not c.cur.valid():
+    return false
+  var dec = newKeyDecoder(c.cur.key(), offset = c.pref.len)
+  let vr = dec.readString()
+  if vr.isErr:
+    c.hasErr = true
+    c.errKind = cowCorrupt
+    c.errMsg = "corrupt index key: " & $vr.error
+    c.cur.close()
+    return false
+  c.value = vr.value
+  c.pk = dec.readRemaining()
+  true
+
+proc valid*[T](c: CollectionIndexCursor[T]): bool {.inline.} =
+  ## Returns `true` if `c` is open and positioned at an index entry.
+  not c.isNil and not c.closed and not c.hasErr and c.cur.valid()
+
+proc indexValue*[T](c: CollectionIndexCursor[T]): string =
+  ## Indexed value of the current entry (requires `c.valid()`).
+  if not c.valid():
+    raise newException(IndexDefect, "CollectionIndexCursor is closed or not positioned at a valid entry")
+  c.value
+
+proc pk*[T](c: CollectionIndexCursor[T]): string =
+  ## Primary key of the current entry (requires `c.valid()`).
+  if not c.valid():
+    raise newException(IndexDefect, "CollectionIndexCursor is closed or not positioned at a valid entry")
+  c.pk
+
+proc status*[T](c: CollectionIndexCursor[T]): Result[void, CowError] =
+  ## Returns `ok()` while the cursor has no error. Otherwise it returns the
+  ## error that stopped the cursor.
+  if c.isNil:
+    return err(cowErr(cowInvalidArg, "index cursor is nil"))
+  if c.hasErr:
+    return err(cowErr(c.errKind, c.errMsg))
+  ok()
+
+proc read*[T](c: CollectionIndexCursor[T]): Result[T, CowError] =
+  ## Reads and decodes the primary record of the current entry from the
+  ## cursor snapshot. A missing record (index drift) returns `cowCorrupt`.
+  if not c.valid():
+    return idxErrResult[T](cowErr(cowInvalidArg, "index cursor is not positioned at an entry"))
+  let r = c.col.getAt(c.snap, c.pk)
+  if r.isErr:
+    return idxErrResult[T](mapRecordReadErr(c.pk, r.unsafeError))
+  r
+
+proc next*[T](c: CollectionIndexCursor[T]): bool =
+  ## Moves to the next entry in the cursor direction.
+  if c.isNil or c.closed or c.hasErr:
+    return false
+  discard c.cur.next()
+  c.loadIndexEntry()
+
+proc prev*[T](c: CollectionIndexCursor[T]): bool =
+  ## Moves one entry against the cursor direction.
+  if c.isNil or c.closed or c.hasErr:
+    return false
+  discard c.cur.prev()
+  c.loadIndexEntry()
+
+proc seek*[T](c: CollectionIndexCursor[T], value: string, pk = ""): bool =
+  ## Seeks to entry `(value, pk)`: the first entry `>=` it for a forward
+  ## cursor, the last entry `<=` it for a reverse cursor, within the bounds.
+  if c.isNil or c.closed or c.hasErr:
+    return false
+  discard c.cur.seek(c.pref & encodeString(value) & pk)
+  c.loadIndexEntry()
+
+proc openIndexCursorImpl[T](
+    col: Collection[T],
+    snap: SnapId,
+    ownsSnap: bool,
+    idxName: string,
+    lo, hi: string,
+    reverse: bool,
+    afterValue, afterPk: string,
+): Result[CollectionIndexCursor[T], CowError] =
+  let idxPos = col.findIndex(idxName)
+  if idxPos < 0:
+    return err(cowErr(cowNotFound, "unknown index: `" & idxName & "`"))
+  let prefRes = col.resolveIndexPrefixAt(snap, idxPos)
+  if prefRes.isErr:
+    return err(prefRes.error)
+  let pref = prefRes.value
+  let (prefHasStop, prefStopKey) = prefixStop(pref)
+  let effStart = if lo.len > 0: pref & encodeString(lo) else: pref
+  let effStop =
+    if hi.len > 0: Opt.some(pref & encodeString(hi))
+    elif prefHasStop: Opt.some(prefStopKey)
+    else: Opt.none(string)
+  let cRes = col.vol.openCursorAt(snap, Opt.some(effStart), effStop, reverse = reverse)
+  if cRes.isErr:
+    return err(cRes.error)
+  let c = CollectionIndexCursor[T](
+    col: col,
+    cur: cRes.value,
+    snap: snap,
+    owned: OwnedSnapshot(vol: col.vol, snap: snap, active: ownsSnap),
+    pref: pref,
+  )
+  if afterValue.len > 0 or afterPk.len > 0:
+    let target = pref & encodeString(afterValue) & afterPk
+    if c.cur.seek(target) and c.cur.key() == target:
+      discard c.cur.next()
+  discard c.loadIndexEntry()
+  if c.hasErr:
+    let e = cowErr(c.errKind, c.errMsg)
+    c.owned.active = false # The caller still owns the snapshot on an error.
+    c.close()
+    return err(e)
+  ok(c)
+
+proc openIndexCursor*[T](
+    col: Collection[T],
+    idxName: string,
+    lo = "",
+    hi = "",
+    reverse = false,
+    afterValue = "",
+    afterPk = "",
+): Result[CollectionIndexCursor[T], CowError] =
+  ## Opens a cursor over index `idxName` on a new O(1) snapshot (which
+  ## `close` releases). The values lie in `[lo, hi)`. An empty `lo` or `hi`
+  ## leaves that side open. With `afterValue` or `afterPk` set, the cursor
+  ## starts strictly after entry `(afterValue, afterPk)` in its direction
+  ## (keyset pagination: pass the last `indexValue` and `pk` of a page).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  let snapRes = col.vol.snapshot()
+  if snapRes.isErr:
+    return err(snapRes.error)
+  # If an error occurs before the cursor exists, this guard releases the
+  # snapshot. After the cursor exists, its `OwnedSnapshot` releases it.
+  var guard = OwnedSnapshot(vol: col.vol, snap: snapRes.value, active: true)
+  let r = col.openIndexCursorImpl(
+    snapRes.value, true, idxName, lo, hi, reverse, afterValue, afterPk
+  )
+  if r.isOk:
+    guard.active = false
+  r
+
+proc openIndexCursorAt*[T](
+    col: Collection[T],
+    snap: SnapId,
+    idxName: string,
+    lo = "",
+    hi = "",
+    reverse = false,
+    afterValue = "",
+    afterPk = "",
+): Result[CollectionIndexCursor[T], CowError] =
+  ## `openIndexCursor` on existing snapshot `snap` (which the caller keeps
+  ## and releases).
+  if col.isNil:
+    return err(cowErr(cowInvalidArg, "collection is nil"))
+  col.openIndexCursorImpl(snap, false, idxName, lo, hi, reverse, afterValue, afterPk)

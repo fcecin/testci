@@ -27,6 +27,7 @@ elif defined(windows):
 when defined(posix):
   var
     cLockEx {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint
+    cLockSh {.importc: "LOCK_SH", header: "<sys/file.h>".}: cint
     cLockNb {.importc: "LOCK_NB", header: "<sys/file.h>".}: cint
     cLockUn {.importc: "LOCK_UN", header: "<sys/file.h>".}: cint
 
@@ -841,6 +842,68 @@ proc acquireDirLock*(dir: string): Result[DirLock, CowError] =
         )
       return err(
         cowErr(winErrToKind(e, isLockOp = true), "cannot acquire lock on `" & lockPath & "` (winerr=" & $e & ")")
+      )
+    ok(DirLock(active: true, handle: h))
+  else:
+    ok(DirLock(active: false))
+
+proc acquireDirLockShared*(dir: string): Result[DirLock, CowError] =
+  ## Takes a shared non-blocking OS lock on an existing `<dir>/.lock` for a
+  ## read-only store. It never creates the file and opens it read-only, so it
+  ## works on a read-only mount. A missing `.lock` gives an inactive lock. A
+  ## writer that holds the exclusive lock gives `cowAlreadyLocked`, and readers
+  ## can share the lock.
+  if dir.len == 0:
+    return ok(DirLock(active: false))
+  let lockPath = dir / ".lock"
+  when defined(posix):
+    var fd: cint = -1
+    while true:
+      fd = posix.open(lockPath.cstring, O_RDONLY or cOCloexec)
+      if fd >= 0:
+        break
+      let e = errno
+      if e == EINTR:
+        continue
+      if e == ENOENT:
+        return ok(DirLock(active: false))
+      return err(
+        cowErr(errnoToKind(e), "cannot open lock file `" & lockPath & "` (errno=" & $e & ")")
+      )
+    while true:
+      let rc = cFlock(fd, cLockSh or cLockNb)
+      if rc == 0:
+        return ok(DirLock(active: true, fd: fd))
+      let e = errno
+      if e == EINTR:
+        continue
+      discard posix.close(fd)
+      if e == EWOULDBLOCK or e == EAGAIN:
+        return err(
+          cowErr(cowAlreadyLocked, "directory is locked by a writer: `" & dir & "`")
+        )
+      return err(cowErr(errnoToKind(e), "flock failed on `" & lockPath & "` (errno=" & $e & ")"))
+  elif defined(windows):
+    let wPath = newWideCString(lockPath)
+    let h = winCreateFileW(
+      wPath,
+      GenericRead,
+      FileShareRead, # Other readers can share; a writer (share mode 0) cannot.
+      nil,
+      OpenExisting,
+      FileAttributeNormal,
+      nil,
+    )
+    if h == InvalidHandleValue:
+      let e = winGetLastError()
+      if e == ErrFileNotFound or e == ErrPathNotFound:
+        return ok(DirLock(active: false))
+      if e == ErrSharingViolation or e == ErrLockViolation:
+        return err(
+          cowErr(cowAlreadyLocked, "directory is locked by a writer: `" & dir & "`")
+        )
+      return err(
+        cowErr(winErrToKind(e, isLockOp = true), "cannot open lock file `" & lockPath & "` (winerr=" & $e & ")")
       )
     ok(DirLock(active: true, handle: h))
   else:

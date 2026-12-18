@@ -172,7 +172,8 @@ proc runSegmentChild(dir, readyPath, ackPath: string, seed: uint64) =
       let c = crc32(payload)
       appendLineFlush(
         ackPath,
-        "REC " & $loc.segId & " " & $loc.incarnation & " " & $loc.offset & " " & $loc.len & " " & $c & " END",
+        "REC " & $loc.segId & " " & $loc.incarnation & " " & $loc.offset & " " & $loc.len & " " &
+          $loc.payloadCrc & " " & $loc.tailTruncCount & " " & $c & " END",
       )
 
     # 2. Rotating segments >= 10: append + sealIndex + saveZoneMaps + dropSegment churn.
@@ -213,7 +214,8 @@ proc parseSegAcks(ackPath: string): seq[AckRec] =
     return
   for line in readFile(ackPath).splitLines():
     let parts = line.splitWhitespace()
-    if parts.len == 7 and parts[0] == "REC" and parts[6] == "END":
+    # A locator is a POD value: a process that keeps it must keep every field.
+    if parts.len == 9 and parts[0] == "REC" and parts[8] == "END":
       try:
         result.add(
           AckRec(
@@ -222,8 +224,10 @@ proc parseSegAcks(ackPath: string): seq[AckRec] =
               incarnation: parseBiggestUInt(parts[2]),
               offset: uint32(parseBiggestUInt(parts[3])),
               len: uint32(parseBiggestUInt(parts[4])),
+              payloadCrc: uint32(parseBiggestUInt(parts[5])),
+              tailTruncCount: uint32(parseBiggestUInt(parts[6])),
             ),
-            crc: uint32(parseBiggestUInt(parts[5])),
+            crc: uint32(parseBiggestUInt(parts[7])),
           )
         )
       except ValueError:

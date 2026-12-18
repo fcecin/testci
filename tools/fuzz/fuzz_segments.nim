@@ -25,13 +25,15 @@ proc writeRawBytes(path: string, data: openArray[byte]) =
     copyMem(addr s[0], unsafeAddr data[0], data.len)
   writeFile(path, s)
 
-proc buildValidDat(raw: openArray[byte]): seq[byte] =
-  result = newSeq[byte](20)
+proc buildValidDat(raw: openArray[byte], tailTruncCount = 0'u32): seq[byte] =
+  ## `CSEG` header: [magic][version 1][incarnation][tailTruncCount][CRC of 0..19].
+  result = newSeq[byte](24)
   result[0] = byte('C'); result[1] = byte('S'); result[2] = byte('E'); result[3] = byte('G')
   putU32LE(result, 4, 1'u32)
   putU64LE(result, 8, 777'u64)
-  let hCrc = crc32(result.toOpenArray(0, 15))
-  putU32LE(result, 16, hCrc)
+  putU32LE(result, 16, tailTruncCount)
+  let hCrc = crc32(result.toOpenArray(0, 19))
+  putU32LE(result, 20, hCrc)
   var pos = 0
   while pos < raw.len:
     let tag = raw[pos]
@@ -107,7 +109,7 @@ proc runOne(raw: openArray[byte]) =
     if (flags and 4'u8) != 0'u8:
       writeFile(dropPath, "")
   of 1'u8:
-    let dat = buildValidDat(body)
+    let dat = buildValidDat(body, tailTruncCount = uint32(flags and 3'u8))
     writeRawBytes(datPath, dat)
     if (flags and 1'u8) != 0'u8:
       writeRawBytes(idxPath, buildIdx(body, dat.len))
@@ -128,6 +130,41 @@ proc runOne(raw: openArray[byte]) =
       let pos = int(uint16(body[0]) or (uint16(body[1]) shl 8)) mod dat.len
       dat[pos] = dat[pos] xor (if body[2] == 0'u8: 1'u8 else: body[2])
     writeRawBytes(datPath, dat)
+
+  # A read-only open and a scrub must never change a byte on disk.
+  block readOnlyPass:
+    var before: seq[(string, string)]
+    for kind, p in walkDir(fuzzDir):
+      if kind == pcFile:
+        before.add((extractFilename(p), readFile(p)))
+    let roRes = openSegmentStore(fuzzDir, readOnly = true)
+    if roRes.isOk:
+      let ro = roRes.value
+      discard ro.verify()
+      for segId in ro.listSegments():
+        let cRes = ro.openSegmentCursor(segId)
+        if cRes.isOk:
+          let c = cRes.value
+          var steps = 0
+          while c.valid() and steps < 32:
+            discard ro.read(c.loc())
+            discard c.next()
+            inc steps
+          c.close()
+      discard ro.listMeta()
+      discard ro.stats()
+      ro.close()
+    var after: seq[(string, string)]
+    for kind, p in walkDir(fuzzDir):
+      if kind == pcFile:
+        after.add((extractFilename(p), readFile(p)))
+    if before.len != after.len:
+      stderr.writeLine("read-only open changed the directory listing")
+      cAbort()
+    for item in before:
+      if item notin after:
+        stderr.writeLine("read-only open changed file " & item[0])
+        cAbort()
 
   let sRes = openSegmentStore(fuzzDir)
   if sRes.isOk:

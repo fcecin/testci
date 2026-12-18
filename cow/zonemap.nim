@@ -227,11 +227,11 @@ proc observeLoc*(zm: var SegmentZoneMap, loc: SegmentLoc) {.inline.} =
   inc zm.recordCount
   let next = if zm.segByteLen == 0: uint64(SegHeaderSize) else: zm.segByteLen
   if loc.segId != zm.segId or loc.incarnation == 0 or uint64(loc.offset) != next or
-      zm.segFingerprint != mixSegmentFingerprint(loc.incarnation, zm.segByteLen):
+      zm.segFingerprint != mixSegmentFingerprint(loc.incarnation, zm.segByteLen, loc.tailTruncCount):
     zm.stale = true
     return
   zm.segByteLen = next + uint64(SegRecordHeaderSize) + uint64(loc.len)
-  zm.segFingerprint = mixSegmentFingerprint(loc.incarnation, zm.segByteLen)
+  zm.segFingerprint = mixSegmentFingerprint(loc.incarnation, zm.segByteLen, loc.tailTruncCount)
 
 proc stamp*(zm: var SegmentZoneMap, s: SegmentStore) {.inline.} =
   ## Records the current `.dat` byte size AND content fingerprint of `zm.segId`
@@ -282,6 +282,18 @@ func addFieldIn*(q: var ZoneQuery, field: string, values: openArray[string]) =
   ## Adds an `AND field IN values` Bloom probe to `q`.
   q.clauses.add(ZoneFieldClause(field: field, values: @values))
 
+func addFieldEq*(q: var ZoneQuery, field: string, value: openArray[byte]) =
+  ## Adds an `AND field == value` Bloom probe for a binary `value` (the same
+  ## bytes that `observeField(zm, field, value)` added).
+  q.clauses.add(ZoneFieldClause(field: field, values: @[cowString(value)]))
+
+func addFieldIn*(q: var ZoneQuery, field: string, values: openArray[seq[byte]]) =
+  ## Adds an `AND field IN values` Bloom probe for binary `values`.
+  var vs = newSeqOfCap[string](values.len)
+  for v in values:
+    vs.add(cowString(v))
+  q.clauses.add(ZoneFieldClause(field: field, values: vs))
+
 func overlapsIntRange*(
     zm: SegmentZoneMap,
     minInt: int64,
@@ -331,6 +343,14 @@ func overlapsKeyRange*(
 func mightHaveField*(zm: SegmentZoneMap, field, value: string): bool =
   ## Returns `false` if `field`'s Bloom filter proves `value` is absent, or `true`
   ## if it may exist (or if `field` has no Bloom filter registered).
+  for fb in zm.blooms:
+    if fb.field == field:
+      return fb.filter.mightContain(value)
+  true # Conservative when field has no bloom registered.
+
+func mightHaveField*(zm: SegmentZoneMap, field: string, value: openArray[byte]): bool =
+  ## Binary overload of `mightHaveField`: `false` only if `field`'s Bloom filter
+  ## proves `value` is absent.
   for fb in zm.blooms:
     if fb.field == field:
       return fb.filter.mightContain(value)

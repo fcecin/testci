@@ -57,9 +57,10 @@
         Open a cold archive directory with <code>withSegmentStore(segs, "shelves", ...)</code>, which acquires an
         exclusive <code>.lock</code> file just like <code>withVolume</code>. Calling
         <code>segs.append(segId, payload).get()</code> appends a CRC32-framed record to segment
-        <code>segId</code> and returns a 24-byte <code>SegmentLoc</code> bookmark holding the segment ID, exact
-        byte offset, payload length, and segment incarnation; indexing with <code>segs[loc]</code> reads that
-        record back straight off disk via <code>pread</code>. Call <code>segs.syncSegment(segId).get()</code> to
+        <code>segId</code> and returns a 32-byte <code>SegmentLoc</code> bookmark. It holds the segment ID, the
+        exact byte offset, the payload length, the segment incarnation, the record CRC, and the tail repair
+        count of the segment. Indexing with <code>segs[loc]</code> reads that record back straight off disk
+        via <code>pread</code>. A bookmark stays valid after a crash repair while its record survives. Call <code>segs.syncSegment(segId).get()</code> to
         <code>fsync</code> an active segment explicitly.
       </p>
 
@@ -240,7 +241,7 @@ read from 2024: Oct 14: Apples 42</code></pre>
       <p>
         When message bodies or historical logs grow to tens of gigabytes, you do not have to keep the payloads in
         RAM. Store each heavy payload on disk in a <code>SegmentStore</code> (<code>cold</code>) and store only
-        its metadata plus its 24-byte <code>SegmentLoc</code> pointer inside a RAM-backed <code>Volume</code>
+        its metadata plus its 32-byte <code>SegmentLoc</code> pointer inside a RAM-backed <code>Volume</code>
         (<code>hot</code>).
       </p>
 

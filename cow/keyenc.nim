@@ -712,3 +712,44 @@ func readDescBytes*(d: var KeyDecoder): Result[seq[byte], CowError] =
   if sr.isErr:
     return err(sr.error)
   ok(cowBytes(sr.value))
+
+# --- One-shot whole-key decoders ---------------------------------------------
+
+template defineWholeKeyDecoder(name, reader: untyped, T: typedesc, label: string) =
+  func name*(key: string): Result[T, CowError] =
+    ## Decodes a key that holds exactly one value encoded by the matching
+    ## `encode*` proc. Returns `cowCodec` on truncation, a bad encoding, or
+    ## trailing bytes.
+    var d = newKeyDecoder(key)
+    let r = d.reader()
+    if r.isErr:
+      return err(r.error)
+    if not d.atEnd():
+      return err(cowErr(cowCodec, "trailing bytes after " & label & " in key"))
+    ok(r.value)
+
+defineWholeKeyDecoder(decodeBool, readBool, bool, "bool")
+defineWholeKeyDecoder(decodeU8, readU8, uint8, "u8")
+defineWholeKeyDecoder(decodeDescU8, readDescU8, uint8, "u8")
+defineWholeKeyDecoder(decodeU16, readU16, uint16, "u16")
+defineWholeKeyDecoder(decodeDescU16, readDescU16, uint16, "u16")
+defineWholeKeyDecoder(decodeU32, readU32, uint32, "u32")
+defineWholeKeyDecoder(decodeDescU32, readDescU32, uint32, "u32")
+defineWholeKeyDecoder(decodeU64, readU64, uint64, "u64")
+defineWholeKeyDecoder(decodeDescU64, readDescU64, uint64, "u64")
+defineWholeKeyDecoder(decodeI8, readI8, int8, "i8")
+defineWholeKeyDecoder(decodeDescI8, readDescI8, int8, "i8")
+defineWholeKeyDecoder(decodeI16, readI16, int16, "i16")
+defineWholeKeyDecoder(decodeDescI16, readDescI16, int16, "i16")
+defineWholeKeyDecoder(decodeI32, readI32, int32, "i32")
+defineWholeKeyDecoder(decodeDescI32, readDescI32, int32, "i32")
+defineWholeKeyDecoder(decodeI64, readI64, int64, "i64")
+defineWholeKeyDecoder(decodeDescI64, readDescI64, int64, "i64")
+defineWholeKeyDecoder(decodeF32, readF32, float32, "f32")
+defineWholeKeyDecoder(decodeDescF32, readDescF32, float32, "f32")
+defineWholeKeyDecoder(decodeF64, readF64, float64, "f64")
+defineWholeKeyDecoder(decodeDescF64, readDescF64, float64, "f64")
+defineWholeKeyDecoder(decodeString, readString, string, "string")
+defineWholeKeyDecoder(decodeDescString, readDescString, string, "string")
+defineWholeKeyDecoder(decodeBytes, readBytes, seq[byte], "bytes")
+defineWholeKeyDecoder(decodeDescBytes, readDescBytes, seq[byte], "bytes")

@@ -170,3 +170,53 @@ else:
   suite "nim-cow query multi-threaded MVCC cursor & ZigZag concurrency":
     test "skipped when compiled with --threads:off":
       check true
+
+when compileOption("threads"):
+  type
+    Counter = object
+      n: int64
+      parity: string
+
+    UpdArgs = object
+      volId: uint32
+      rounds: int
+      failures: ptr Atomic[int]
+
+  proc counterIndexes(): seq[IndexDef[Counter]] =
+    @[indexDef[Counter]("by_parity", proc(c: Counter): seq[string] {.gcsafe, raises: [].} = @[c.parity])]
+
+  proc updateWorker(args: UpdArgs) {.thread.} =
+    let v = volumeById(args.volId).get()
+    # One Collection handle per thread on the shared Volume.
+    let col = openCollection[Counter](v, "ctr", indexes = counterIndexes()).get()
+    for _ in 0 ..< args.rounds:
+      let r = col.update(
+        "c",
+        proc(c: var Counter) {.gcsafe, raises: [].} =
+          inc c.n
+          c.parity = if c.n mod 2 == 0: "even" else: "odd",
+      )
+      if r.isErr:
+        discard args.failures[].fetchAdd(1, moRelaxed)
+      let a = col.putIfAbsent("first-" & $(getThreadId() mod 2), Counter(n: 1, parity: "odd"))
+      if a.isErr:
+        discard args.failures[].fetchAdd(1, moRelaxed)
+
+  suite "nim-cow Collection.update multi-threaded read-modify-write":
+    test "8 threads x 200 update() calls on one record lose no increment and keep the index exact":
+      let v = openVolume().get()
+      defer: v.close()
+      let col = openCollection[Counter](v, "ctr", indexes = counterIndexes()).get()
+      col.put("c", Counter(n: 0, parity: "even")).get()
+      var failures: Atomic[int]
+      failures.store(0, moRelaxed)
+      var threads: array[8, Thread[UpdArgs]]
+      for t in 0 ..< threads.len:
+        createThread(threads[t], updateWorker, UpdArgs(volId: v.id, rounds: 200, failures: addr failures))
+      joinThreads(threads)
+      check failures.load(moAcquire) == 0
+      let final = col.get("c").get()
+      check final.n == 1600'i64 and final.parity == "even"
+      check col.stat("c").get().version == 1601'u64
+      check col.countExact("by_parity", "even").get() == 1
+      check col.verifyCollection().get() >= 2

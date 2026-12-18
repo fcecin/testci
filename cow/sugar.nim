@@ -205,6 +205,57 @@ macro withPrefixCursor*(
       finally:
         `closeSym`(`cur`)
 
+macro withCursorAt*(
+    vol: typed, snap: typed, cur: untyped, args: varargs[untyped]
+): untyped =
+  ## Opens an MVCC `VolumeCursor` over existing snapshot `snap` bound to `cur`,
+  ## runs the trailing block, and guarantees `cur.close()` in `finally`.
+  ## Optional arguments before the block (e.g., `reverse = true`) are
+  ## forwarded to `openCursorAt`.
+  if args.len < 1:
+    error("expected a body block", cur)
+  let body = args[^1]
+  let vRef = genSym(nskLet, "vRef")
+  let openCurSym = bindSym("openCursorAt")
+  let closeSym = bindSym("close")
+  let unwrapSym = bindSym("unwrapOrRaise")
+  var callNode = newCall(openCurSym, vRef, snap)
+  for i in 0 ..< args.len - 1:
+    callNode.add(args[i])
+  quote do:
+    if true:
+      let `vRef` = `vol`
+      let `cur` = `unwrapSym`(`callNode`)
+      try:
+        `body`
+      finally:
+        `closeSym`(`cur`)
+
+macro withPrefixCursorAt*(
+    vol: typed, snap: typed, prefix: string, cur: untyped, args: varargs[untyped]
+): untyped =
+  ## Opens a prefix-bounded MVCC `VolumeCursor` over existing snapshot `snap`
+  ## bound to `cur`, and guarantees `cur.close()` in `finally`. Optional
+  ## arguments before the block are forwarded to `openPrefixCursorAt`.
+  if args.len < 1:
+    error("expected a body block", cur)
+  let body = args[^1]
+  let vRef = genSym(nskLet, "vRef")
+  let openCurSym = bindSym("openPrefixCursorAt")
+  let closeSym = bindSym("close")
+  let unwrapSym = bindSym("unwrapOrRaise")
+  var callNode = newCall(openCurSym, vRef, snap, prefix)
+  for i in 0 ..< args.len - 1:
+    callNode.add(args[i])
+  quote do:
+    if true:
+      let `vRef` = `vol`
+      let `cur` = `unwrapSym`(`callNode`)
+      try:
+        `body`
+      finally:
+        `closeSym`(`cur`)
+
 macro withBatch*(vol: typed, batch: untyped, args: varargs[untyped]): untyped =
   ## Creates a `WriteBatch` bound to `batch`, runs the trailing block, and
   ## commits the batch atomically when the block finishes normally. If the block
@@ -475,10 +526,11 @@ proc compact*(v: Volume) {.gcsafe, raises: [CowException].} =
 
 # --- MVCC snapshot iterators (lock-free cursor traversal; pins values briefly) ---
 
-iterator pairs*(v: Volume): tuple[key, val: string] {.raises: [CowException].} =
-  ## Iterates over all `(key, value)` string pairs in sorted byte order over a
-  ## pinned MVCC snapshot. Automatically closes the cursor even on `break`.
-  let curRes = v.openCursor()
+iterator pairs*(v: Volume, reverse = false): tuple[key, val: string] {.raises: [CowException].} =
+  ## Iterates over all `(key, value)` string pairs in sorted byte order
+  ## (descending with `reverse = true`) over a pinned MVCC snapshot.
+  ## Automatically closes the cursor even on `break`.
+  let curRes = v.openCursor(reverse = reverse)
   if curRes.isErr:
     raiseCow(curRes.error)
   let cur = curRes.value
@@ -493,12 +545,12 @@ iterator pairs*(v: Volume): tuple[key, val: string] {.raises: [CowException].} =
     cur.close()
 
 iterator prefix*(
-    v: Volume, pfx: string
+    v: Volume, pfx: string, reverse = false
 ): tuple[key, val: string] {.raises: [CowException].} =
   ## Iterates over all `(key, value)` string pairs starting with `pfx` in sorted
-  ## byte order over a pinned MVCC snapshot. Automatically closes the cursor even
-  ## on `break`.
-  let curRes = v.openPrefixCursor(pfx)
+  ## byte order (descending with `reverse = true`) over a pinned MVCC
+  ## snapshot. Automatically closes the cursor even on `break`.
+  let curRes = v.openPrefixCursor(pfx, reverse = reverse)
   if curRes.isErr:
     raiseCow(curRes.error)
   let cur = curRes.value
@@ -511,6 +563,44 @@ iterator prefix*(
       discard cur.next()
   finally:
     cur.close()
+
+# --- WriteBatch map-like operators -------------------------------------------
+
+proc `[]=`*(b: var WriteBatch, key: string, val: string) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Put` of string `val` under `key` in `b`.
+  b.put(key, val)
+
+proc `[]=`*(b: var WriteBatch, key: uint64, val: string) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Put` of string `val` under big-endian `uint64` `key` in `b`.
+  b.put(key, val)
+
+proc `[]=`*(b: var WriteBatch, key: int64, val: string) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Put` of string `val` under signed `int64` `key` in `b`.
+  b.put(key, val)
+
+proc `[]=`*(b: var WriteBatch, key: string, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Put` of raw bytes `val` under `key` in `b`.
+  b.put(key, val)
+
+proc `[]=`*(b: var WriteBatch, key: uint64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Put` of raw bytes `val` under big-endian `uint64` `key` in `b`.
+  b.put(key, val)
+
+proc `[]=`*(b: var WriteBatch, key: int64, val: openArray[byte]) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Put` of raw bytes `val` under signed `int64` `key` in `b`.
+  b.put(key, val)
+
+proc delete*(b: var WriteBatch, key: string) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Del` of `key` in `b`.
+  b.del(key)
+
+proc delete*(b: var WriteBatch, key: uint64) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Del` of big-endian `uint64` `key` in `b`.
+  b.del(key)
+
+proc delete*(b: var WriteBatch, key: int64) {.inline, gcsafe, raises: [].} =
+  ## Stages a `Del` of signed `int64` `key` in `b`.
+  b.del(key)
 
 # --- VolumeTx map-like operators ---------------------------------------------
 
@@ -619,6 +709,14 @@ proc `[]`*[T](col: Collection[T], pk: string): T {.gcsafe, raises: [CowException
     raiseCow(r.error)
   r.value
 
+proc `[]`*[T](col: Collection[T], snap: SnapId, pk: string): T {.gcsafe, raises: [CowException].} =
+  ## Reads and decodes typed record `pk` as it was inside frozen MVCC snapshot
+  ## `snap`, raising `CowException` if absent or corrupted.
+  let r = col.getAt(snap, pk)
+  if r.isErr:
+    raiseCow(r.error)
+  r.value
+
 proc getOrDefault*[T](
     col: Collection[T], pk: string, default: T
 ): T {.gcsafe, raises: [CowException].} =
@@ -652,8 +750,22 @@ iterator pairs*[T](col: Collection[T]): tuple[key: string, val: T] {.raises: [Co
   defer:
     cur.close()
   while cur.valid():
-    let entry = unwrapOrRaise(col.readPrimaryCursorEntry(cur))
-    yield (entry.pk, entry.val)
+    let val = unwrapOrRaise(cur.read())
+    yield (cur.key(), val)
+    discard cur.next()
+
+iterator prefix*[T](
+    col: Collection[T], pfx: string, reverse = false
+): tuple[key: string, val: T] {.raises: [CowException].} =
+  ## Streams the `(pk, record)` pairs of `col` whose primary key starts with
+  ## `pfx`, in primary-key order (descending with `reverse = true`), over an
+  ## O(1) MVCC snapshot cursor (releases the cursor cleanly on `break`).
+  let cur = unwrapOrRaise(col.openPrimaryPrefixCursor(pfx, reverse = reverse))
+  defer:
+    cur.close()
+  while cur.valid():
+    let val = unwrapOrRaise(cur.read())
+    yield (cur.key(), val)
     discard cur.next()
 
 # --- SegmentStore convenience operators --------------------------------------
@@ -667,3 +779,18 @@ proc `[]`*(
   if r.isErr:
     raiseCow(r.error)
   r.value
+
+iterator records*(
+    s: SegmentStore, segId: uint64, startOffset = 0'u32
+): tuple[loc: SegmentLoc, data: seq[byte]] {.raises: [CowException].} =
+  ## Streams the CRC32-verified records of segment `segId` through a
+  ## `SegmentCursor` (no store lock is held while the loop body runs), and
+  ## raises `CowException` if the cursor stops on an error. A torn tail of an
+  ## unsealed segment ends the loop without an error.
+  let cur = unwrapOrRaise(s.openSegmentCursor(segId, startOffset))
+  defer:
+    cur.close()
+  while cur.valid():
+    yield (cur.loc(), cur.data())
+    discard cur.next()
+  unwrapOrRaise(cur.status())

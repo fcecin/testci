@@ -302,6 +302,18 @@ template requirePodType*(T: typedesc) =
 
 # --- Atomic WriteBatch builder -----------------------------------------------
 
+func len*(b: WriteBatch): int {.inline.} =
+  ## Number of staged operations in `b`.
+  b.ops.len
+
+func isEmpty*(b: WriteBatch): bool {.inline.} =
+  ## Returns `true` if `b` has no staged operation.
+  b.ops.len == 0
+
+proc clear*(b: var WriteBatch) {.inline.} =
+  ## Removes every staged operation from `b`, so that `b` can be reused.
+  b.ops.setLen(0)
+
 proc put*(b: var WriteBatch, key: string, data: openArray[byte]) =
   ## Stages a `Put` operation inside `b`.
   b.ops.add(WalOp(kind: CowOpKind.Put, key: key, data: @data))
