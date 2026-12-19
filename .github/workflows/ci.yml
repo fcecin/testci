@@ -13,6 +13,7 @@ jobs:
   test-matrix:
     name: Tests (${{ matrix.os }}, Nim ${{ matrix.nim }}, ${{ matrix.mm }}, ${{ matrix.mode }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +88,7 @@ jobs:
   sanitizers:
     name: Sanitizers (ASan+LSan & TSan, ${{ matrix.mm }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -138,6 +140,7 @@ jobs:
   docs-and-quickstart:
     name: Docs, Quickstart & Clean-Room Nimble Install
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: jiro4989/setup-nim-action@v2

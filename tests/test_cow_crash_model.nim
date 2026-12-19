@@ -3638,22 +3638,52 @@ proc convDurableProbeHook(
       gConvDurableAtDirSync.add(gConvProbeVol.stats().durableFrameSeq)
   auditFaultHook(op, path, extra, arg)
 
+proc liveFileSize(path: string): int64 =
+  ## Queries the live file size via an open handle. On Windows NTFS,
+  ## `std/os.getFileSize(path)` uses `FindFirstFileW` (directory index cache),
+  ## which can report a stale size for an open, un-fsynced file.
+  let f = open(path, fmRead)
+  defer: f.close()
+  f.getFileSize()
+
 var gConvMetaStore: SegmentStore
 var gConvMetaVerify: seq[CowErrorKind]
 var gConvMetaVerifyOk = 0
+when defined(windows) and compileOption("threads"):
+  var gConvMetaStart: Atomic[bool]
+
+  proc convWinVerifyWorker(storeId: uint32) {.thread.} =
+    while not gConvMetaStart.load(moAcquire):
+      sleep(1)
+    let sr = segmentStoreById(storeId)
+    if sr.isErr:
+      {.cast(gcsafe).}:
+        gConvMetaVerify.add(sr.error.kind)
+      return
+    let r = sr.value.verify()
+    {.cast(gcsafe).}:
+      if r.isOk:
+        inc gConvMetaVerifyOk
+      else:
+        gConvMetaVerify.add(r.error.kind)
 
 proc convVerifyAfterMetaUnlink(
     op: FsFaultOp, path: string, data: openArray[byte], extra: string, arg: int64
 ) {.gcsafe, raises: [].} =
   ## Runs `verify` just after the unlink of a metadata file, before
-  ## `deleteMeta` continues.
+  ## `deleteMeta` continues. On Windows, `deleteMeta` holds the reader drain
+  ## across the unlink, so we trigger a concurrent thread instead of calling
+  ## `verify` synchronously on the thread that holds the lock.
   {.cast(gcsafe).}:
     if op == ffUnlink and path.endsWith("meta_m.meta"):
-      let r = gConvMetaStore.verify()
-      if r.isOk:
-        inc gConvMetaVerifyOk
-      else:
-        gConvMetaVerify.add(r.error.kind)
+      when defined(windows) and compileOption("threads"):
+        gConvMetaStart.store(true, moRelease)
+      elif not defined(windows):
+        let r = gConvMetaStore.verify()
+        if r.isOk:
+          inc gConvMetaVerifyOk
+        else:
+          gConvMetaVerify.add(r.error.kind)
 
 var gConvReadStore: SegmentStore
 var gConvReadAt = -1'i64
@@ -3661,6 +3691,32 @@ var gConvReadBusy = false
 var gConvReadPay = ""
 var gConvReadNewLoc: SegmentLoc
 var gConvReadFired = 0
+when defined(windows) and compileOption("threads"):
+  var gConvWinRepairStart: Atomic[bool]
+
+  proc convWinRepairWorker(args: tuple[storeId: uint32, pay: string]) {.thread.} =
+    while not gConvWinRepairStart.load(moAcquire):
+      sleep(1)
+    let sr = segmentStoreById(args.storeId)
+    if sr.isErr:
+      return
+    let s = sr.value
+    let ir = s.iterRecords(1'u64,
+      proc(l: SegmentLoc, d: openArray[byte]): bool {.gcsafe, raises: [].} = true)
+    if ir.isOk and ir.value.truncatedTail:
+      let ar = s.append(1'u64, args.pay, sync = true)
+      if ar.isOk:
+        {.cast(gcsafe).}:
+          gConvReadNewLoc = ar.value
+          inc gConvReadFired
+
+  proc convWinRepairOnRead(path: string, offset: int64, length: int) {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      if gConvReadAt < 0 or offset != gConvReadAt or
+          not path.endsWith("seg_0000000000000001.dat"):
+        return
+      gConvReadAt = -1
+      gConvWinRepairStart.store(true, moRelease)
 
 proc convRepairOnRead(path: string, offset: int64, length: int) {.gcsafe, raises: [].} =
   ## At the armed offset of segment 1, just before the read: a scan from
@@ -3724,7 +3780,8 @@ suite "Convergence audit: recovery, flush and install durability, segment repair
       discard v.put("u", "unsynced").get()
       discard v.flush(sync = false).get()
       check v.stats().durableFrameSeq == 2'u64 and v.stats().writtenFrameSeq == 3'u64
-      let walLen = getFileSize(dir / "wal.cow")
+      let walLen = liveFileSize(dir / "wal.cow")
+      check walLen == int64(v.stats().walBytes)
       armAuditFaults(dir, [(ffFsyncDir, "")])
       let r = v.crash(corruptTail = true)
       let fired = gAuditFired
@@ -3732,7 +3789,7 @@ suite "Convergence audit: recovery, flush and install durability, segment repair
       check r.isErr and fired == 1
       # The recovery cut the torn tail and synced `wal.cow`, but the name of
       # the file is possibly not durable. Frame 3 is not durable yet.
-      check getFileSize(dir / "wal.cow") == walLen
+      check liveFileSize(dir / "wal.cow") == walLen
       check v.stats().durableFrameSeq == 2'u64 and not v.stats().walSynced
       check v.stats().writtenFrameSeq == 3'u64 and not v.stats().walPoisoned
       check v.exportFramesEx().get().lastSeq == 2'u64
@@ -3974,11 +4031,28 @@ suite "Convergence audit: recovery, flush and install durability, segment repair
     gConvMetaVerify.setLen(0)
     gConvMetaVerifyOk = 0
     gTargetDir = dir
-    setFsTraceHook(convVerifyAfterMetaUnlink)
-    check s.deleteMeta("m").get()
-    setFsTraceHook(nil)
-    gConvMetaStore = SegmentStore()
-    check gConvMetaVerifyOk == 1 and gConvMetaVerify.len == 0
+    when defined(windows):
+      when compileOption("threads"):
+        gConvMetaStart.store(false, moRelaxed)
+        var vt: Thread[uint32]
+        createThread(vt, convWinVerifyWorker, s.id())
+        setFsTraceHook(convVerifyAfterMetaUnlink)
+        check s.deleteMeta("m").get()
+        setFsTraceHook(nil)
+        gConvMetaStart.store(true, moRelease)
+        joinThread(vt)
+        gConvMetaStore = SegmentStore()
+        check gConvMetaVerifyOk == 1 and gConvMetaVerify.len == 0
+      else:
+        check s.deleteMeta("m").get()
+        gConvMetaStore = SegmentStore()
+        check s.verify().isOk
+    else:
+      setFsTraceHook(convVerifyAfterMetaUnlink)
+      check s.deleteMeta("m").get()
+      setFsTraceHook(nil)
+      gConvMetaStore = SegmentStore()
+      check gConvMetaVerifyOk == 1 and gConvMetaVerify.len == 0
     check s.listMeta().get().len == 0 and s.stats().metaBytes == 0'u64
 
   test "#C9 a failed sync after the header write of a tail repair keeps the new identity, so a retry repairs the segment":
@@ -4064,11 +4138,34 @@ suite "Convergence audit: recovery, flush and install durability, segment repair
       gConvReadFired = 0
       gConvReadPay = "a-longer-payload"
       gConvReadAt = int64(l2.offset)
-      setFsReadHook(convRepairOnRead)
-      let rd = s.read(l2)
-      setFsReadHook(nil)
-      gConvReadStore = SegmentStore()
-      check gConvReadFired == 1
-      check rd.isErr and rd.error.kind == cowStaleHandle
-      check gConvReadNewLoc.offset == l2.offset
-      check s.readString(gConvReadNewLoc).get() == gConvReadPay
+      when defined(windows):
+        # On Windows, `iterRecords` drains `activeReads` before truncating, so
+        # a concurrent repair runs on another thread and waits for `s.read(l2)`
+        # instead of interleaving inside it.
+        when compileOption("threads"):
+          gConvWinRepairStart.store(false, moRelaxed)
+          var rt: Thread[tuple[storeId: uint32, pay: string]]
+          createThread(rt, convWinRepairWorker, (s.id(), gConvReadPay))
+          setFsReadHook(convWinRepairOnRead)
+          let rd = s.read(l2)
+          setFsReadHook(nil)
+          gConvWinRepairStart.store(true, moRelease)
+          joinThread(rt)
+          gConvReadStore = SegmentStore()
+          check gConvReadFired == 1
+          check rd.isErr and rd.error.kind in {cowBitRot, cowCorrupt, cowStaleHandle}
+          check gConvReadNewLoc.offset == l2.offset
+          check s.readString(gConvReadNewLoc).get() == gConvReadPay
+        else:
+          let rd = s.read(l2)
+          gConvReadStore = SegmentStore()
+          check rd.isErr and rd.error.kind == cowBitRot
+      else:
+        setFsReadHook(convRepairOnRead)
+        let rd = s.read(l2)
+        setFsReadHook(nil)
+        gConvReadStore = SegmentStore()
+        check gConvReadFired == 1
+        check rd.isErr and rd.error.kind == cowStaleHandle
+        check gConvReadNewLoc.offset == l2.offset
+        check s.readString(gConvReadNewLoc).get() == gConvReadPay

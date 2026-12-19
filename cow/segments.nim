@@ -4801,7 +4801,7 @@ proc deleteMeta*(s: SegmentStore, name: string, sync = true): Result[bool, CowEr
         beginWinReadDrainUnderWriteLock(s.raw)
         defer:
           endWinReadDrainLocked(s.raw)
-        if s.raw.closed:
+        if isSegClosedForCallerLocked(s.raw):
           return err(cowErr(cowClosed, "segment store is closed"))
         let ur = unlinkFileSafe(mp, syncDir = false)
         if ur.isErr:
@@ -4882,12 +4882,12 @@ type
     endPos: int64  ## Tracked segment size when last checked.
     cur: SegmentLoc
     buf: seq[byte]
-    valid: bool
+    isValid: bool
     closed: bool
     hasErr: bool
     errKind: CowErrorKind
     errMsg: string
-    truncatedTail: bool
+    hadTruncatedTail: bool
 
   SegmentCursor* = ref SegmentCursorObj
     ## Streaming forward cursor over the records of one segment (sealed or
@@ -4912,7 +4912,7 @@ proc `=destroy`(obj: SegmentCursorObj) =
   `=destroy`(obj.store)
 
 proc setCursorErr(c: SegmentCursor, e: CowError) =
-  c.valid = false
+  c.isValid = false
   c.hasErr = true
   c.errKind = e.kind
   c.errMsg = e.msg
@@ -4923,14 +4923,14 @@ proc close*(c: SegmentCursor) =
   if c.isNil or c.closed:
     return
   c.closed = true
-  c.valid = false
+  c.isValid = false
   closeOsFile(c.file)
   c.buf.setLen(0)
   c.store = SegmentStore()
 
 func valid*(c: SegmentCursor): bool {.inline.} =
   ## Returns `true` if `c` is open and positioned at a verified record.
-  not c.isNil and not c.closed and c.valid
+  not c.isNil and not c.closed and c.isValid
 
 func loc*(c: SegmentCursor): SegmentLoc {.inline.} =
   ## Locator of the current record (requires `c.valid()`).
@@ -4954,7 +4954,7 @@ func dataString*(c: SegmentCursor): string =
 func truncatedTail*(c: SegmentCursor): bool {.inline.} =
   ## `true` if the cursor stopped at a torn tail of an unsealed segment that
   ## `iterRecords` or a reopen has not repaired yet.
-  not c.isNil and c.truncatedTail
+  not c.isNil and c.hadTruncatedTail
 
 func status*(c: SegmentCursor): Result[void, CowError] =
   ## Returns `ok()` while the cursor has no error. Otherwise it returns the
@@ -5045,7 +5045,7 @@ proc cursorIdentityChanged(c: SegmentCursor): bool {.gcsafe.} =
 proc loadCursorRecord(c: SegmentCursor): bool {.gcsafe.} =
   ## Reads and verifies the record at `c.pos`. On success the cursor is valid
   ## and `c.pos` moves past the record.
-  c.valid = false
+  c.isValid = false
   # Check the identity on every step (one brief lock), so a drop, recreate or
   # repair stops the cursor at once, on disk and in RAM alike.
   let more = c.refreshCursorEnd()
@@ -5100,7 +5100,7 @@ proc loadCursorRecord(c: SegmentCursor): bool {.gcsafe.} =
         c.setCursorErr(later.error)
         return false
       if not later.value:
-        c.truncatedTail = true
+        c.hadTruncatedTail = true
         return false
     c.setCursorErr(
       cowErr(badKind, "bad record in segment " & $c.segId & " at byte " & $c.pos)
@@ -5111,7 +5111,7 @@ proc loadCursorRecord(c: SegmentCursor): bool {.gcsafe.} =
     payloadCrc: storedCrc, tailTruncCount: c.ident.tailTruncCount,
   )
   c.pos += int64(SegRecordHeaderSize) + int64(payloadLen)
-  c.valid = true
+  c.isValid = true
   true
 
 proc next*(c: SegmentCursor): bool =

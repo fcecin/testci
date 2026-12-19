@@ -2569,8 +2569,8 @@ type
     snap: SnapId
     owned: OwnedSnapshot
     pref: string
-    value: string
-    pk: string
+    curValue: string
+    curPk: string
     closed: bool
     hasErr: bool
     errKind: CowErrorKind
@@ -2619,8 +2619,8 @@ proc loadIndexEntry[T](c: CollectionIndexCursor[T]): bool =
     c.errMsg = "corrupt index key: " & $vr.error
     c.cur.close()
     return false
-  c.value = vr.value
-  c.pk = dec.readRemaining()
+  c.curValue = vr.value
+  c.curPk = dec.readRemaining()
   true
 
 proc valid*[T](c: CollectionIndexCursor[T]): bool {.inline.} =
@@ -2631,13 +2631,13 @@ proc indexValue*[T](c: CollectionIndexCursor[T]): string =
   ## Indexed value of the current entry (requires `c.valid()`).
   if not c.valid():
     raise newException(IndexDefect, "CollectionIndexCursor is closed or not positioned at a valid entry")
-  c.value
+  c.curValue
 
 proc pk*[T](c: CollectionIndexCursor[T]): string =
   ## Primary key of the current entry (requires `c.valid()`).
   if not c.valid():
     raise newException(IndexDefect, "CollectionIndexCursor is closed or not positioned at a valid entry")
-  c.pk
+  c.curPk
 
 proc status*[T](c: CollectionIndexCursor[T]): Result[void, CowError] =
   ## Returns `ok()` while the cursor has no error. Otherwise it returns the
@@ -2653,9 +2653,9 @@ proc read*[T](c: CollectionIndexCursor[T]): Result[T, CowError] =
   ## cursor snapshot. A missing record (index drift) returns `cowCorrupt`.
   if not c.valid():
     return idxErrResult[T](cowErr(cowInvalidArg, "index cursor is not positioned at an entry"))
-  let r = c.col.getAt(c.snap, c.pk)
+  let r = c.col.getAt(c.snap, c.curPk)
   if r.isErr:
-    return idxErrResult[T](mapRecordReadErr(c.pk, r.unsafeError))
+    return idxErrResult[T](mapRecordReadErr(c.curPk, r.unsafeError))
   r
 
 proc next*[T](c: CollectionIndexCursor[T]): bool =

@@ -18,6 +18,7 @@ import ../cow
 import ../cow/btree
 from ../cow/segments import SegHeaderSize, SegIdxHeaderSize, mixSegmentFingerprint
 import ../cow/private/wal
+from ../cow/private/fsops import zeroExtendU64, pathIdentity, resolveStoreDir
 import ./priv_rtti_helper
 
 type
@@ -2436,10 +2437,16 @@ proc m2Dir(tag: string): string =
   getTempDir() / ("cow_m2_" & tag & "_" & $getCurrentProcessId())
 
 proc m2Files(dir: string): Table[string, string] =
-  ## Every file in `dir` with its bytes (including `.lock` when it exists).
+  ## Every file in `dir` with its bytes (recording `.lock` by presence so
+  ## Windows does not fail with `ERROR_SHARING_VIOLATION` on an exclusively
+  ## locked `.lock` handle).
   for kind, p in walkDir(dir):
     if kind == pcFile:
-      result[extractFilename(p)] = readFile(p)
+      let name = extractFilename(p)
+      if name == ".lock":
+        result[name] = ""
+      else:
+        result[name] = readFile(p)
 
 proc m2Flip(path: string, pos: int) =
   var raw = readFile(path)
@@ -3425,13 +3432,24 @@ suite "Cold audit regressions: formats, segment identity, backup targets":
     check restored.readString("a").get() == "1"
 
   when defined(windows):
-    test "#17 Windows store paths relative to a drive root resolve to a full path":
+    test "#17 Windows store paths relative to a drive root or drive CWD resolve to a full path":
       let name = "nim_cow_ca_root_" & $getCurrentProcessId()
-      let v = openVolume("\\" & name).get()
+      let rootResolved = resolveStoreDir("\\" & name).get()
+      check rootResolved.len > 3 and rootResolved[1] == ':' and rootResolved[2] == '\\' and
+        rootResolved.endsWith(name)
+      let base = caDir("windrive")
+      if dirExists(base): removeDir(base)
+      createDir(base)
+      let oldCwd = getCurrentDir()
+      defer:
+        setCurrentDir(oldCwd)
+        if dirExists(base): removeDir(base)
+      setCurrentDir(base)
+      let drive = base[0]
+      let v = openVolume($drive & ":" & name).get()
       let d = v.dir()
       v.close()
-      check d.len > 3 and d[1] == ':' and d[2] == '\\' and d.endsWith(name)
-      removeDir(d)
+      check d.len > 3 and d[1] == ':' and d[2] == '\\' and d.endsWith(name) and d == normalizedPath(base / name)
 
 type
   CaRec = object
@@ -3978,8 +3996,6 @@ suite "Cold audit regressions: hooks, locks, replication and collections":
         check mixed == 0 and verifyErrs == 0
 
 # --- Convergence audit regressions ------------------------------------------
-
-from ../cow/private/fsops import zeroExtendU64, pathIdentity
 
 type
   ConvOptRec = object

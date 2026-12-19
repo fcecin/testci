@@ -2340,6 +2340,7 @@ proc recoverFromDiskLocked(
               lineageId: h.lineageId,
             )
           )
+    closeOsFile(wf)
 
   if corruptMiddle and not st.allowTruncateCorruptMidWal:
     return err(
@@ -9372,16 +9373,22 @@ type
     hasStop: bool
     stopKey: string
 
+  OwnedTxSnap = object
+    vol: Volume
+    snap: SnapId
+    active: bool
+
   VolumeTxObj = object
     vol: Volume
     snap: SnapId
+    snapOwner: OwnedTxSnap
     maxBytes: uint64
     readSet: Table[string, TxReadEntry]
     writeOverlay: Table[string, Opt[seq[byte]]]
     deletedRanges: seq[TxDelRange]
     batch: WriteBatch
     closed: bool
-    committed: bool
+    didCommit: bool
 
   VolumeTx* = ref VolumeTxObj
     ## Optimistic serializable MVCC transaction over a `Volume`.
@@ -9401,17 +9408,16 @@ type
     ## * `committed(tx)` tells whether `commit()` applied the writes. A
     ##   post-commit hook error (for example from `onWrite`) does not undo them.
 
+proc `=copy`(dest: var OwnedTxSnap, src: OwnedTxSnap) {.error.}
+proc `=dup`(src: OwnedTxSnap): OwnedTxSnap {.error.}
+
+proc `=destroy`(o: OwnedTxSnap) =
+  if o.active and not o.snap.isNil and not o.vol.raw.isNil:
+    discard o.vol.releaseSnapshot(o.snap)
+  `=destroy`(o.vol)
+
 proc `=copy`(dest: var VolumeTxObj, src: VolumeTxObj) {.error.}
 proc `=dup`(src: VolumeTxObj): VolumeTxObj {.error.}
-
-proc `=destroy`(obj: var VolumeTxObj) =
-  if not obj.closed and not obj.snap.isNil and not obj.vol.raw.isNil:
-    discard obj.vol.releaseSnapshot(obj.snap)
-  `=destroy`(obj.readSet)
-  `=destroy`(obj.writeOverlay)
-  `=destroy`(obj.deletedRanges)
-  `=destroy`(obj.batch)
-  `=destroy`(obj.vol)
 
 proc beginTx*(v: Volume): Result[VolumeTx, CowError] =
   ## Begins an optimistic serializable MVCC transaction on `v` backed by an
@@ -9431,6 +9437,7 @@ proc beginTx*(v: Volume): Result[VolumeTx, CowError] =
     VolumeTx(
       vol: v,
       snap: sRes.value,
+      snapOwner: OwnedTxSnap(vol: v, snap: sRes.value, active: true),
       maxBytes: maxB,
       readSet: initTable[string, TxReadEntry](),
       writeOverlay: initTable[string, Opt[seq[byte]]](),
@@ -9442,13 +9449,14 @@ func committed*(tx: VolumeTx): bool {.inline.} =
   ## Returns `true` once `commit()` has applied `tx`'s writes to the volume,
   ## even if `commit()` then returned an error from a post-commit hook.
   ## Retry a transaction only when this is `false`.
-  not tx.isNil and tx.committed
+  not tx.isNil and tx.didCommit
 
 proc abort*(tx: VolumeTx) =
   ## Discards staged writes and releases `tx`'s MVCC snapshot. Idempotent.
   if tx.isNil or tx.closed:
     return
   tx.closed = true
+  tx.snapOwner.active = false
   let s = tx.snap
   tx.snap = SnapId()
   if not s.isNil and not tx.vol.raw.isNil:
@@ -9743,7 +9751,7 @@ proc commit*(
           return err(cowErr(cowVersionMismatch, "transaction conflict on key `" & k & "`"))
       emptyEffSync = sync or v.raw.syncOnWrite
     tx.abort()
-    tx.committed = true
+    tx.didCommit = true
     if flushNow:
       let fr = v.flush(sync = emptyEffSync)
       if fr.isErr:
@@ -9761,11 +9769,12 @@ proc commit*(
       )
       let r = submitGroupCommit(v, req)
       if req.txSnapReclaimed:
+        tx.snapOwner.active = false
         tx.snap = SnapId()
         tx.closed = true
       # A request error means the leader rejected or failed the batch. Any
       # other error comes from a hook after the writes were applied.
-      tx.committed = not req.hasErr and req.accepted
+      tx.didCommit = not req.hasErr and req.accepted
       if r.isErr:
         return err(r.error)
       return ok()
@@ -9798,9 +9807,10 @@ proc commit*(
       if not curSd.isNil:
         curSd.releasedByUser = true
         reclaimSnapshotIfUnusedLocked(v.raw, tx.snap.slot, tx.snap.snap)
+      tx.snapOwner.active = false
       tx.snap = SnapId()
       tx.closed = true
-      tx.committed = true
+      tx.didCommit = true
       finishWriteHooksLocked(
         v.raw, VolumeWriteKind.Commit, tx.batch.ops.len, needAutoCompact, flushInfo.didFlush,
         wantWrite, writeEv, reservedHooks,
@@ -9900,7 +9910,7 @@ proc transact*(
     let cr = tx.commit(flushNow = flushNow, sync = sync)
     if cr.isOk:
       return ok()
-    if cr.error.kind == cowVersionMismatch and not tx.committed and attempt < maxRetries:
+    if cr.error.kind == cowVersionMismatch and not tx.didCommit and attempt < maxRetries:
       continue
     return err(cr.error)
   err(cowErr(cowVersionMismatch, "transaction exceeded maxRetries"))

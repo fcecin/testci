@@ -631,10 +631,16 @@ proc m2SegDir(tag: string): string =
   getTempDir() / ("cow_m2_seg_" & tag & "_" & $getCurrentProcessId())
 
 proc m2Files(dir: string): Table[string, string] =
-  ## Every file in `dir` with its bytes (including `.lock` when it exists).
+  ## Every file in `dir` with its bytes (recording `.lock` by presence so
+  ## Windows does not fail with `ERROR_SHARING_VIOLATION` on an exclusively
+  ## locked `.lock` handle).
   for kind, p in walkDir(dir):
     if kind == pcFile:
-      result[extractFilename(p)] = readFile(p)
+      let name = extractFilename(p)
+      if name == ".lock":
+        result[name] = ""
+      else:
+        result[name] = readFile(p)
 
 proc m2FlipByte(path: string, pos: int) =
   var raw = readFile(path)
